@@ -20,6 +20,7 @@ from pathlib import Path
 import vaults
 LIMIT = 4 * 1024 * 1024
 EDIT_ARCHIVE = ".brain-mcp-edits"
+EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
 EDIT_ARCHIVE_MIN_AGE = 7 * 86400
 EDIT_ARCHIVE_MAX_FILES = 256
 EDIT_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
@@ -227,7 +228,7 @@ def archive_edit(path, expected, data):
         for entry in os.listdir(fd):
             if re.fullmatch(r"\.brain-write-[a-f0-9]{32}", entry):
                 os.unlink(entry, dir_fd=fd)
-            elif re.fullmatch(r"[a-f0-9]{64}\.zip", entry):
+            elif EDIT_ARCHIVE_NAME.fullmatch(entry):
                 info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Expected a regular edit archive")
@@ -262,6 +263,35 @@ def archive_edit(path, expected, data):
             os.unlink(entry, dir_fd=fd)
         write_bytes(fd, name, payload.getvalue())
         os.fsync(fd)
+
+
+def purge_edits(days, apply=False):
+    if type(days) is not int or days * 86400 < EDIT_ARCHIVE_MIN_AGE:
+        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days")
+    cutoff = time.time_ns() - days * 86400 * 1_000_000_000
+    with directory([]) as root:
+        try:
+            fd = os.open(EDIT_ARCHIVE, DIRECTORY, dir_fd=root)
+        except FileNotFoundError:
+            return 0
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            expired = []
+            for entry in os.listdir(fd):
+                if not EDIT_ARCHIVE_NAME.fullmatch(entry):
+                    continue
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Expected a regular edit archive without links")
+                if info.st_mtime_ns < cutoff:
+                    expired.append(entry)
+            if apply and expired:
+                for entry in expired:
+                    os.unlink(entry, dir_fd=fd)
+                os.fsync(fd)
+            return len(expired)
+        finally:
+            os.close(fd)
 
 
 def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):

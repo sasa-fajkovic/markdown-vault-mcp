@@ -105,6 +105,8 @@ To preview removal of trash payloads confirmed more than 90 days ago, run `docke
 
 Whole-file edits and section replacements save the exact previous file in the hidden `.brain-mcp-edits` directory before overwriting it. Each vault shares a limit of 256 archives and 256 MiB of archived ZIP files. When a new archive would exceed either limit, the gateway removes the oldest archives that are at least seven days old. If eligible archives cannot free enough space, the gateway rejects the edit and keeps the existing archives. Each ZIP contains `metadata.json` with the original path and revision, and `content` with the previous bytes. Inspect `metadata.json` and extract `content` to a separate location before reapplying changes. Conflict merges write directly to CouchDB. Read their competing revisions before merging. Native edits, conflict merges and archives already evicted by an earlier version rely on sync history and backups.
 
+To preview removal of edit archives older than 90 days, run `docker compose exec -T gateway python policy.py purge-edits --older-than-days 90`. Add `--apply` to remove eligible ZIPs. The cutoff must be at least seven days. Purged revisions require sync history or a backup for recovery.
+
 For periodic history of visible notes and attachments, run the included script on a Linux host with Bash, Git, rsync, flock and GNU coreutils. Give it a dedicated private history directory outside the vault and an account with read access to the files.
 
 ```sh
@@ -129,7 +131,7 @@ The check writes synthetic notes under a unique `Examples/Smoke-…` folder, use
 
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
 
-[Dependabot](.github/dependabot.yml) checks the gateway’s Python packages and base image and the Compose images weekly. The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Rebuild and run the smoke test before merging updates.
+[Dependabot](.github/dependabot.yml) checks the gateway’s Python packages and base image and the Compose images weekly. The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
 
 ## License
 

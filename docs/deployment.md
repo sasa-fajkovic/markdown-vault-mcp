@@ -41,7 +41,22 @@ uv pip compile --python 3.13 --only-binary :all: --generate-hashes --no-header -
   cp "$lock_dir/requirements.txt" gateway/requirements.txt
 ```
 
-Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, and rerun the gateway tests and disposable smoke check.
+Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, and rerun the gateway merge checks and disposable smoke check.
+
+### Gateway merge checks
+
+Run both tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve.
+
+```sh
+(
+  set -e
+  gateway_image=$(docker build -q gateway)
+  for test in oauth_ingress write_safety; do
+    docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+      -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
+  done
+)
+```
 
 ## Recover the same installation
 
@@ -129,6 +144,6 @@ The optional [Compose overlay](../compose.web.yaml) streams a single user's Obsi
 3. In the streamed desktop create a new vault inside `/config`, enable the Self-hosted LiveSync community plugin and import the same device pairing profile used by the native clients. Choose **Join this device**, then **LiveSync**. The private sync URL must be reachable from inside the container. If that device address only works on your VPN clients, configure a sync address reachable from the container before starting replication. On the browser's dedicated network, shared only with CouchDB, the internal CouchDB address is `http://couchdb:5984`. Keep the database name, credentials and encryption settings from the pairing profile.
 4. Create a disposable note in the browser, check it on a native client, then edit it there and check the return trip. Stop just the browser with `docker compose -f compose.yaml -f compose.web.yaml stop obsidian-web`. Its profile survives recreation in the named `web-profile` volume. Before replacing or discarding that profile, confirm any pending edits reached another replica.
 
-The image starts as root to set up its desktop user and edit system configuration. The overlay gives init a writable container filesystem and six capabilities for ownership, permissions, user switching and process control. It sets no-new-privileges. Obsidian itself runs as the image's unprivileged desktop user. Restart the browser with both Compose files when changing the overlay, and use both files when recreating CouchDB so it retains the browser network.
+The image starts as root to set up its desktop user and edit system configuration. The overlay gives init a writable container filesystem and six capabilities for ownership, permissions, user switching and process control. It sets no-new-privileges. Obsidian itself runs as the image's unprivileged desktop user. The base file attaches CouchDB to the browser network, including during a base-only upgrade. On a Linux host using the optional desktop, set `COMPOSE_FILE=compose.yaml:compose.web.yaml` in the local `.env` so ordinary start, stop and upgrade commands also manage the desktop.
 
 The browser's persistent profile contains plaintext notes and private client settings. Keep its backups private. Obsidian is distributed under its own terms, and the container downloads independently of this repository. [Obsidian license](https://obsidian.md/license) · [Image documentation](https://docs.linuxserver.io/images/docker-obsidian/)

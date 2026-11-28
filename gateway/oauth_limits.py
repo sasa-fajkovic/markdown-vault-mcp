@@ -2,6 +2,7 @@ import asyncio
 import math
 import os
 import time
+from pathlib import Path
 
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
@@ -46,8 +47,16 @@ class OAuthLimits:
         if not (self.min_free_bytes or self.min_free_inodes):
             return True
         try:
-            usage = os.statvfs(self.state_dir)
-        except OSError:
+            state_dir = Path(self.state_dir).resolve()
+            for candidate in (state_dir, *state_dir.parents):
+                try:
+                    usage = os.statvfs(candidate)
+                    break
+                except FileNotFoundError:
+                    continue
+            else:
+                return False
+        except (OSError, RuntimeError):
             return False
         return (
             (not self.min_free_bytes or usage.f_bavail * usage.f_frsize >= self.min_free_bytes)

@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from httpx2 import ASGITransport, AsyncClient
@@ -173,6 +173,18 @@ async def test_limits(server):
         assert gate.has_space()
     with patch("oauth_limits.os.statvfs", side_effect=OSError):
         assert not gate.has_space()
+
+    with TemporaryDirectory() as volume:
+        parent = Path(volume).resolve()
+        auth_home = parent / "gateway" / "auth"
+        with patch.dict(os.environ, {"OAUTH_MIN_FREE_BYTES": "200", "OAUTH_MIN_FREE_INODES": "3"}):
+            cold = OAuthLimits(app, state_dir=auth_home, cull=lambda: None)
+        with patch("oauth_limits.os.statvfs", side_effect=[FileNotFoundError, FileNotFoundError, enough]) as statvfs:
+            assert cold.has_space()
+            assert statvfs.call_args_list == [call(auth_home), call(auth_home.parent), call(parent)]
+        with patch("oauth_limits.os.statvfs", side_effect=[FileNotFoundError, PermissionError]) as statvfs:
+            assert not cold.has_space()
+            assert statvfs.call_args_list == [call(auth_home), call(auth_home.parent)]
 
     with patch.dict(os.environ, {"OAUTH_MIN_FREE_BYTES": "0", "OAUTH_MIN_FREE_INODES": "0"}):
         disabled = OAuthLimits(app, state_dir="/tmp", cull=lambda: None)

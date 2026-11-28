@@ -1,6 +1,4 @@
 services:
-  couchdb:
-    networks: [default, web-sync]
   obsidian-web:
     image: lscr.io/linuxserver/obsidian:v1.15.1-ls154@sha256:b46ff12bcb8a63900700265bb995f0e2e17f618a1afecabf6c217da13c6e9a84
     restart: unless-stopped
@@ -34,5 +32,3 @@ volumes:
 secrets:
   web_password:
     file: ${WEB_PASSWORD_FILE:-./local/web-password}
-networks:
-  web-sync: {}

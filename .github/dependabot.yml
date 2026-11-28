@@ -4,6 +4,13 @@ updates:
     directory: /gateway
     schedule:
       interval: weekly
+    groups:
+      mcp-runtime:
+        patterns:
+          - fastmcp
+          - fastmcp-slim
+          - mcp
+          - mcp-types
   - package-ecosystem: docker
     directory: /gateway
     schedule:

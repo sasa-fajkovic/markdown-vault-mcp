@@ -110,9 +110,10 @@ def main():
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("clients")
     commands.add_parser("pending")
-    purge = commands.add_parser("purge-trash")
-    purge.add_argument("--older-than-days", type=int, required=True)
-    purge.add_argument("--apply", action="store_true")
+    for command in ("purge-trash", "purge-edits"):
+        purge = commands.add_parser(command)
+        purge.add_argument("--older-than-days", type=int, required=True)
+        purge.add_argument("--apply", action="store_true")
     rule = commands.add_parser("set")
     rule.add_argument("client")
     rule.add_argument("operation", choices=RULE_OPERATIONS)
@@ -120,11 +121,15 @@ def main():
     for action in ("approve", "decline"):
         commands.add_parser(action).add_argument("id")
     args = parser.parse_args()
-    if args.cmd == "purge-trash":
-        if args.older_than_days < 1:
+    if args.cmd in ("purge-trash", "purge-edits"):
+        if args.cmd == "purge-trash" and args.older_than_days < 1:
             parser.error("Trash retention must be at least one day")
         import files
-        count = files.purge_trash(args.older_than_days, args.apply)
+        purge_archives = files.purge_trash if args.cmd == "purge-trash" else files.purge_edits
+        try:
+            count = purge_archives(args.older_than_days, args.apply)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         print(json.dumps({"purged" if args.apply else "eligible": count}))
         return
     with database() as db:

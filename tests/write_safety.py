@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -6,7 +7,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +47,8 @@ def rule(operation, mode):
 def archived(root):
     result = {}
     for archive in (root / files.EDIT_ARCHIVE).glob("*.zip"):
+        if not files.EDIT_ARCHIVE_NAME.fullmatch(archive.name):
+            continue
         with zipfile.ZipFile(archive) as bundle:
             metadata = json.loads(bundle.read("metadata.json"))
             result[metadata["revision"]] = (metadata["path"], bundle.read("content"))
@@ -178,6 +181,70 @@ def check_trash(root):
     rejected(ValueError, "Archived bytes are unavailable", server.restore_file, expired)
 
 
+def run_edit_purge(days, *flags):
+    scope = ["--vault", OWNER] if HOUSEHOLD else []
+    output = io.StringIO()
+    with patch.object(sys, "argv", ["policy.py", "purge-edits", *scope, "--older-than-days", str(days), *flags]):
+        with redirect_stdout(output):
+            policy.main()
+    return json.loads(output.getvalue())
+
+
+def check_edit_purge(root):
+    directory = root / files.EDIT_ARCHIVE
+    assert run_edit_purge(7, "--apply") == {"purged": 0}
+    assert not directory.exists()
+    for path in ("Old.md", "Recent.md", "Boundary.md"):
+        revision = server.create_file(path, f"Original bytes for {path}")["revision"]
+        server.edit_file(path, revision, "Revised bytes")
+    bundles = {}
+    for archive in directory.glob("*.zip"):
+        with zipfile.ZipFile(archive) as bundle:
+            bundles[json.loads(bundle.read("metadata.json"))["path"]] = archive
+    old = bundles["Old.md"]
+    outside = root / "Outside"
+    outside.write_bytes(b"keep this")
+    unrelated = directory / "operator-recovery.zip"
+    unrelated.write_bytes(b"keep this too")
+    now = time.time_ns()
+    boundary = now - files.EDIT_ARCHIVE_MIN_AGE * 1_000_000_000
+    os.utime(old, ns=(boundary - 1_000_000_000,) * 2)
+    os.utime(bundles["Boundary.md"], ns=(boundary,) * 2)
+    initial = archived(root)
+    with patch.object(files.time, "time_ns", return_value=now):
+        assert run_edit_purge(8, "--apply") == {"purged": 0}
+        assert run_edit_purge(7) == {"eligible": 1}
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            rejected(SystemExit, "2", run_edit_purge, 6, "--apply")
+        assert "at least 7 whole days" in errors.getvalue()
+        assert archived(root) == initial
+        renamed = root / "SavedArchives"
+        directory.rename(renamed)
+        directory.symlink_to(renamed, target_is_directory=True)
+        with redirect_stderr(io.StringIO()):
+            rejected(SystemExit, "2", run_edit_purge, 7, "--apply")
+        assert archived(root) == initial
+        directory.unlink()
+        renamed.rename(directory)
+        foreign = directory / ("a" * 64 + ".zip")
+        foreign.symlink_to(outside)
+        with redirect_stderr(io.StringIO()):
+            rejected(SystemExit, "2", run_edit_purge, 7, "--apply")
+        assert foreign.is_symlink() and old.exists()
+        foreign.unlink()
+        os.link(outside, foreign)
+        with redirect_stderr(io.StringIO()):
+            rejected(SystemExit, "2", run_edit_purge, 7, "--apply")
+        assert os.path.samefile(outside, foreign) and old.exists()
+        foreign.unlink()
+        assert run_edit_purge(7, "--apply") == {"purged": 1}
+        assert run_edit_purge(7, "--apply") == {"purged": 0}
+    assert not old.exists()
+    assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+    assert outside.read_bytes() == b"keep this" and unrelated.read_bytes() == b"keep this too"
+
+
 def check_migration(state):
     class InterruptedVacuum(sqlite3.Connection):
         def execute(self, sql, *args):
@@ -243,7 +310,11 @@ def main():
             check_instructions(vault)
             check_archives(vault)
             check_trash(vault)
-    print("Instruction policy, approval redaction and migration, exact edit archives, retention and trash purge passed.")
+            purge_vault = root / "purge-vault"
+            purge_vault.mkdir()
+            with patch.object(vaults, "root", return_value=purge_vault):
+                check_edit_purge(purge_vault)
+    print("Instruction policy, approval migration, exact edit archives, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
