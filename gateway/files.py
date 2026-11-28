@@ -1,0 +1,361 @@
+import base64
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import unicodedata
+import uuid
+from itertools import islice
+from contextlib import contextmanager
+from pathlib import Path
+
+import vaults
+LIMIT = 4 * 1024 * 1024
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+
+
+def move_exclusive(source_fd, source, destination_fd, destination):
+    if renameat2(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def path_parts(path):
+    parts = path.split("/")
+    if any(not p or p.startswith(".") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
+        raise ValueError("Use a relative vault path with visible file and folder names")
+    return parts
+
+
+def check_placement(path):
+    if any(folder.strip().casefold() == "attachments" for folder in path_parts(path)[:-1]):
+        raise ValueError("Use a descriptive project or topic folder instead of a generic Attachments folder.")
+
+
+@contextmanager
+def directory(parts, create=False):
+    fd = os.open(vaults.root(), DIRECTORY)
+    try:
+        for folder in parts:
+            if create:
+                try:
+                    os.mkdir(folder, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(folder, DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def parent(path, create=False):
+    parts = path_parts(path)
+    with directory(parts[:-1], create) as fd:
+        yield fd, parts[-1]
+
+
+def list_folder(folder, offset, limit):
+    parts = path_parts(folder.removesuffix("/")) if folder else []
+    prefix = "/".join(parts) + "/" if parts else ""
+    entries = []
+    with directory(parts) as fd, os.scandir(fd) as children:
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            if child.is_dir(follow_symlinks=False):
+                entries.append(prefix + child.name + "/")
+            elif child.is_file(follow_symlinks=False):
+                entries.append(prefix + child.name)
+    return sorted(entries)[offset:offset + limit]
+
+
+def folder_tree(folder, recursive, offset, limit):
+    parts = path_parts(folder.removesuffix("/")) if folder else []
+
+    def children(parts):
+        with directory(parts) as fd, os.scandir(fd) as entries:
+            result = []
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    result.append((entry.name, "folder"))
+                elif entry.is_file(follow_symlinks=False):
+                    result.append((entry.name, "file"))
+        return sorted(result, reverse=True)
+
+    def walk():
+        pending = [(parts + [name], kind) for name, kind in children(parts)]
+        while pending:
+            current, kind = pending.pop()
+            path = "/".join(current)
+            item = {"path": path, "type": kind}
+            if kind == "folder":
+                try:
+                    with directory(current) as fd:
+                        readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISREG(readme.st_mode):
+                        item["readme_path"] = path + "/README.md"
+                except FileNotFoundError:
+                    pass
+            yield item
+            if recursive and kind == "folder":
+                try:
+                    pending.extend((current + [name], child_kind) for name, child_kind in children(current))
+                except FileNotFoundError:
+                    continue
+
+    return list(islice(walk(), offset, offset + limit))
+
+
+def folder_instructions(path):
+    parts = path_parts(path.removesuffix("/")) if path else []
+    rules = []
+    for depth in range(len(parts) + 1):
+        try:
+            with directory(parts[:depth]) as fd:
+                try:
+                    data, version = snapshot(fd, "AGENTS.md")
+                except FileNotFoundError:
+                    continue
+        except FileNotFoundError:
+            break
+        except NotADirectoryError:
+            if depth == len(parts) and not path.endswith("/"):
+                break
+            raise
+        rules.append({"path": "/".join([*parts[:depth], "AGENTS.md"]), "content": data.decode(), "revision": version})
+    return rules
+
+
+def revision(info, data):
+    identity = f"{info.st_dev}/{info.st_ino}/{info.st_ctime_ns}/{info.st_mtime_ns}/".encode()
+    digest = hashlib.sha256(identity)
+    digest.update(data)
+    return "v2-" + digest.hexdigest()
+
+
+def snapshot(fd, name):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
+            raise ValueError("Expected a regular file of at most 4 MiB")
+        data = stream.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            raise ValueError("File exceeds 4 MiB")
+        after = os.fstat(stream.fileno())
+        if (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
+            raise ValueError("The file changed. Read the latest revision first.")
+        return data, revision(after, data)
+
+
+def read_bytes(fd, name):
+    return snapshot(fd, name)[0]
+
+
+def log_entry_title(content):
+    for line in content.splitlines():
+        title = " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFC", line)))
+        if title:
+            return title.encode()[:96].decode(errors="ignore").rstrip()
+    return "Log entry"
+
+
+def find_log_entry(legacy_path):
+    entries = []
+    try:
+        with parent(legacy_path) as (fd, legacy_name), os.scandir(fd) as children:
+            for child in children:
+                name = child.name.casefold()
+                if not name.startswith(".") and (name == legacy_name or name.endswith(" - " + legacy_name)):
+                    entries.append(child.name)
+    except FileNotFoundError:
+        return None
+    if len(entries) > 1:
+        raise ValueError("This log entry ID is already in use by multiple files.")
+    return entries[0] if entries else None
+
+
+def check(fd, name, expected):
+    if snapshot(fd, name)[1] != expected:
+        raise ValueError("The file changed. Read the latest revision first.")
+
+
+def save(path, content, encoding, expected=None):
+    data = content.encode() if encoding == "text" else base64.b64decode(content, validate=True)
+    if len(data) > LIMIT:
+        raise ValueError("File exceeds 4 MiB")
+    with parent(path, create=expected is None) as (fd, name):
+        saved = write_bytes(fd, name, data, expected, 0o660)
+    return {"path": path, "revision": saved}
+
+
+def write_bytes(fd, name, data, expected=None, mode=0o600):
+    temp = ".brain-write-" + uuid.uuid4().hex
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=fd), "wb") as stream:
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if expected is None:
+                move_exclusive(fd, temp, fd, name)
+            else:
+                check(fd, name, expected)
+                os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            return revision(os.fstat(stream.fileno()), data)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+
+def scan(query=None, offset=0, limit=100):
+    hits = []
+    for folder, dirs, names in os.walk(vaults.root(), followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink())
+        for name in sorted(names):
+            file = Path(folder) / name
+            if name.startswith("."):
+                continue
+            path = file.relative_to(vaults.root()).as_posix()
+            try:
+                if not stat.S_ISREG(file.lstat().st_mode):
+                    continue
+                if query and query.casefold() not in path.casefold():
+                    if file.suffix.lower() != ".md":
+                        continue
+                    with parent(path) as (fd, entry):
+                        try:
+                            data = read_bytes(fd, entry)
+                        except ValueError:
+                            continue
+                    if query.casefold() not in data.decode(errors="replace").casefold():
+                        continue
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            hits.append(path)
+    return sorted(hits)[offset:offset + limit]
+
+
+def move(path, destination, expected):
+    with parent(path) as (source_fd, name), parent(destination, create=True) as (dest_fd, dest):
+        check(source_fd, name, expected)
+        move_exclusive(source_fd, name, dest_fd, dest)
+        _, moved = snapshot(dest_fd, dest)
+    return {"path": destination, "revision": moved}
+
+
+def delete_ticket(trash_fd, path, expected):
+    key_name = ".receipt-key"
+    try:
+        key = read_bytes(trash_fd, key_name)
+    except FileNotFoundError:
+        key = os.urandom(32)
+        try:
+            write_bytes(trash_fd, key_name, key)
+        except FileExistsError:
+            key = read_bytes(trash_fd, key_name)
+    if len(key) != 32:
+        raise ValueError("Invalid trash receipt key")
+    return hmac.digest(key, path.encode() + b"\x00" + expected.encode(), "sha256").hex()[:32]
+
+
+def trash(path, expected):
+    path_parts(path)
+    (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
+    trash_fd = os.open(vaults.root() / ".brain-mcp-trash", DIRECTORY)
+    try:
+        ticket = delete_ticket(trash_fd, path, expected)
+        metadata = ticket + ".json"
+        receipt = {"restore_id": ticket, "path": path}
+        try:
+            recorded = read_bytes(trash_fd, metadata)
+        except FileNotFoundError:
+            recorded = None
+        if recorded is not None:
+            if json.loads(recorded) != path:
+                raise ValueError("Trash receipt does not match this path")
+            try:
+                stored = os.stat(ticket, dir_fd=trash_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(stored.st_mode):
+                    raise ValueError("Expected a regular file in the trash")
+                return receipt
+        with parent(path) as (fd, name):
+            check(fd, name, expected)
+            if recorded is None:
+                write_bytes(trash_fd, metadata, json.dumps(path).encode())
+            move_exclusive(fd, name, trash_fd, ticket)
+        return receipt
+    finally:
+        os.close(trash_fd)
+
+
+def restore(ticket, guard):
+    if not re.fullmatch("[a-f0-9]{32}", ticket):
+        raise ValueError("Invalid restore ID")
+    metadata = ticket + ".json"
+    completed = ticket + ".restored"
+    witness = ticket + ".restoring"
+    with directory([".brain-mcp-trash"]) as fd:
+        try:
+            path = json.loads(read_bytes(fd, completed))
+        except FileNotFoundError:
+            pass
+        else:
+            path_parts(path)
+            guard(path)
+            remove_restore_witness(fd, witness)
+            return {"path": path, "status": "already_restored"}
+        path = json.loads(read_bytes(fd, metadata))
+        path_parts(path)
+        guard(path)
+        try:
+            stored = os.stat(ticket, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
+            uncertain = "Restore was interrupted. Check the original path and vault history."
+            try:
+                with parent(path) as (dest_fd, name):
+                    current = os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(original.st_mode) or not os.path.samestat(original, current):
+                        raise ValueError(uncertain)
+                    os.fsync(dest_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                raise ValueError(uncertain) from None
+            status = "already_restored"
+        else:
+            if not stat.S_ISREG(stored.st_mode):
+                raise ValueError("Expected a regular file in the trash")
+            with parent(path, create=True) as (dest_fd, name):
+                try:
+                    os.link(ticket, witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    if not os.path.samestat(stored, os.stat(witness, dir_fd=fd, follow_symlinks=False)):
+                        raise ValueError("Restore witness does not match the deleted file")
+                os.fsync(fd)
+                move_exclusive(fd, ticket, dest_fd, name)
+                os.fsync(dest_fd)
+            status = "restored"
+        os.fsync(fd)
+        move_exclusive(fd, metadata, fd, completed)
+        os.fsync(fd)
+        remove_restore_witness(fd, witness)
+        return {"path": path, "status": status}
+
+
+def remove_restore_witness(fd, witness):
+    try:
+        os.unlink(witness, dir_fd=fd)
+    except FileNotFoundError:
+        pass

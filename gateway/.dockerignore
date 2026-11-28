@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!requirements.txt
+!conflicts.py
+!files.py
+!log_entries.py
+!policy.py
+!sections.py
+!server.py
+!vaults.py

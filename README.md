@@ -1,0 +1,118 @@
+# Markdown Vault MCP
+
+Give ChatGPT or Claude access to one self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor. Each deployment serves one owner. You choose which operations each agent can perform.
+
+```text
+Obsidian + Self-hosted LiveSync
+            │ HTTPS over Tailscale
+            ▼
+         CouchDB ◄────► LiveSync mirror ◄────► vault folder ───► optional Git history
+            ▲                                     ▲
+            │ encrypted revision lookup           │ ordinary files
+       conflict observer ◄── Unix socket ── MCP gateway
+                                                 ▲
+                            ChatGPT or Claude ────┘ HTTPS + OAuth
+```
+
+The server running the mirror and gateway can read the notes. LiveSync encrypts document content and obfuscates paths in CouchDB. A connected agent receives the content it reads. Tailscale provides device connectivity. Hosted agents need a separate, publicly reachable HTTPS gateway.
+
+## Start a fresh vault
+
+You need Docker with Compose, an HTTPS reverse proxy for the gateway, and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
+
+1. Copy the environment template and restrict access.
+
+   ```sh
+   umask 077
+   cp .env.example .env
+   mkdir -p local/pairing
+   ```
+
+   On Linux, create the default vault directory with `sudo install -d -m 0700 -o 16842 -g 16842 local/vault`. Both the mirror and the gateway write as that UID. On Docker Desktop for Mac, create it with `mkdir -p local/vault` in a directory shared with Docker.
+
+2. Edit `.env`. Use fresh values for your installation.
+
+   | Variable | Value |
+   | --- | --- |
+   | `MCP_PUBLIC_URL` | Public HTTPS origin for the gateway, such as `https://notes.example.org`. Register its `/auth/callback` URL as the exact redirect in your identity provider. |
+   | `OIDC_ISSUER` | Issuer that signs the owner's ID token. The default provider reads its OpenID discovery document. For the Nextcloud OIDC Identity Provider app, set `OIDC_PROVIDER=nextcloud` and use the issuer origin. |
+   | `OIDC_ID`, `OIDC_SECRET` | Confidential OAuth client ID and secret issued by your provider. |
+   | `OIDC_SUBJECT` | The owner's exact `sub` claim for this OAuth client. Get it from your provider. |
+   | `DEVICE_URL` | Private HTTPS origin your devices will use to reach CouchDB, including the port. Use the address printed by Tailscale Serve. |
+   | `COUCHDB_USER`, `COUCHDB_PASSWORD` | Database administrator login. Generate a new password locally, for example with `openssl rand -hex 32`. |
+   | `VAULT_DIR`, `PAIRING_DIR` | Local directories for vault files and private pairing materials. Defaults live under the ignored `local/` directory. |
+
+3. Make the CouchDB listener available to your devices. On the Tailscale host that runs Docker, an example is `tailscale serve --bg --https=8444 http://127.0.0.1:15984`. Check the URL with `tailscale serve status` and restrict access to the intended devices in your tailnet policy. Configure your public reverse proxy to forward the entire gateway origin to `http://127.0.0.1:18080` on the Docker host. OAuth discovery, registration and callback routes all use that origin. Keep the CouchDB origin private. [Tailscale Serve documentation](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+4. Provision and start the services.
+
+   ```sh
+   docker compose --profile setup run --rm provision
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs --tail 25 mirror
+   ```
+
+   Provisioning creates one database, separate mirror and device logins, encrypted sync settings, and the device profile. Rerunning the command checks the existing membership and profile. Wait for the mirror to report `LiveSync active`. Run one gateway and one mirror per vault.
+
+5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
+
+6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in as the configured owner. Both clients use OAuth dynamic registration. Grant operations as described below. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+
+## Agent permissions
+
+The gateway denies operations until you grant them. Policy is keyed by the verified owner and the registered callback for `chatgpt` or `claude`. Two ChatGPT workspaces connected as the same owner share the same gateway rules. An agent client can also have its own approval prompts.
+
+```sh
+for operation in list search read; do
+  docker compose exec -T gateway python policy.py set chatgpt "$operation" allow
+done
+docker compose exec -T gateway python policy.py set chatgpt edit ask
+docker compose exec -T gateway python policy.py pending
+docker compose exec -T gateway python policy.py approve REQUEST_ID
+```
+
+Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. Substitute `claude` to configure Claude. An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. Pending requests include the arguments, which may contain note text. Keep gateway state and its backups private.
+
+## Tools
+
+| Task | Tools |
+| --- | --- |
+| Navigate notes and local guidance | `list_files`, `search`, `get_folder_instructions` |
+| Read and write | `read_file`, `create_file`, `edit_file`, `move_file` |
+| Work with one heading | `list_sections`, `read_section`, `replace_section` |
+| Capture a retry-safe event | `create_log_entry` |
+| Delete and recover | `delete_file`, `restore_file` |
+| Inspect and resolve sync conflicts | `sync_status`, `list_conflicts`, `read_conflict_versions`, `merge_conflict` |
+
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+
+`edit_file` replaces a complete file. For one heading, list the sections and use `replace_section` with the returned section ID and revision. A stale revision requires a reread. The observer checks CouchDB for known competing revisions before a write. An edit on an offline device can still arrive later. A conflict blocks ordinary changes to that path. Read the competing versions before merging.
+
+## History, backup and recovery
+
+An agent deletion moves one file into the server vault's hidden `.brain-mcp-trash` directory and returns a restore ID. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+
+For periodic history of visible notes and attachments, run the included script on a Linux host with Bash, Git, rsync, flock and GNU coreutils. Give it a dedicated private history directory outside the vault and an account with read access to the files.
+
+```sh
+./history/capture.sh /srv/notes/vault /srv/notes/history
+git --git-dir=/srv/notes/history/vault.git log -- 'Projects/Garden/Plan.md'
+git --git-dir=/srv/notes/history/vault.git show 'COMMIT:Projects/Garden/Plan.md' > recovered-plan.md
+```
+
+Each run commits visible changes to a local bare repository. A second run with identical files adds no commit. Hidden state and symlinks are excluded. Schedule it with your existing job runner at the recovery interval you need. The vault history contains private plaintext.
+
+For a full cold backup, stop the stack with `docker compose stop`. Back up the vault directory including hidden files, the pairing directory, `.env`, the history directory if enabled, and the Compose volumes for `couch`, `mirror-data` and `gateway-state`. Preserve file ownership and permissions. Store the backup privately on a second device, then run `docker compose up -d`. To restore, use the same Compose project name and configuration, restore these directories and volumes before startup, and rebuild with `docker compose up -d --build`. The observer recreates its socket. Keep your identity-provider registration and reverse-proxy configuration with your deployment records.
+
+## Test an installation
+
+On a disposable deployment with its original default-deny policy, run:
+
+```sh
+docker compose exec -T gateway python - < tests/smoke.py
+```
+
+The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
+
+The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
