@@ -1,11 +1,13 @@
 import asyncio
 import base64
+import os
 import time
 import uuid
 from unittest.mock import patch
 
 import policy
 import server
+import vaults
 
 
 def check(condition, message):
@@ -47,11 +49,18 @@ def run(folder):
     data = base64.b64encode(bytes(range(256))).decode()
     server.create_file(asset, data, "base64")
     check(server.read_file(asset, "base64")["content"] == data, "Attachment round trip")
+    asset_path = vaults.root() / asset
+    os.utime(asset_path, (946684800, 946684800))
+    deleted_mtime = asset_path.stat().st_mtime_ns
     moved = server.move_file(asset, folder + "/Design/layout.bin", server.read_file(asset, "base64")["revision"])
     receipt = server.delete_file(moved["path"], moved["revision"])
     check(server.delete_file(moved["path"], moved["revision"]) == receipt, "Retry delete")
     server.restore_file(receipt["restore_id"])
+    moved_path = vaults.root() / moved["path"]
+    restored_mtime = moved_path.stat().st_mtime_ns
+    check(restored_mtime > deleted_mtime, "Restore refreshes the file mtime")
     check(server.restore_file(receipt["restore_id"])["status"] == "already_restored", "Retry restore")
+    check(moved_path.stat().st_mtime_ns == restored_mtime, "Retry restore preserves the file mtime")
     check(server.read_file(moved["path"], "base64")["content"] == data, "Restored bytes")
     entry_id = str(uuid.uuid4())
     entry = server.create_log_entry(folder, entry_id, "# Garden visit\n")

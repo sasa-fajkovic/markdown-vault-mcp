@@ -1,5 +1,6 @@
 import base64
 import ctypes
+import errno
 import hashlib
 import hmac
 import json
@@ -339,11 +340,18 @@ def restore(ticket, guard):
                 raise ValueError("Expected a regular file in the trash")
             with parent(path, create=True) as (dest_fd, name):
                 try:
+                    os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+                try:
                     os.link(ticket, witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
                     if not os.path.samestat(stored, os.stat(witness, dir_fd=fd, follow_symlinks=False)):
                         raise ValueError("Restore witness does not match the deleted file")
                 os.fsync(fd)
+                os.utime(ticket, dir_fd=fd, follow_symlinks=False)
                 move_exclusive(fd, ticket, dest_fd, name)
                 os.fsync(dest_fd)
             status = "restored"
