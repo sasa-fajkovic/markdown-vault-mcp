@@ -15,7 +15,7 @@ class ObserverConnection(http.client.HTTPConnection):
 
 
 def request(endpoint, *, payload=None, **params):
-    conn = ObserverConnection("localhost", timeout=65 if endpoint in ("/versions", "/merge") else 8)
+    conn = ObserverConnection("localhost", timeout=65 if endpoint in ("/versions", "/merge", "/delete-base") else 8)
     try:
         if payload is None:
             conn.request("GET", endpoint + "?" + urlencode(params))
@@ -47,8 +47,10 @@ def status(path):
 
 
 def guard(path):
-    state = status(path)["state"]
+    result = status(path)
+    state = result["state"]
     if state == "conflict":
         raise ValueError("Unresolved LiveSync conflict. Resolve the competing versions before changing this path.")
     if state == "unknown":
         raise RuntimeError("LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
+    return result

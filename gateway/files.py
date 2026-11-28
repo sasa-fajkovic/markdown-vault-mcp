@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import time
 import unicodedata
 import uuid
 from itertools import islice
@@ -269,37 +270,75 @@ def delete_ticket(trash_fd, path, expected):
     return hmac.digest(key, path.encode() + b"\x00" + expected.encode(), "sha256").hex()[:32]
 
 
-def trash(path, expected):
+def trash(path, expected, observer):
     path_parts(path)
     (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
-    trash_fd = os.open(vaults.root() / ".brain-mcp-trash", DIRECTORY)
-    try:
-        ticket = delete_ticket(trash_fd, path, expected)
+    with directory([".brain-mcp-trash"]) as archive:
+        ticket = delete_ticket(archive, path, expected)
         metadata = ticket + ".json"
         receipt = {"restore_id": ticket, "path": path}
         try:
-            recorded = read_bytes(trash_fd, metadata)
+            record = json.loads(read_bytes(archive, metadata))
         except FileNotFoundError:
-            recorded = None
-        if recorded is not None:
-            if json.loads(recorded) != path:
-                raise ValueError("Trash receipt does not match this path")
+            record = None
+        if record is not None and record != path:
+            raise ValueError("Trash receipt does not match this path")
+        if record is not None:
             try:
-                stored = os.stat(ticket, dir_fd=trash_fd, follow_symlinks=False)
+                base_revision = read_bytes(archive, ticket + ".base").decode()
+            except FileNotFoundError:
+                read_bytes(archive, ticket)
+                return {**receipt, "sync_status": "legacy_unverified"}
+        if record is None:
+            with parent(path) as (fd, name):
+                data, current = snapshot(fd, name)
+                if current != expected:
+                    raise ValueError("The file changed. Read the latest revision first.")
+                digest = hashlib.sha256(data).hexdigest()
+                deadline = time.monotonic() + 5
+                while True:
+                    base = observer("/delete-base", path=path, digest=digest)
+                    if base["ready"]:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError("The sync server does not yet match this file. Retry after sync.")
+                    time.sleep(0.1)
+                check(fd, name, expected)
+                base_revision = base["revision"]
+                try:
+                    write_bytes(archive, ticket, data)
+                except FileExistsError:
+                    if read_bytes(archive, ticket) != data:
+                        raise ValueError("Archived bytes differ from the current file")
+                try:
+                    write_bytes(archive, ticket + ".base", base_revision.encode())
+                except FileExistsError:
+                    base_revision = read_bytes(archive, ticket + ".base").decode()
+                os.fsync(archive)
+                write_bytes(archive, metadata, json.dumps(path).encode())
+                os.fsync(archive)
+        try:
+            remote = read_bytes(archive, ticket + ".confirmed").decode()
+        except FileNotFoundError:
+            try:
+                with parent(path) as (fd, name):
+                    if snapshot(fd, name)[1] != expected and not observer("/status", path=path).get("remote_deleted"):
+                        raise ValueError("The file changed. Read the latest revision first.")
             except FileNotFoundError:
                 pass
-            else:
-                if not stat.S_ISREG(stored.st_mode):
-                    raise ValueError("Expected a regular file in the trash")
-                return receipt
-        with parent(path) as (fd, name):
-            check(fd, name, expected)
-            if recorded is None:
-                write_bytes(trash_fd, metadata, json.dumps(path).encode())
-            move_exclusive(fd, name, trash_fd, ticket)
-        return receipt
-    finally:
-        os.close(trash_fd)
+            remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
+            write_bytes(archive, ticket + ".confirmed", remote.encode())
+            os.fsync(archive)
+        deadline = time.monotonic() + 4
+        while True:
+            try:
+                with parent(path) as (fd, name):
+                    _, current = snapshot(fd, name)
+            except FileNotFoundError:
+                return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
+            if current != expected or time.monotonic() >= deadline:
+                return {**receipt, "sync_status": "remote_confirmed_check_mirror", "remote_revision": remote}
+            time.sleep(0.05)
 
 
 def restore(ticket, guard):
@@ -316,11 +355,20 @@ def restore(ticket, guard):
         else:
             path_parts(path)
             guard(path)
-            remove_restore_witness(fd, witness)
+            remove_restore_markers(fd, ticket)
             return {"path": path, "status": "already_restored"}
         path = json.loads(read_bytes(fd, metadata))
+        try:
+            read_bytes(fd, ticket + ".base")
+        except FileNotFoundError:
+            deletion = None
+        else:
+            try:
+                deletion = read_bytes(fd, ticket + ".confirmed").decode()
+            except FileNotFoundError:
+                raise ValueError("Deletion has not been confirmed. Retry the original delete first.") from None
         path_parts(path)
-        guard(path)
+        state = guard(path)
         try:
             stored = os.stat(ticket, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -345,6 +393,8 @@ def restore(ticket, guard):
                     pass
                 else:
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+                if deletion and not state.get("remote_deleted"):
+                    raise ValueError("The remote path changed after deletion. Inspect its current version before restoring.")
                 try:
                     os.link(ticket, witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
@@ -358,12 +408,14 @@ def restore(ticket, guard):
         os.fsync(fd)
         move_exclusive(fd, metadata, fd, completed)
         os.fsync(fd)
-        remove_restore_witness(fd, witness)
+        remove_restore_markers(fd, ticket)
         return {"path": path, "status": status}
 
 
-def remove_restore_witness(fd, witness):
-    try:
-        os.unlink(witness, dir_fd=fd)
-    except FileNotFoundError:
-        pass
+def remove_restore_markers(fd, ticket):
+    for suffix in (".restoring", ".base", ".confirmed"):
+        try:
+            os.unlink(ticket + suffix, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+    os.fsync(fd)

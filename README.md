@@ -79,7 +79,7 @@ Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, 
 | Task | Tools |
 | --- | --- |
 | Navigate notes and local guidance | `list_files`, `search`, `get_folder_instructions` |
-| Read and write | `read_file`, `create_file`, `edit_file`, `move_file` |
+| Read and write | `read_file`, `read_lines`, `create_file`, `edit_file`, `move_file` |
 | Work with one heading | `list_sections`, `read_section`, `replace_section` |
 | Capture a retry-safe event | `create_log_entry` |
 | Delete and recover | `delete_file`, `restore_file` |
@@ -91,7 +91,9 @@ Paths are relative to the vault. Place attachments with the material they suppor
 
 ## History, backup and recovery
 
-An agent deletion moves one file into the server vault's hidden `.brain-mcp-trash` directory and returns a restore ID. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
+
+An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
 
 For periodic history of visible notes and attachments, run the included script on a Linux host with Bash, Git, rsync, flock and GNU coreutils. Give it a dedicated private history directory outside the vault and an account with read access to the files.
 

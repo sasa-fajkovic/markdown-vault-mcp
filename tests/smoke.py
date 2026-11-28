@@ -31,6 +31,21 @@ def run(folder):
     check(note in server.search("Sow in spring."), "Search")
     check(any(e["path"] == note for e in server.list_files(folder=folder, recursive=True)), "Folder tree")
     check(isinstance(server.get_folder_instructions(note), list), "Instruction discovery")
+    preamble = folder + "/Decision.md"
+    long_line = "📗" * 12001
+    text = "Decision adopted.\r\n" + long_line + "\r## Details\n" + "detail\n" * 10000
+    version = server.create_file(preamble, text)["revision"]
+    first = server.read_lines(preamble, limit=1)
+    check(first["content"] == "Decision adopted.\r\n" and first["next"]["start_line"] == 2, "Read preamble")
+    second = server.read_lines(preamble, revision=version, **first["next"])
+    check(second["content"] == long_line[:12000], "Bound huge line")
+    third = server.read_lines(preamble, revision=version, limit=1, **second["next"])
+    check(second["content"] + third["content"] == long_line + "\r", "Recover split Unicode line")
+    last = server.read_lines(preamble, start_line=10003)
+    check(last["content"] == "detail\n" and last["next"] is None, "End of file")
+    expect(ValueError, server.read_lines, preamble, 10004)
+    server.edit_file(preamble, version, "Updated\n")
+    expect(ValueError, server.read_lines, preamble, 1, 1, 1, version)
     outline = server.list_sections(note)
     section = outline["sections"][1]["section_id"]
     check("spring" in server.read_section(note, section, outline["revision"])["content"], "Section read")
@@ -62,6 +77,34 @@ def run(folder):
     check(server.restore_file(receipt["restore_id"])["status"] == "already_restored", "Retry restore")
     check(moved_path.stat().st_mtime_ns == restored_mtime, "Retry restore preserves the file mtime")
     check(server.read_file(moved["path"], "base64")["content"] == data, "Restored bytes")
+    interrupted = folder + "/Interrupted.md"
+    version = server.create_file(interrupted, "keep this")["revision"]
+    request = server.conflicts.request
+
+    def lose_reply(endpoint, **kwargs):
+        result = request(endpoint, **kwargs)
+        if endpoint == "/delete":
+            raise RuntimeError("Dropped reply after remote commit")
+        return result
+
+    deadline = time.monotonic() + 20
+    while True:
+        version = server.read_file(interrupted)["revision"]
+        with patch.object(server.conflicts, "request", side_effect=lose_reply):
+            try:
+                server.delete_file(interrupted, version)
+            except ValueError as error:
+                if str(error) != "The file changed. Read the latest revision first." or time.monotonic() >= deadline:
+                    raise
+                continue
+            except RuntimeError as error:
+                check(str(error) == "Dropped reply after remote commit", "Reached the intended retry boundary")
+                break
+            raise AssertionError("Expected reply to be lost")
+    retried = server.delete_file(interrupted, version)
+    check(retried["sync_status"] == "confirmed", "Recover committed delete after lost reply")
+    server.restore_file(retried["restore_id"])
+    check(server.read_file(interrupted)["content"] == "keep this", "Restore after interrupted delete")
     entry_id = str(uuid.uuid4())
     entry = server.create_log_entry(folder, entry_id, "# Garden visit\n")
     check(server.create_log_entry(folder, entry_id, "# Garden visit\n")["path"] == entry["path"], "Retry log entry")
@@ -80,7 +123,7 @@ def main():
             with policy.database() as db:
                 db.executemany("INSERT INTO rules VALUES (?,?,?,?)",
                                [(policy.OWNER, client, op, "allow") for op in policy.OPERATIONS])
-            check(len(asyncio.run(server.mcp.list_tools())) == 17, "Tool registration")
+            check(len(asyncio.run(server.mcp.list_tools())) == 18, "Tool registration")
             run(folder)
         finally:
             with policy.database() as db:
