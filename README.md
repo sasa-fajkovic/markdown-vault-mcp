@@ -120,3 +120,7 @@ docker compose exec -T gateway python - < tests/smoke.py
 The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
 
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
+
+## License
+
+Markdown Vault MCP is licensed under the [GNU Affero General Public License, version 3.0](LICENSE) (AGPL-3.0-only).
