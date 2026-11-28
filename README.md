@@ -16,11 +16,11 @@ Obsidian + Self-hosted LiveSync
 
 The server running the mirror and gateway can read the notes. LiveSync encrypts document content and obfuscates paths in CouchDB. A connected agent receives the content it reads. Tailscale provides device connectivity. Hosted agents need a separate, publicly reachable HTTPS gateway.
 
-For service boundaries, deployment checks, recovery and optional clients, see [Rehearse a deployment](docs/deployment.md).
+For an optional browser client, see [Run Obsidian in a browser](docs/deployment.md#run-obsidian-in-a-browser). For service boundaries, deployment checks and recovery, see [Rehearse a deployment](docs/deployment.md).
 
 ## Start a fresh vault
 
-You need Docker with Compose, an HTTPS reverse proxy for the gateway, and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
+You need Docker with Compose, an HTTPS route to the gateway (reverse proxy or tunnel), and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
 
 1. Copy the environment template and restrict access.
 
@@ -74,7 +74,9 @@ docker compose exec -T gateway python policy.py pending
 docker compose exec -T gateway python policy.py approve REQUEST_ID
 ```
 
-Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. Substitute `claude` to configure Claude. An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. Pending requests include the arguments, which may contain note text. Keep gateway state and its backups private.
+Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. Substitute `claude` to configure Claude. The separate `instructions` rule defaults to `deny` and applies to MCP changes to `AGENTS.md`, including both ends of a move, restores to an instructions path and conflict merges. The gateway uses the stricter of the two rules and issues at most one approval request. To enable per-request owner review, run `docker compose exec -T gateway python policy.py set chatgpt instructions ask`. Obsidian and direct filesystem access retain their own permissions.
+
+An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. Pending requests show argument metadata, including note-body size and SHA-256 when supplied. The full arguments are bound to the approval by a fingerprint. Opening existing gateway state removes stored note bodies from approval rows without changing their fingerprints. Expired rows are removed on authorized operations or policy administration. Keep gateway state and earlier backups private.
 
 ## Tools
 
@@ -96,6 +98,10 @@ Paths are relative to the vault. Place attachments with the material they suppor
 For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
 
 An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+
+To preview removal of trash payloads confirmed more than 90 days ago, run `docker compose exec -T gateway python policy.py purge-trash --older-than-days 90`. Add `--apply` to remove eligible payloads. The command keeps receipt metadata and skips legacy, unconfirmed and interrupted restores. Purged bytes require history or backup recovery. Trash stays intact until the operator runs a purge.
+
+Whole-file edits and section replacements save the exact previous file in the hidden `.brain-mcp-edits` directory before overwriting it. The gateway keeps up to 32 archives per vault, shared across all files. Each ZIP contains `metadata.json` with the original path and revision, and `content` with the previous bytes. Inspect `metadata.json` and extract `content` to a separate location before reapplying changes. Conflict merges write directly to CouchDB. Read their competing revisions before merging. Native edits and conflict merges rely on sync history and backups.
 
 For periodic history of visible notes and attachments, run the included script on a Linux host with Bash, Git, rsync, flock and GNU coreutils. Give it a dedicated private history directory outside the vault and an account with read access to the files.
 
@@ -120,6 +126,8 @@ docker compose exec -T gateway python - < tests/smoke.py
 The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
 
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
+
+[Dependabot](.github/dependabot.yml) checks the gateway’s Python packages and base image and the Compose images weekly. The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Rebuild and run the smoke test before merging updates.
 
 ## License
 

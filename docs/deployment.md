@@ -14,6 +14,10 @@ Use one Compose project per owner. Clone the repository, check out the revision 
 
 An existing reverse proxy or tunnel can serve the gateway. For Cloudflare Tunnel, create a published hostname for the whole gateway origin. A tunnel process on the Docker host can reach `http://127.0.0.1:18080`. A sidecar on the gateway's Compose network would use `http://gateway:8080`. Configure the tunnel and DNS in your own account and store its credentials privately. Keep the device sync endpoint off the public route. [Cloudflare Tunnel setup](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
 
+The mirror, observer and gateway run as UID 16842. On upgrade, `docker compose up -d --build` runs a one-shot job that prepares the observer socket volume. The job mounts only that volume. The observer recreates the socket under its own UID.
+
+The gateway limits OAuth traffic and reserves space on its state volume. [OAuth ingress and storage](oauth-storage.md)
+
 ## Verify a fresh installation
 
 1. Use new empty directories and a unique Compose project name for a rehearsal. On a host already running a vault, choose unused `MCP_BIND_PORT` and `SYNC_BIND_PORT` in the rehearsal environment, and give the test its own routes and identity registration. Run all Compose commands with the same project name.
@@ -37,7 +41,7 @@ Restart the original after taking the snapshot. For a drill, restore into empty 
 
 ### Volume archive example for a Linux Docker host
 
-Run this from the Compose directory with a shell that stops on errors. Use the actual project name shown by `docker compose ls`. Run with permission to read every file and preserve numeric owners. Set `backup_dir` to a new, absolute staging path on private encrypted storage. The example assumes the default bind mounts under `local/`. Archive any custom bind sources and optional history directory separately. The tar files contain plaintext credentials and note data.
+Run this from the Compose directory with `jq` available on the Linux host. Use the actual project name shown by `docker compose ls`. Run with permission to read every file and preserve numeric owners. Set `backup_dir` to a new, absolute staging path on private encrypted storage. The example assumes the default bind mounts under `local/`. Archive any custom bind sources and optional history directory separately. The tar files contain plaintext credentials and note data.
 
 ```sh
 set -eu
@@ -45,7 +49,7 @@ umask 077
 : "${COMPOSE_PROJECT_NAME:?Export the existing Compose project name}"
 : "${backup_dir:?Set a new absolute private backup path}"
 mkdir -m 700 "$backup_dir"
-helper_image=$(docker compose config --images mirror)
+helper_image=$(docker compose config --format json | jq -er .services.mirror.image)
 docker compose stop
 tar --numeric-owner -cpf "$backup_dir/host.tar" .env local
 for volume in couch mirror-data gateway-state; do
@@ -69,7 +73,7 @@ set -eu
 : "${backup_dir:?Set the absolute verified backup path}"
 tar --numeric-owner -xpf "$backup_dir/host.tar"
 docker compose create --build
-helper_image=$(docker compose config --images mirror)
+helper_image=$(docker compose config --format json | jq -er .services.mirror.image)
 for volume in couch mirror-data gateway-state; do
   name="${COMPOSE_PROJECT_NAME}_$volume"
   docker volume inspect "$name" >/dev/null
@@ -91,3 +95,21 @@ Fresh provisioning generates new identities and encryption material. At cutover,
 The stack works with ordinary files. Obsidian's desktop and mobile apps can pair with the same sync database. Self-hosted LiveSync can also synchronize selected hidden settings files. Review the contents of each file, initialize the source and each receiver deliberately, and test on a disposable pair first. Workspaces, plugin credentials and device connection profiles should remain device-local. App-wide settings live outside the vault. [Hidden File Sync guide](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/tips/hidden-file-sync.md) · [Obsidian storage](https://obsidian.md/help/data-storage)
 
 For browser access, the LinuxServer image streams a desktop Obsidian session. Give it its own persistent profile and separately paired vault directory. Protect its HTTPS and WebSocket endpoint with private network access or a dedicated authenticated browser route. Its default desktop can expose a terminal. The core Compose stack has no browser desktop dependency. [Obsidian downloads](https://obsidian.md/download) · [LinuxServer image and security](https://docs.linuxserver.io/images/docker-obsidian/#security)
+
+## Run Obsidian in a browser
+
+The optional [Compose overlay](../compose.web.yaml) streams a single user's Obsidian desktop. The base stack and native clients run independently of it. Use a separate browser profile and a fresh vault for each owner. All browsers signed in to one desktop share that user's session.
+
+1. From the repository root, create a private login password once. Save it in a password manager. The secret file must contain the password with no trailing newline. The default username is `notes`. Set `WEB_USER`, `WEB_PASSWORD_FILE` or `WEB_BIND_PORT` in `.env` to override the defaults.
+
+   ```sh
+   mkdir -p local
+   (umask 077 && set -C && python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_hex(32))' > local/web-password)
+   docker compose -f compose.yaml -f compose.web.yaml up -d obsidian-web
+   ```
+
+2. Route a private HTTPS origin to `http://127.0.0.1:13000` on the Docker host. The route must forward WebSocket upgrades. Open the origin and sign in. Expose only the OAuth-protected MCP origin to hosted agents. The browser and CouchDB can stay private. Routing software, DNS and certificates are operator choices.
+3. In the streamed desktop create a new vault inside `/config`, enable the Self-hosted LiveSync community plugin and import the same device pairing profile used by the native clients. Choose **Join this device**, then **LiveSync**. The private sync URL must be reachable from inside the container. If that device address only works on your VPN clients, configure a sync address reachable from the container before starting replication. On the shared Compose network the internal CouchDB address is `http://couchdb:5984`. Keep the database name, credentials and encryption settings from the pairing profile.
+4. Create a disposable note in the browser, check it on a native client, then edit it there and check the return trip. Stop just the browser with `docker compose -f compose.yaml -f compose.web.yaml stop obsidian-web`. Its profile survives recreation in the named `web-profile` volume. Before replacing or discarding that profile, confirm any pending edits reached another replica.
+
+The browser's persistent profile contains plaintext notes and private client settings. Keep its backups private. Obsidian is distributed under its own terms, and the container downloads independently of this repository. [Obsidian license](https://obsidian.md/license) · [Image documentation](https://docs.linuxserver.io/images/docker-obsidian/)

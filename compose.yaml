@@ -1,6 +1,13 @@
-x-sync-image: &sync-image ghcr.io/vrtmrz/livesync-cli@sha256:cf9c28ca544e5e84e8825185a81032559c5503ad812c6cd66be4a714bca78a4f
+x-sync: &sync
+  image: ghcr.io/vrtmrz/livesync-cli:latest@sha256:cf9c28ca544e5e84e8825185a81032559c5503ad812c6cd66be4a714bca78a4f
+x-hardening: &hardening
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    options: {max-size: 5m, max-file: "2"}
 services:
   couchdb:
+    <<: *hardening
     user: "5984:5984"
     image: couchdb:3@sha256:0ba6b4b8dd823232185fa2c7de04634b925be62f97c9b7cbece7dd9119470e17
     environment:
@@ -18,9 +25,17 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 256
   provision:
+    <<: [*sync, *hardening]
     profiles: [setup]
-    image: *sync-image
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    read_only: true
+    mem_limit: 384m
+    cpus: 0.5
+    pids_limit: 96
     entrypoint: ["node", "/setup.cjs"]
     environment:
       COUCHDB_USER: ${COUCHDB_USER}
@@ -33,9 +48,14 @@ services:
       - ${PAIRING_DIR:-./local/pairing}:/pairing
       - mirror-data:/data
   mirror:
-    image: *sync-image
+    <<: [*sync, *hardening]
     user: "16842:16842"
     init: true
+    read_only: true
+    tmpfs: ["/tmp:size=32m,nosuid,nodev"]
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
     environment:
       HOME: /data
     entrypoint: ["livesync-cli"]
@@ -46,8 +66,25 @@ services:
     depends_on:
       couchdb: {condition: service_healthy}
     restart: unless-stopped
+  observer-socket-init:
+    <<: [*sync, *hardening]
+    user: "0:0"
+    cap_add: [CHOWN, FOWNER]
+    read_only: true
+    network_mode: none
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 32
+    entrypoint: ["/bin/sh", "-ec", "chmod 0700 /run/brain-conflicts && chown 16842:16842 /run/brain-conflicts"]
+    volumes:
+      - observer-socket:/run/brain-conflicts
   observer:
-    image: *sync-image
+    <<: [*sync, *hardening]
+    user: "16842:16842"
+    read_only: true
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
     entrypoint: ["node", "/observer.cjs"]
     volumes:
       - ./sync/observer.cjs:/observer.cjs:ro
@@ -55,9 +92,16 @@ services:
       - observer-socket:/run/brain-conflicts
     depends_on:
       couchdb: {condition: service_healthy}
+      observer-socket-init: {condition: service_completed_successfully}
     restart: unless-stopped
   gateway:
+    <<: *hardening
     build: ./gateway
+    read_only: true
+    tmpfs: ["/tmp:size=32m,nosuid,nodev"]
+    mem_limit: 384m
+    cpus: 0.6
+    pids_limit: 96
     environment:
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:?Set gateway HTTPS URL}
       OIDC_PROVIDER: ${OIDC_PROVIDER:-discovery}
@@ -65,6 +109,8 @@ services:
       OIDC_ID: ${OIDC_ID:?Set OIDC client ID}
       OIDC_SECRET: ${OIDC_SECRET:?Set OIDC client secret}
       OIDC_SUBJECT: ${OIDC_SUBJECT:?Set OIDC subject}
+      OAUTH_MIN_FREE_BYTES: ${OAUTH_MIN_FREE_BYTES:-134217728}
+      OAUTH_MIN_FREE_INODES: ${OAUTH_MIN_FREE_INODES:-1024}
     ports:
       - "127.0.0.1:${MCP_BIND_PORT:-18080}:8080"
     volumes:

@@ -351,11 +351,8 @@ async function serve() {
         }
     });
     try { fs.unlinkSync(socket); } catch (e) { if (e.code !== "ENOENT") throw e; }
-    process.umask(0o117);
-    server.listen(socket, () => {
-        fs.chownSync(socket, 0, 16842);
-        fs.chmodSync(socket, 0o660);
-    });
+    process.umask(0o177);
+    server.listen(socket);
 }
 
 if (require.main === module) serve().catch(() => { console.error("Conflict observer unavailable"); process.exitCode = 1; });

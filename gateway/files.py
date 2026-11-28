@@ -1,8 +1,10 @@
 import base64
 import ctypes
 import errno
+import fcntl
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -10,12 +12,15 @@ import stat
 import time
 import unicodedata
 import uuid
+import zipfile
 from itertools import islice
 from contextlib import contextmanager
 from pathlib import Path
 
 import vaults
 LIMIT = 4 * 1024 * 1024
+EDIT_ARCHIVE_LIMIT = 32
+EDIT_ARCHIVE = ".brain-mcp-edits"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 
@@ -36,6 +41,10 @@ def path_parts(path):
 def check_placement(path):
     if any(folder.strip().casefold() == "attachments" for folder in path_parts(path)[:-1]):
         raise ValueError("Use a descriptive project or topic folder instead of a generic Attachments folder.")
+
+
+def changes_instructions(*paths):
+    return any(part.casefold() == "agents.md" for path in paths for part in path_parts(path))
 
 
 @contextmanager
@@ -195,11 +204,49 @@ def save(path, content, encoding, expected=None):
     if len(data) > LIMIT:
         raise ValueError("File exceeds 4 MiB")
     with parent(path, create=expected is None) as (fd, name):
-        saved = write_bytes(fd, name, data, expected, 0o660)
+        saved = write_bytes(fd, name, data, expected, 0o660,
+                            before_replace=lambda previous: archive_edit(path, expected, previous))
     return {"path": path, "revision": saved}
 
 
-def write_bytes(fd, name, data, expected=None, mode=0o600):
+def archive_edit(path, expected, data):
+    with directory([]) as root:
+        try:
+            os.mkdir(EDIT_ARCHIVE, mode=0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        else:
+            os.fsync(root)
+    key = hashlib.sha256((path + "\0" + expected).encode()).hexdigest()
+    name = key + ".zip"
+    with directory([EDIT_ARCHIVE]) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        entries = []
+        existed = False
+        for entry in os.listdir(fd):
+            if re.fullmatch(r"\.brain-write-[a-f0-9]{32}", entry):
+                os.unlink(entry, dir_fd=fd)
+            elif re.fullmatch(r"[a-f0-9]{64}\.zip", entry):
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Expected a regular edit archive")
+                if entry == name:
+                    existed = True
+                else:
+                    entries.append((info.st_mtime_ns, entry))
+        if not existed:
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as bundle:
+                bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
+                bundle.writestr("content", data)
+            write_bytes(fd, name, payload.getvalue())
+            os.fsync(fd)
+        for _, entry in sorted(entries)[:max(0, len(entries) - EDIT_ARCHIVE_LIMIT + 1)]:
+            os.unlink(entry, dir_fd=fd)
+        os.fsync(fd)
+
+
+def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
     temp = ".brain-write-" + uuid.uuid4().hex
     with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=fd), "wb") as stream:
         try:
@@ -209,6 +256,11 @@ def write_bytes(fd, name, data, expected=None, mode=0o600):
             if expected is None:
                 move_exclusive(fd, temp, fd, name)
             else:
+                if before_replace is not None:
+                    previous, current = snapshot(fd, name)
+                    if current != expected:
+                        raise ValueError("The file changed. Read the latest revision first.")
+                    before_replace(previous)
                 check(fd, name, expected)
                 os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
             return revision(os.fstat(stream.fileno()), data)
@@ -274,6 +326,7 @@ def trash(path, expected, observer):
     path_parts(path)
     (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
     with directory([".brain-mcp-trash"]) as archive:
+        fcntl.flock(archive, fcntl.LOCK_EX)
         ticket = delete_ticket(archive, path, expected)
         metadata = ticket + ".json"
         receipt = {"restore_id": ticket, "path": path}
@@ -341,23 +394,38 @@ def trash(path, expected, observer):
             time.sleep(0.05)
 
 
-def restore(ticket, guard):
+def restore_path(ticket):
+    if not re.fullmatch("[a-f0-9]{32}", ticket):
+        raise ValueError("Invalid restore ID")
+    with directory([".brain-mcp-trash"]) as fd:
+        try:
+            return json.loads(read_bytes(fd, ticket + ".restored"))
+        except FileNotFoundError:
+            return json.loads(read_bytes(fd, ticket + ".json"))
+
+
+def restore(ticket, guard, expected_path=None):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
         raise ValueError("Invalid restore ID")
     metadata = ticket + ".json"
     completed = ticket + ".restored"
     witness = ticket + ".restoring"
     with directory([".brain-mcp-trash"]) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             path = json.loads(read_bytes(fd, completed))
         except FileNotFoundError:
             pass
         else:
             path_parts(path)
+            if expected_path is not None and expected_path != path:
+                raise ValueError("The restore path changed. Retry the restore.")
             guard(path)
             remove_restore_markers(fd, ticket)
             return {"path": path, "status": "already_restored"}
         path = json.loads(read_bytes(fd, metadata))
+        if expected_path is not None and expected_path != path:
+            raise ValueError("The restore path changed. Retry the restore.")
         try:
             read_bytes(fd, ticket + ".base")
         except FileNotFoundError:
@@ -372,7 +440,10 @@ def restore(ticket, guard):
         try:
             stored = os.stat(ticket, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
-            original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
+            try:
+                original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                raise ValueError("Archived bytes are unavailable. Check vault history or a backup.") from None
             uncertain = "Restore was interrupted. Check the original path and vault history."
             try:
                 with parent(path) as (dest_fd, name):
@@ -419,3 +490,33 @@ def remove_restore_markers(fd, ticket):
         except FileNotFoundError:
             pass
     os.fsync(fd)
+
+
+def purge_trash(days, apply=False):
+    if days < 1:
+        raise ValueError("Trash retention must be at least one day")
+    cutoff = time.time() - days * 86400
+    try:
+        with directory([".brain-mcp-trash"]) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            names = set(os.listdir(fd))
+            expired = []
+            for name in sorted(names):
+                if not re.fullmatch(r"[a-f0-9]{32}\.confirmed", name):
+                    continue
+                ticket = name.removesuffix(".confirmed")
+                required = (ticket, ticket + ".base", ticket + ".json", name)
+                if not names.issuperset(required) or ticket + ".restoring" in names:
+                    continue
+                records = [os.stat(entry, dir_fd=fd, follow_symlinks=False) for entry in required]
+                if all(stat.S_ISREG(info.st_mode) for info in records) and records[-1].st_mtime < cutoff:
+                    expired.append(ticket)
+            if apply:
+                for ticket in expired:
+                    os.unlink(ticket, dir_fd=fd)
+                os.fsync(fd)
+            return len(expired)
+    except FileNotFoundError:
+        if (vaults.root() / ".brain-mcp-trash").exists():
+            raise
+        return 0

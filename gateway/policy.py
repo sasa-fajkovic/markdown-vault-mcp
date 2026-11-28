@@ -8,6 +8,7 @@ import uuid
 from contextlib import closing, contextmanager
 
 OPERATIONS = ("list", "search", "read", "create", "edit", "move", "delete", "restore")
+RULE_OPERATIONS = (*OPERATIONS, "instructions")
 OWNER = os.environ["OIDC_SUBJECT"]
 if not OWNER.strip():
     raise ValueError("Set OIDC_SUBJECT to the vault owner’s exact subject claim")
@@ -17,6 +18,7 @@ if not OWNER.strip():
 def database():
     with closing(sqlite3.connect("/state/policy.sqlite", timeout=10)) as db, db:
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA secure_delete=ON")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS rules (
                 person TEXT, client TEXT, operation TEXT, mode TEXT,
@@ -27,6 +29,14 @@ def database():
             CREATE TABLE IF NOT EXISTS clients (
                 person TEXT, client TEXT, PRIMARY KEY (person,client));
         """)
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                UPDATE requests SET arguments=json_remove(arguments, '$.content')
+                WHERE json_type(arguments, '$.content') IS NOT NULL;
+                PRAGMA user_version=1;
+                COMMIT;
+            """)
         yield db
 
 
@@ -37,17 +47,22 @@ def mode_for(db, person, client, operation):
     return row["mode"] if row else "deny"
 
 
-def authorize(person, client, operation, arguments):
+def authorize(person, client, operation, arguments, *, instructions=False):
     if person != OWNER or not client or operation not in OPERATIONS:
         raise PermissionError("Access denied")
-    encoded = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+    bound_arguments = {**arguments, "instructions": True} if instructions else arguments
+    encoded = json.dumps(bound_arguments, ensure_ascii=False, sort_keys=True)
     signature = hashlib.sha256(encoded.encode()).hexdigest()
     now = int(time.time())
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT OR IGNORE INTO clients VALUES (?,?)", (person, client))
         mode = mode_for(db, person, client, operation)
+        if instructions:
+            instruction_mode = mode_for(db, person, client, "instructions")
+            mode = max((mode, instruction_mode), key=("allow", "ask", "deny").index)
         if mode == "allow":
+            db.execute("DELETE FROM requests WHERE expires < ?", (now,))
             return
         if mode != "ask":
             raise PermissionError("Denied by your rule for this operation")
@@ -63,8 +78,13 @@ def authorize(person, client, operation, arguments):
         else:
             ticket = row["id"] if row else uuid.uuid4().hex
             if not row:
+                summary = bound_arguments.copy()
+                if "content" in summary:
+                    content = summary.pop("content").encode()
+                    summary["content_bytes"] = len(content)
+                    summary["content_sha256"] = hashlib.sha256(content).hexdigest()
                 db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
-                           (ticket, person, client, operation, encoded, signature, "pending", now + 600))
+                           (ticket, person, client, operation, json.dumps(summary), signature, "pending", now + 600))
             message = f"Owner approval required for {ticket}. Retry the identical call after approval."
     raise PermissionError(message)
 
@@ -74,18 +94,32 @@ def main():
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("clients")
     commands.add_parser("pending")
+    purge = commands.add_parser("purge-trash")
+    purge.add_argument("--older-than-days", type=int, required=True)
+    purge.add_argument("--apply", action="store_true")
     rule = commands.add_parser("set")
     rule.add_argument("client")
-    rule.add_argument("operation", choices=OPERATIONS)
+    rule.add_argument("operation", choices=RULE_OPERATIONS)
     rule.add_argument("mode", choices=("allow", "ask", "deny"))
     for action in ("approve", "decline"):
         commands.add_parser(action).add_argument("id")
     args = parser.parse_args()
+    if args.cmd == "purge-trash":
+        if args.older_than_days < 1:
+            parser.error("Trash retention must be at least one day")
+        import files
+        count = files.purge_trash(args.older_than_days, args.apply)
+        print(json.dumps({"purged" if args.apply else "eligible": count}))
+        return
     with database() as db:
+        db.execute("DELETE FROM requests WHERE expires < unixepoch()")
         if args.cmd == "set":
             db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?,?)", (OWNER, args.client, args.operation, args.mode))
             db.execute("DELETE FROM requests WHERE person=? AND (client=? OR ?='*') AND operation=?",
                        (OWNER, args.client, args.client, args.operation))
+            if args.operation == "instructions":
+                db.execute("""DELETE FROM requests WHERE person=? AND (client=? OR ?='*')
+                              AND json_extract(arguments, '$.instructions')=1""", (OWNER, args.client, args.client))
         elif args.cmd in ("approve", "decline"):
             status = "approved" if args.cmd == "approve" else "declined"
             if not db.execute("UPDATE requests SET status=? WHERE id=? AND status='pending' AND expires>=?",
