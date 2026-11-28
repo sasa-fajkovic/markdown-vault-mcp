@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -132,10 +133,33 @@ def check_archives(root):
         rejected(OSError, "fixture archive failure", server.edit_file, path, current, "failed")
     assert (root / path).read_bytes() == b""
 
-    with patch.object(files, "EDIT_ARCHIVE_LIMIT", 2):
-        newest = server.edit_file(path, current, "newest")["revision"]
-        server.edit_file(path, newest, "next")
-    assert archived(root) == {current: (path, b""), newest: (path, b"newest")}
+    bulk = {}
+    for index in range(40):
+        bulk_path = f"Bulk/Note {index}.md"
+        previous = f"Original note {index}.\n"
+        version = server.create_file(bulk_path, previous)["revision"]
+        server.edit_file(bulk_path, version, f"Edited note {index}.\n")
+        bulk[version] = (bulk_path, previous.encode())
+    entries.update(bulk)
+    assert archived(root) == entries
+
+    directory = root / files.EDIT_ARCHIVE
+    bundles = sorted(directory.glob("*.zip"))
+    with patch.object(files, "EDIT_ARCHIVE_MAX_FILES", len(bundles)):
+        rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
+        assert archived(root) == entries and (root / path).read_bytes() == b""
+        oldest = bundles[0]
+        with zipfile.ZipFile(oldest) as bundle:
+            aged_revision = json.loads(bundle.read("metadata.json"))["revision"]
+        aged = time.time() - files.EDIT_ARCHIVE_MIN_AGE - 60
+        os.utime(oldest, (aged, aged))
+        with patch.object(files, "EDIT_ARCHIVE_MAX_BYTES", sum(item.stat().st_size for item in bundles[1:])):
+            rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
+        assert archived(root) == entries and (root / path).read_bytes() == b""
+        server.edit_file(path, current, "next")
+    del entries[aged_revision]
+    entries[current] = (path, b"")
+    assert archived(root) == entries
 
 
 def check_trash(root):
@@ -154,34 +178,68 @@ def check_trash(root):
     rejected(ValueError, "Archived bytes are unavailable", server.restore_file, expired)
 
 
-def check_migration():
-    with policy.database() as db:
-        record = json.dumps({"path": "old.md", "content": "previously persisted body"})
-        db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
-                   ("old", OWNER, CLIENT, "edit", record, "old-fingerprint", "approved", int(time.time()) + 600))
-        db.execute("PRAGMA user_version=0")
-    with policy.database() as db:
-        row = db.execute("SELECT arguments,fingerprint,status FROM requests WHERE id='old'").fetchone()
-        assert json.loads(row["arguments"]) == {"path": "old.md"}
-        assert row["fingerprint"] == "old-fingerprint" and row["status"] == "approved"
-        db.execute("DELETE FROM requests WHERE id='old'")
+def check_migration(state):
+    class InterruptedVacuum(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "VACUUM":
+                raise sqlite3.OperationalError("fixture vacuum interrupted")
+            return super().execute(sql, *args)
+
+    connect = sqlite3.connect
+    for version in (0, 1):
+        with policy.database():
+            pass
+        saved_arguments = {"path": "old.md"}
+        old_body = f"Previously persisted note body for schema {version}."
+        deleted_body = f"Deleted approval body for schema {version}. "
+        expires = int(time.time()) + 600
+        with closing(connect(state)) as db, db:
+            db.execute("PRAGMA secure_delete=OFF")
+            db.execute(f"PRAGMA user_version={version}")
+            db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
+                       ("deleted", OWNER, CLIENT, "edit", json.dumps({"content": deleted_body * 4096}),
+                        "discarded-fingerprint", "pending", expires))
+            db.execute("DELETE FROM requests WHERE id='deleted'")
+            old_arguments = {**saved_arguments, "content": old_body} if version == 0 else saved_arguments
+            db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
+                       ("old", OWNER, CLIENT, "edit", json.dumps(old_arguments),
+                        "old-fingerprint", "approved", expires))
+        assert deleted_body.encode() in state.read_bytes()
+        if version == 0:
+            assert old_body.encode() in state.read_bytes()
+        with patch.object(policy.sqlite3, "connect",
+                          side_effect=lambda *args, **kw: connect(*args, factory=InterruptedVacuum, **kw)):
+            rejected(sqlite3.OperationalError, "fixture vacuum interrupted", policy.database().__enter__)
+        with closing(connect(state)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == version
+        with policy.database() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
+            row = db.execute("SELECT arguments,fingerprint,status FROM requests WHERE id='old'").fetchone()
+            assert json.loads(row["arguments"]) == saved_arguments
+            assert row["fingerprint"] == "old-fingerprint" and row["status"] == "approved"
+            db.execute("DELETE FROM requests WHERE id='old'")
+        assert deleted_body.encode() not in state.read_bytes() and old_body.encode() not in state.read_bytes()
+        with patch.object(policy.sqlite3, "connect",
+                          side_effect=lambda *args, **kw: connect(*args, factory=InterruptedVacuum, **kw)):
+            with policy.database():
+                pass
 
 
 def main():
-    connect = sqlite3.connect
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         state = root / "policy.sqlite"
         vault = root / "vault"
         vault.mkdir()
         with (
-            patch.object(policy.sqlite3, "connect", side_effect=lambda _, **kwargs: connect(state, **kwargs)),
+            patch.object(policy, "DATABASE_PATH", state),
             patch.object(vaults, "root", return_value=vault),
             patch.object(server, "identity", return_value=(OWNER, CLIENT)),
             patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
             patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
         ):
-            check_migration()
+            check_migration(state)
             check_instructions(vault)
             check_archives(vault)
             check_trash(vault)

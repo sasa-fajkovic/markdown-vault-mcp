@@ -19,8 +19,10 @@ from pathlib import Path
 
 import vaults
 LIMIT = 4 * 1024 * 1024
-EDIT_ARCHIVE_LIMIT = 32
 EDIT_ARCHIVE = ".brain-mcp-edits"
+EDIT_ARCHIVE_MIN_AGE = 7 * 86400
+EDIT_ARCHIVE_MAX_FILES = 256
+EDIT_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 
@@ -222,7 +224,6 @@ def archive_edit(path, expected, data):
     with directory([EDIT_ARCHIVE]) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         entries = []
-        existed = False
         for entry in os.listdir(fd):
             if re.fullmatch(r"\.brain-write-[a-f0-9]{32}", entry):
                 os.unlink(entry, dir_fd=fd)
@@ -231,18 +232,35 @@ def archive_edit(path, expected, data):
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Expected a regular edit archive")
                 if entry == name:
-                    existed = True
-                else:
-                    entries.append((info.st_mtime_ns, entry))
-        if not existed:
-            payload = io.BytesIO()
-            with zipfile.ZipFile(payload, "w") as bundle:
-                bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
-                bundle.writestr("content", data)
-            write_bytes(fd, name, payload.getvalue())
-            os.fsync(fd)
-        for _, entry in sorted(entries)[:max(0, len(entries) - EDIT_ARCHIVE_LIMIT + 1)]:
+                    archive = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        os.utime(archive, None)
+                        os.fsync(archive)
+                    finally:
+                        os.close(archive)
+                    os.fsync(fd)
+                    return
+                entries.append((info.st_mtime_ns, entry, info.st_size))
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as bundle:
+            bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
+            bundle.writestr("content", data)
+        count = len(entries) + 1
+        size = sum(entry[2] for entry in entries) + payload.tell()
+        cutoff = time.time_ns() - EDIT_ARCHIVE_MIN_AGE * 1_000_000_000
+        evictions = []
+        if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
+            for _, entry, length in sorted(item for item in entries if item[0] <= cutoff):
+                evictions.append(entry)
+                count -= 1
+                size -= length
+                if count <= EDIT_ARCHIVE_MAX_FILES and size <= EDIT_ARCHIVE_MAX_BYTES:
+                    break
+        if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
+            raise ValueError("Edit recovery storage is full. Recent archives are retained. Try again after older archives become eligible or back them up and free space.")
+        for entry in evictions:
             os.unlink(entry, dir_fd=fd)
+        write_bytes(fd, name, payload.getvalue())
         os.fsync(fd)
 
 

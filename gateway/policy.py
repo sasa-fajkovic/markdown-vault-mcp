@@ -1,12 +1,15 @@
 import argparse
+import fcntl
 import hashlib
-import os
 import json
+import os
 import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager
+from pathlib import Path
 
+DATABASE_PATH = Path("/state/policy.sqlite")
 OPERATIONS = ("list", "search", "read", "create", "edit", "move", "delete", "restore")
 RULE_OPERATIONS = (*OPERATIONS, "instructions")
 OWNER = os.environ["OIDC_SUBJECT"]
@@ -14,9 +17,29 @@ if not OWNER.strip():
     raise ValueError("Set OIDC_SUBJECT to the vault owner’s exact subject claim")
 
 
+def migrate_requests(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+        return
+    lock_path = DATABASE_PATH.with_suffix(".migration")
+    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+            return
+        if db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise sqlite3.OperationalError("Cannot change policy journal mode for approval migration")
+        db.executescript("""
+            BEGIN IMMEDIATE;
+            UPDATE requests SET arguments=json_remove(arguments, '$.content')
+            WHERE json_type(arguments, '$.content') IS NOT NULL;
+            COMMIT;
+        """)
+        db.execute("VACUUM")
+        db.execute("PRAGMA user_version=2")
+
+
 @contextmanager
 def database():
-    with closing(sqlite3.connect("/state/policy.sqlite", timeout=10)) as db, db:
+    with closing(sqlite3.connect(DATABASE_PATH, timeout=10)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA secure_delete=ON")
         db.executescript("""
@@ -29,14 +52,7 @@ def database():
             CREATE TABLE IF NOT EXISTS clients (
                 person TEXT, client TEXT, PRIMARY KEY (person,client));
         """)
-        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-            db.executescript("""
-                BEGIN IMMEDIATE;
-                UPDATE requests SET arguments=json_remove(arguments, '$.content')
-                WHERE json_type(arguments, '$.content') IS NOT NULL;
-                PRAGMA user_version=1;
-                COMMIT;
-            """)
+        migrate_requests(db)
         yield db
 
 

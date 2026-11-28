@@ -1,8 +1,8 @@
 x-sync: &sync
-  image: ghcr.io/vrtmrz/livesync-cli:latest@sha256:cf9c28ca544e5e84e8825185a81032559c5503ad812c6cd66be4a714bca78a4f
+  image: ghcr.io/vrtmrz/livesync-cli:1.0.52-cli@sha256:cf9c28ca544e5e84e8825185a81032559c5503ad812c6cd66be4a714bca78a4f
 x-hardening: &hardening
   cap_drop: [ALL]
-  security_opt: [no-new-privileges:true]
+  security_opt: ["no-new-privileges:true"]
   logging:
     options: {max-size: 5m, max-file: "2"}
 services:

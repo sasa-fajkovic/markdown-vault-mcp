@@ -43,13 +43,15 @@ class OAuthLimits:
         return 0
 
     def has_space(self):
+        if not (self.min_free_bytes or self.min_free_inodes):
+            return True
         try:
             usage = os.statvfs(self.state_dir)
         except OSError:
             return False
         return (
-            usage.f_bavail * usage.f_frsize >= self.min_free_bytes
-            and (not usage.f_files or usage.f_favail >= self.min_free_inodes)
+            (not self.min_free_bytes or usage.f_bavail * usage.f_frsize >= self.min_free_bytes)
+            and (not self.min_free_inodes or not usage.f_files or usage.f_favail >= self.min_free_inodes)
         )
 
     async def __call__(self, scope, receive, send):

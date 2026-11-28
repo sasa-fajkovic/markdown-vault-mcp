@@ -36,27 +36,16 @@ async def test_oauth(server):
     auth = server.auth
     store = auth._default_file_store
     auth_home = Path(os.environ["FASTMCP_HOME"])
-    await store.put(key="legacy", value={"fixture": True}, collection="test")
-    baseline = set(auth_home.rglob("*.json"))
-    await store.put(key="expired", value={"fixture": True}, collection="test", ttl=0.001)
-    expired_files = set(auth_home.rglob("*.json")) - baseline
-    assert expired_files
-    await asyncio.sleep(0.02)
+    assert not list(auth_home.rglob("*.json"))
 
     async with AsyncClient(transport=ASGITransport(app), base_url=str(auth.base_url)) as client:
         response = await client.post("/register", json=registration)
         assert response.status_code == 201, response.text
         client_id = response.json()["client_id"]
         await auth._cull_task
-        assert not any(path.exists() for path in expired_files)
-        assert all(path.exists() for path in baseline)
         _, ttl = await store.ttl(key=client_id, collection="mcp-oauth-proxy-clients")
         assert REGISTRATION_TTL_SECONDS - 10 < ttl <= REGISTRATION_TTL_SECONDS
 
-        record = await auth._client_store.get(key=client_id)
-        await auth._client_store.put(key=client_id, value=record)
-        _, ttl = await store.ttl(key=client_id, collection="mcp-oauth-proxy-clients")
-        assert ttl is None
         verifier = "v" * 43
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         authorization = {
@@ -80,11 +69,18 @@ async def test_oauth(server):
         })
         assert response.is_redirect, response.text
         state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+        _, ttl = await store.ttl(key=client_id, collection="mcp-oauth-proxy-clients")
+        assert REGISTRATION_TTL_SECONDS - 10 < ttl <= REGISTRATION_TTL_SECONDS
         with patch.object(auth, "_upstream_oauth_client", fixture_provider):
             response = await client.get("/auth/callback", params={"code": "fixture-code", "state": state})
         assert response.is_redirect, response.text
         result = parse_qs(urlsplit(response.headers["location"]).query)
         assert result["state"] == [authorization["state"]]
+
+        record = await auth._client_store.get(key=client_id)
+        await auth._client_store.put(key=client_id, value=record)
+        _, ttl = await store.ttl(key=client_id, collection="mcp-oauth-proxy-clients")
+        assert ttl is None
         with patch.object(OAuthLimits, "has_space", return_value=False):
             assert (await client.post("/register", json=registration)).status_code == 503
             assert (await client.get("/authorize", params=authorization)).status_code == 503
@@ -103,6 +99,29 @@ async def test_oauth(server):
         async with AsyncClient(transport=ASGITransport(recreated), base_url=str(auth.base_url)) as fresh:
             response = await fresh.get("/authorize", params=authorization)
             assert response.is_redirect, response.text
+
+
+async def test_cleanup(server):
+    auth = server.auth
+    store = auth._default_file_store
+    auth_home = Path(os.environ["FASTMCP_HOME"])
+    await store.put(key="legacy", value={"fixture": True}, collection="test")
+    baseline = set(auth_home.rglob("*.json"))
+    await store.put(key="expired", value={"fixture": True}, collection="test", ttl=0.001)
+    expired_files = set(auth_home.rglob("*.json")) - baseline
+    assert expired_files
+    await asyncio.sleep(0.02)
+
+    app = server.mcp.http_app(middleware=server.HTTP_MIDDLEWARE, stateless_http=True)
+    async with AsyncClient(transport=ASGITransport(app), base_url=str(auth.base_url)) as client:
+        with patch.object(auth, "_last_cull_started", None):
+            response = await client.post("/register", json={
+                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+            })
+            assert response.status_code == 201, response.text
+            await auth._cull_task
+    assert not any(path.exists() for path in expired_files)
+    assert all(path.exists() for path in baseline)
 
 
 async def test_limits(server):
@@ -155,24 +174,33 @@ async def test_limits(server):
     with patch("oauth_limits.os.statvfs", side_effect=OSError):
         assert not gate.has_space()
 
+    with patch.dict(os.environ, {"OAUTH_MIN_FREE_BYTES": "0", "OAUTH_MIN_FREE_INODES": "0"}):
+        disabled = OAuthLimits(app, state_dir="/tmp", cull=lambda: None)
+    with patch("oauth_limits.os.statvfs", side_effect=OSError) as statvfs:
+        assert disabled.has_space()
+        statvfs.assert_not_called()
+
 
 async def main():
     with TemporaryDirectory() as state:
+        auth_home = Path(state) / "auth"
+        assert not auth_home.exists()
         with patch.dict(os.environ, {
-            "FASTMCP_HOME": state,
+            "FASTMCP_HOME": str(auth_home),
             "MCP_PUBLIC_URL": "https://gateway.invalid",
             "OIDC_PROVIDER": "nextcloud",
             "OIDC_ISSUER": "https://identity.invalid",
             "OIDC_ID": "fixture-id",
             "OIDC_SECRET": "fixture-secret",
             "OIDC_SUBJECT": "fixture-subject",
-            "OAUTH_MIN_FREE_BYTES": "0",
-            "OAUTH_MIN_FREE_INODES": "0",
+            "OAUTH_MIN_FREE_BYTES": "134217728",
+            "OAUTH_MIN_FREE_INODES": "1024",
         }):
             server = importlib.import_module("server")
             await test_oauth(server)
+            await test_cleanup(server)
             await test_limits(server)
-    print("Passed isolated OAuth registration, consent, token renewal, cleanup, and ingress limits.")
+    print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, and ingress limits.")
 
 
 if __name__ == "__main__":
