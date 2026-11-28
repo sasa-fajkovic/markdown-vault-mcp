@@ -16,6 +16,8 @@ Obsidian + Self-hosted LiveSync
 
 The server running the mirror and gateway can read the notes. LiveSync encrypts document content and obfuscates paths in CouchDB. A connected agent receives the content it reads. Tailscale provides device connectivity. Hosted agents need a separate, publicly reachable HTTPS gateway.
 
+For service boundaries, deployment checks, recovery and optional clients, see [Rehearse a deployment](docs/deployment.md).
+
 ## Start a fresh vault
 
 You need Docker with Compose, an HTTPS reverse proxy for the gateway, and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
@@ -57,7 +59,7 @@ You need Docker with Compose, an HTTPS reverse proxy for the gateway, and an Ope
 
 5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
 
-6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in as the configured owner. Both clients use OAuth dynamic registration. Grant operations as described below. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in as the configured owner. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
 
 ## Agent permissions
 
