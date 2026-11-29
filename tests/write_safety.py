@@ -414,6 +414,46 @@ def check_tables(root):
                 for item in server.list_sections(path)["sections"]] == expected, path
 
 
+def check_stale_revisions(root):
+    rule("delete", "allow")
+    calls = []
+
+    def observer(endpoint, *, payload=None, **params):
+        calls.append(endpoint)
+        if endpoint == "/delete-base":
+            return {"ready": True, "revision": "remote-base"}
+        if endpoint == "/status":
+            return {"remote_deleted": False}
+        raise OSError("fixture sync server unavailable")
+
+    path = "Stale.md"
+    stale = server.create_file(path, "first\n")["revision"]
+    current = server.edit_file(path, stale, "second\n")["revision"]
+    rejected(ValueError, "file changed", server.move_file, path, "Moved.md", stale)
+    assert (root / path).read_text() == "second\n" and not (root / "Moved.md").exists()
+    with patch.object(server.conflicts, "request", side_effect=observer):
+        rejected(ValueError, "file changed", server.delete_file, path, stale)
+        assert calls == [] and (root / path).read_text() == "second\n"
+        rejected(OSError, "fixture sync server unavailable", server.delete_file, path, current)
+        assert calls == ["/delete-base", "/delete"] and (root / path).read_text() == "second\n"
+        (root / path).write_text("third\n")
+        calls.clear()
+        rejected(ValueError, "file changed", server.delete_file, path, current)
+        assert calls == ["/status"] and (root / path).read_text() == "third\n"
+    revision = server.read_file(path)["revision"]
+    recovered = archived(root)
+    write = files.write_bytes
+
+    def racing(fd, name, *args, **kwargs):
+        if name == path:
+            (root / path).write_text("changed meanwhile\n")
+        return write(fd, name, *args, **kwargs)
+
+    with patch.object(files, "write_bytes", side_effect=racing):
+        rejected(ValueError, "file changed", server.edit_file, path, revision, "fourth\n")
+    assert (root / path).read_text() == "changed meanwhile\n" and archived(root) == recovered
+
+
 def check_instruction_race(root):
     note = "Topic/Note.md"
     server.create_file(note, "# Note\nBody.\n")
@@ -648,15 +688,15 @@ def main():
             check_archives(vault)
             check_trash(vault)
             for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
-                          check_section_boundaries, check_tables, check_instruction_race, check_unreadable_entries,
-                          check_edit_purge):
+                          check_section_boundaries, check_tables, check_stale_revisions, check_instruction_race,
+                          check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync and its failures, section outlines and boundaries, tables, instruction races, unreadable "
-          "entries, edit retention and both archive purges passed.")
+          "directory sync and its failures, section outlines and boundaries, tables, stale revisions, instruction "
+          "races, unreadable entries, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
