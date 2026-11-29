@@ -20,11 +20,39 @@ async def exercise(directory):
 
     auth = server.auth
     assert isinstance(auth, LocalAuth) and auth.legacy is None
-    owner = sorted(auth.subjects)[0]
+    owner = auth.private_subject or sorted(auth.subjects)[0]
     credentials = {}
     origin = auth.origin
     app = server.mcp.http_app(stateless_http=True, middleware=server.HTTP_MIDDLEWARE)
     browser = AsyncClient(transport=ASGITransport(app), base_url=origin)
+    if auth.owner_origin:
+        from private_owner import owner_app
+        private_app = owner_app(auth, server.oauth_middleware())
+        owner_browser = AsyncClient(transport=ASGITransport(private_app), base_url=auth.owner_origin + auth.cookie_path,
+                                    headers={"Tailscale-User-Login": auth.owner_login})
+        for path in ("/", "/local-login", "/connections/login", "/connections/manage", auth.cookie_path):
+            assert (await browser.get(path)).status_code == 404
+            assert (await browser.post(path, data={"owner": owner, "password": "fixture"})).status_code == 404
+        for headers in ({}, {"Tailscale-User-Login": "other-user"}, {"Tailscale-User-Login": auth.owner_login, "Host": "wrong.invalid"}):
+            async with AsyncClient(transport=ASGITransport(private_app), headers=headers) as outsider:
+                assert (await outsider.get(auth.owner_origin + auth.cookie_path)).status_code == 403
+        forwarded = {"Host": "localhost", "X-Forwarded-Host": urlsplit(auth.owner_origin).netloc}
+        assert (await owner_browser.get("", headers=forwarded)).status_code == 200
+        assert (await owner_browser.get("", headers={"Host": "localhost"})).status_code == 403
+        assert (await owner_browser.get("", headers={"X-Forwarded-Host": "wrong.invalid"})).status_code == 403
+        assert (await browser.get(auth.cookie_path, headers={**forwarded, "Tailscale-User-Login": auth.owner_login})).status_code == 404
+        with patch.dict(os.environ, MCP_OWNER_URL=origin + ":8445"):
+            try:
+                LocalAuth(origin, directory, auth.subjects, auth.callbacks, auth.claim_key)
+            except ValueError as error:
+                assert "distinct private HTTPS" in str(error)
+            else:
+                raise AssertionError("The public hostname was accepted for the private approval service")
+        assert (await owner_browser.post("connections/login", headers={"Origin": origin}, data={})).status_code == 403
+        assert (await owner_browser.get("mcp")).status_code == 404
+    else:
+        private_app = app
+        owner_browser = browser
     first_uri, second_uri = sorted(auth.callbacks, key=auth.callbacks.get)
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -44,19 +72,21 @@ async def exercise(directory):
             "resource": auth.resource, "state": state, "code_challenge": challenge, "code_challenge_method": "S256"})
         assert start.is_redirect, start.text
         login = start.headers["location"]
-        page = await browser.get(login)
+        assert login.startswith((auth.owner_origin or origin) + auth.cookie_path + "local-login?")
+        page = await owner_browser.get(login)
         assert page.status_code == 200, page.text
+        assert "Path=" + auth.cookie_path in page.headers["set-cookie"]
         csrf = re.search("name=csrf value='([^']+)'", page.text)[1]
         form = {"action": action, "csrf": csrf}
-        async with AsyncClient(transport=ASGITransport(app), base_url=origin) as other:
+        async with AsyncClient(transport=ASGITransport(private_app), headers=owner_browser.headers, base_url=origin) as other:
             assert (await other.post(login, data=form)).status_code == 403
-        assert (await browser.post(login, data={**form, "action":"approve","owner":owner,"password":"incorrect"})).status_code == 403
+        assert (await owner_browser.post(login, data={**form, "action":"approve","owner":owner,"password":"incorrect"})).status_code == 403
         form.update(owner=owner, password=password)
-        response = await browser.post(login, data=form)
+        response = await owner_browser.post(login, data=form)
         assert response.status_code == 303, response.text
         result = parse_qs(urlsplit(response.headers["location"]).query)
         assert result["state"] == [state] and result["iss"] == [issuer]
-        assert (await browser.post(login, data=form)).status_code == 400
+        assert (await owner_browser.post(login, data=form)).status_code == 400
         if action == "deny":
             assert result["error"] == ["access_denied"]
             return
@@ -86,7 +116,9 @@ async def exercise(directory):
             assert '"read_file"' in response.text
 
     async def check_portal(client, uri, other, other_uri):
-        from owner_portal import SESSION, digest
+        from owner_portal import digest
+
+        browser = owner_browser
 
         def hidden(page, name):
             return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
@@ -144,7 +176,7 @@ async def exercise(directory):
         with auth.db() as db:
             db.execute("UPDATE grants SET subject=? WHERE id=?", (owner, ids[1]))
         await tools(pairs[1],200)
-        cookie = browser.cookies.get(SESSION)
+        cookie = browser.cookies.get(auth.cookie_prefix + "notes-owner")
         assert (await manage("logout")).status_code == 303
         with auth.db(write=False) as db:
             assert not db.execute("SELECT 1 FROM owner_sessions WHERE hash=?", (digest(cookie),)).fetchone()
@@ -159,7 +191,7 @@ async def exercise(directory):
 
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
-        async with browser, app.router.lifespan_context(app):
+        async with app.router.lifespan_context(app):
             issuer = (await browser.get("/.well-known/oauth-authorization-server")).json()["issuer"]
             assert issuer.rstrip("/") == origin
             assert (await browser.get("/.well-known/oauth-protected-resource/mcp")).json()["resource"] == auth.resource
@@ -209,6 +241,11 @@ async def exercise(directory):
             auth.manage(Namespace(action="revoke",value=gid))
             await tools(new_pair,401)
             await check_portal(client, first_uri, other, second_uri)
+
+
+    await browser.aclose()
+    if owner_browser is not browser:
+        await owner_browser.aclose()
 
 
 with tempfile.TemporaryDirectory() as directory:

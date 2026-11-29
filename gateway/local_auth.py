@@ -3,6 +3,7 @@ import getpass
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import sqlite3
 import sys
@@ -10,7 +11,7 @@ import time
 from contextlib import closing, contextmanager
 from html import escape
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastmcp.server.auth import AccessToken, OAuthProvider
 from mcp.server.auth.provider import (
@@ -42,6 +43,20 @@ class LocalAuth(OAuthProvider):
                              enabled=True, default_scopes=SCOPES, valid_scopes=SCOPES),
                          revocation_options=RevocationOptions(enabled=True))
         self.origin = origin.rstrip("/")
+        owner_url = os.environ.get("MCP_OWNER_URL", "").rstrip("/")
+        url = urlsplit(owner_url)
+        self.owner_origin = f"{url.scheme}://{url.netloc}" if owner_url else ""
+        self.owner_prefix = url.path
+        self.cookie_path = self.owner_prefix + "/"
+        self.cookie_prefix = "__Secure-" if self.owner_prefix else "__Host-"
+        self.owner_login = os.environ.get("MCP_OWNER_TAILSCALE_LOGIN", "")
+        self.private_subject = os.environ.get("MCP_OWNER_SUBJECT", "")
+        if any((self.owner_origin, self.owner_login, self.private_subject)):
+            if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                    or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)?", url.path) or url.query or url.fragment
+                    or url.hostname.rstrip(".") == urlsplit(self.origin).hostname.rstrip(".")
+                    or not self.owner_login or self.private_subject not in subjects):
+                raise ValueError("Configure a distinct private HTTPS origin, Tailscale login and local owner together")
         self.resource = self.origin + "/mcp"
         self.subjects = set(subjects)
         self.callbacks = callbacks
@@ -123,7 +138,7 @@ class LocalAuth(OAuthProvider):
                        (client.client_id, client.model_dump_json(), now + REGISTRATION_TTL_SECONDS))
             db.execute("INSERT INTO pending(id,client,params,expires) VALUES (?,?,?,?)",
                        (digest(txn), client.client_id, params.model_dump_json(), now + 600))
-        return self.origin + "/local-login?" + urlencode({"request": txn})
+        return (self.owner_origin or self.origin) + self.owner_prefix + "/local-login?" + urlencode({"request": txn})
 
     def set_mcp_path(self, mcp_path):
         super().set_mcp_path(mcp_path)
@@ -131,7 +146,11 @@ class LocalAuth(OAuthProvider):
             self.legacy.set_mcp_path(mcp_path)
 
     def get_routes(self, mcp_path=None):
-        return [*super().get_routes(mcp_path), Route("/local-login", self.login, methods=["GET", "POST"]),
+        protocol = super().get_routes(mcp_path)
+        return protocol if self.owner_origin else [*protocol, *self.owner_routes()]
+
+    def owner_routes(self):
+        return [Route("/local-login", self.login, methods=["GET", "POST"]),
                 *OwnerPortal(self).routes()]
 
     async def login(self, request):
@@ -139,6 +158,8 @@ class LocalAuth(OAuthProvider):
         return await run_in_threadpool(self.login_form, request, form)
 
     def verify_owner(self, db, owner, password):
+        if self.private_subject and owner != self.private_subject:
+            return False
         stored = db.execute("SELECT salt,verifier FROM owners WHERE id=?", (owner,)).fetchone()
         verifier = password_hash(password, stored["salt"] if stored else bytes(16))
         return stored and hmac.compare_digest(stored["verifier"], verifier) and owner in self.subjects
@@ -146,7 +167,7 @@ class LocalAuth(OAuthProvider):
     def login_form(self, request, form):
         txn = request.query_params.get("request", "")
         key = digest(txn)
-        cookie = "__Host-notes-" + key[:16]
+        cookie = self.cookie_prefix + "notes-" + key[:16]
         browser = request.cookies.get(cookie, "")
         now = int(time.time())
         with self.db() as db:
@@ -173,7 +194,7 @@ class LocalAuth(OAuthProvider):
                 headers = {**HEADERS, "Content-Security-Policy": (
                     "default-src 'none'; frame-ancestors 'none'; form-action 'self' " + str(params.redirect_uri))}
                 response = HTMLResponse(html, headers=headers)
-                response.set_cookie(cookie, browser, secure=True, httponly=True, samesite="lax", path="/", max_age=600)
+                response.set_cookie(cookie, browser, secure=True, httponly=True, samesite="lax", path=self.cookie_path, max_age=600)
                 return response
             if (not browser or not row["browser"] or not hmac.compare_digest(row["browser"], digest(browser))
                     or not hmac.compare_digest(digest(str(form.get("csrf", ""))), row["browser"])):
@@ -200,7 +221,7 @@ class LocalAuth(OAuthProvider):
             db.execute("DELETE FROM pending WHERE id=?", (key,))
         response = RedirectResponse(construct_redirect_uri(str(params.redirect_uri), state=params.state, iss=str(self.issuer_url), **query),
                                     status_code=303, headers=HEADERS)
-        response.delete_cookie(cookie, path="/", secure=True, httponly=True, samesite="lax")
+        response.delete_cookie(cookie, path=self.cookie_path, secure=True, httponly=True, samesite="lax")
         return response
 
     def lookup(self, db, token, kind, client_id=None):

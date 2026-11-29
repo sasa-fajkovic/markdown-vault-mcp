@@ -66,13 +66,42 @@ You need Docker with Compose, and an HTTPS route to the gateway (reverse proxy o
 
 ## Manage connections
 
-Open your gateway hostname in a browser and sign in with your gateway owner account. **Connections** lists each active authorization, its approval time, and its last authenticated MCP request (UTC). Give each connection a label when signing in or edit it later to distinguish workspaces. Existing grants show “No request recorded yet” until their next request. Owner sessions last 30 minutes.
+Open the private owner URL if configured, or the public gateway homepage in the default single-origin configuration. Sign in with your gateway owner account. **Connections** lists each active authorization, its approval time, and its last authenticated MCP request (UTC). Give each connection a label when signing in or edit it later to distinguish workspaces. Existing grants show “No request recorded yet” until their next request. Owner sessions last 30 minutes.
 
 Choose **Revoke…** beside a connection and confirm to invalidate its access and refresh tokens. Other connections keep working. **Revoke all connections…** asks for a separate confirmation and affects every active connection for the signed-in owner. To restore access, reconnect the client and sign in again. The connector may still appear installed in that client after revocation.
 
 Use `docker compose exec gateway python local_auth.py grants` to see each grant’s ID, owner, connector and creation time (Unix seconds). To disconnect a single authorization, run `docker compose exec gateway python local_auth.py revoke GRANT_ID`. Two sign-ins from the same client receive independent grants. At the connector, reconnect and sign in again for a new grant. Resetting an owner’s password with `set-password` invalidates all local grants for that owner.
 
 Existing OIDC installations can transition one client at a time. [Authentication modes and cutover](docs/oauth-storage.md)
+
+### Restrict approvals to Tailscale
+
+In local authentication mode, you can require both an approved Tailscale device and the gateway owner password to authorize a connector or manage grants. Connectors keep using the public MCP URL. Existing grants survive this change.
+
+1. On the Linux host running Docker and Tailscale, use `tailscale whois --json CLIENT_TAILSCALE_IP` to find the owner's exact `UserProfile.LoginName`. Set these three values together in `.env`. Use the value of `VAULT_OWNER` for `MCP_OWNER_SUBJECT`. Choose a private HTTPS hostname distinct from the public hostname.
+
+   ```dotenv
+   MCP_OWNER_URL=https://your-server.your-tailnet.ts.net:8445/notes-owner
+   MCP_OWNER_SUBJECT=owner
+   MCP_OWNER_TAILSCALE_LOGIN=you@example.org
+   ```
+
+2. In your tailnet policy, allow only your intended devices to reach the Docker host on TCP 8445. Check existing grants too, including any default allow-all rule. Use the private Tailscale Serve listener for the owner socket. Keep the public proxy pointing to the gateway's HTTP listener.
+
+   ```sh
+   docker compose up -d --build --no-deps gateway
+   state_dir=$(docker inspect "$(docker compose ps -q gateway)" --format '{{range .Mounts}}{{if eq .Destination "/state"}}{{.Source}}{{end}}{{end}}')
+   sudo tailscale serve --bg --https=8445 "unix:$state_dir/owner.sock"
+   sudo tailscale serve status
+   ```
+
+3. Browser cookies share a hostname across ports. If CouchDB uses the same Tailscale hostname on 8444, reserve the owner path on that listener as well. Apply the same reservation on any other HTTPS port serving apps on that hostname, or dedicate a hostname to approvals.
+
+   ```sh
+   sudo tailscale serve --bg --https=8444 --set-path=/notes-owner text:Reserved
+   ```
+
+4. On an allowed device with Tailscale connected, open the configured owner URL with a trailing slash and sign in. The public homepage should return HTTP 404 and an anonymous MCP request should return HTTP 401. Connect a test client from that device, approve it on the private page, then revoke it in **Connections** and verify its next MCP call returns HTTP 401.
 
 ## Agent permissions
 

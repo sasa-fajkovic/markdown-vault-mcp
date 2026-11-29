@@ -30,7 +30,8 @@ ROUTES = {
 
 
 class OAuthLimits:
-    def __init__(self, app, state_dir, cull, resource=None):
+    def __init__(self, app, state_dir, cull, resource=None, hide_owner=False):
+        self.hide_owner = hide_owner
         self.resource = resource
         self.app = app
         self.state_dir = state_dir
@@ -75,6 +76,8 @@ class OAuthLimits:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path = scope["path"]
+        if self.hide_owner and path.rstrip("/") in {"", "/local-login", "/connections/login", "/connections/manage"}:
+            return await reject(scope, receive, send, 404, "Not found")
         methods, burst, refill_seconds = ROUTES.get(path, ((), 0, 0))
         if scope["method"] not in methods:
             return await self.app(scope, receive, send)

@@ -16,6 +16,7 @@ import conflicts
 import files
 import log_entries
 from local_auth import LocalAuth
+from private_owner import start_owner_server
 from oauth_limits import OAuthLimits, REGISTRATION_TTL_SECONDS
 import policy
 import sections
@@ -95,13 +96,18 @@ def external_auth():
 mode = policy.AUTH_MODE
 if mode not in {"local", "oidc", "migration"}:
     raise ValueError("Use local, oidc or migration for MCP_AUTH_MODE")
+if mode != "local" and any(os.getenv(key) for key in ("MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT")):
+    raise ValueError("Private gateway approval requires local authorization")
 external = external_auth() if mode in {"oidc", "migration"} else None
 auth = external if mode == "oidc" else LocalAuth(
     PUBLIC_URL, settings.home, [policy.OWNER], CALLBACK_AGENTS, "notes_client", legacy=external)
-HTTP_MIDDLEWARE = [
-    Middleware(OAuthLimits, state_dir=settings.home, cull=auth._maybe_cull_expired_state if mode == "oidc" else auth.cull,
-               resource=None if mode == "oidc" else auth.resource),
-]
+def oauth_middleware(hide_owner=False):
+    return [Middleware(OAuthLimits, state_dir=settings.home,
+                       cull=auth._maybe_cull_expired_state if mode == "oidc" else auth.cull,
+                       resource=None if mode == "oidc" else auth.resource, hide_owner=hide_owner)]
+
+
+HTTP_MIDDLEWARE = oauth_middleware(isinstance(auth, LocalAuth) and bool(auth.owner_origin))
 mcp = FastMCP(
     "Notes & Docs",
     instructions=(
@@ -359,6 +365,8 @@ def restore_file(restore_id: str) -> dict:
 
 
 if __name__ == "__main__":
+    if isinstance(auth, LocalAuth) and auth.owner_origin:
+        start_owner_server(auth, oauth_middleware())
     mcp.run(transport="http", host="0.0.0.0", port=8080,
             stateless_http=True, json_response=True, show_banner=False,
             middleware=HTTP_MIDDLEWARE, uvicorn_config={"access_log": False})

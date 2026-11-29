@@ -11,8 +11,6 @@ from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
 
-SESSION = "__Host-notes-owner"
-LOGIN = "__Host-notes-signin"
 SESSION_SECONDS = 1800
 STYLE = """
 :root {color-scheme: light dark; font: 16px/1.5 system-ui,sans-serif}
@@ -56,17 +54,18 @@ def timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def session_cookie(response, name, value, seconds):
-    response.set_cookie(name, value, max_age=seconds, path="/", secure=True, httponly=True, samesite="strict")
-
-
-def redirect_home():
-    return RedirectResponse("/", status_code=303, headers=HEADERS)
-
-
 class OwnerPortal:
     def __init__(self, auth):
         self.auth = auth
+        self.home_path = auth.cookie_path
+        self.session = auth.cookie_prefix + "notes-owner"
+        self.login_cookie = auth.cookie_prefix + "notes-signin"
+
+    def session_cookie(self, response, name, value, seconds):
+        response.set_cookie(name, value, max_age=seconds, path=self.home_path, secure=True, httponly=True, samesite="strict")
+
+    def redirect_home(self):
+        return RedirectResponse(self.home_path, status_code=303, headers=HEADERS)
 
     def routes(self):
         return [Route("/", self.home, methods=["GET"]),
@@ -77,19 +76,19 @@ class OwnerPortal:
         if token:
             row = db.execute("SELECT subject FROM owner_sessions WHERE hash=? AND expires>?",
                              (digest(token), int(time.time()))).fetchone()
-            if row and row[0] in self.auth.subjects:
+            if row and row[0] in self.auth.subjects and (not self.auth.private_subject or row[0] == self.auth.private_subject):
                 return row[0]
         return None
 
     def sign_in_page(self, status=200, message=""):
         nonce = secrets.token_urlsafe(32)
         body = ('<h1>Sign in to manage connections</h1>' + message +
-                '<form class="signin" method="post" action="/connections/login">' + csrf_input(nonce) +
+                f'<form class="signin" method="post" action="{self.home_path}connections/login">' + csrf_input(nonce) +
                 '<label>Owner <input name="owner" autocomplete="username" required></label>'
                 '<label>Password <input type="password" name="password" autocomplete="current-password" required></label>'
                 '<button>Sign in</button></form>')
         response = page("Sign in", body, status)
-        session_cookie(response, LOGIN, nonce, 600)
+        self.session_cookie(response, self.login_cookie, nonce, 600)
         return response
 
     def grants(self, db, owner):
@@ -100,7 +99,7 @@ class OwnerPortal:
 
     def dashboard(self, owner, csrf, rows):
         hidden = csrf_input(csrf)
-        form = '<form method="post" action="/connections/manage">' + hidden
+        form = f'<form method="post" action="{self.home_path}connections/manage">' + hidden
         body = ['<header><h1>Connections</h1>', form,
                 '<button name="action" value="logout">Sign out</button></form></header>',
                 f'<p>Signed in as <strong>{escape(owner)}</strong></p>']
@@ -128,7 +127,7 @@ class OwnerPortal:
         return await run_in_threadpool(self.view, request)
 
     def view(self, request):
-        token = request.cookies.get(SESSION, "")
+        token = request.cookies.get(self.session, "")
         with self.auth.db(write=False) as db:
             owner = self.session_owner(db, token)
             if owner:
@@ -136,15 +135,16 @@ class OwnerPortal:
         return self.sign_in_page()
 
     async def submit(self, request):
-        if request.headers.get("origin", self.auth.origin) != self.auth.origin:
+        origin = self.auth.owner_origin or self.auth.origin
+        if request.headers.get("origin", origin) != origin:
             return page("Request rejected", "<p>Open the gateway and try again.</p>", 403)
         form = await request.form()
         return await run_in_threadpool(self.handle, request, form)
 
     def handle(self, request, form):
-        token = request.cookies.get(SESSION, "")
+        token = request.cookies.get(self.session, "")
         if request.url.path == "/connections/login":
-            if not valid_csrf(request.cookies.get(LOGIN, ""), form.get("csrf")):
+            if not valid_csrf(request.cookies.get(self.login_cookie, ""), form.get("csrf")):
                 return self.sign_in_page(403, "<p>Sign-in expired. Try again.</p>")
             owner = str(form.get("owner", ""))
             with self.auth.db() as db:
@@ -154,9 +154,9 @@ class OwnerPortal:
                 token = secrets.token_urlsafe(32)
                 db.execute("INSERT INTO owner_sessions VALUES (?,?,?)",
                            (digest(token), owner, int(time.time()) + SESSION_SECONDS))
-            response = redirect_home()
-            session_cookie(response, SESSION, token, SESSION_SECONDS)
-            session_cookie(response, LOGIN, "", 0)
+            response = self.redirect_home()
+            self.session_cookie(response, self.session, token, SESSION_SECONDS)
+            self.session_cookie(response, self.login_cookie, "", 0)
             return response
         csrf = digest("csrf:" + token)
         with self.auth.db() as db:
@@ -168,34 +168,34 @@ class OwnerPortal:
             action = form.get("action")
             if action == "logout":
                 db.execute("DELETE FROM owner_sessions WHERE hash=?", (digest(token),))
-                response = redirect_home()
-                session_cookie(response, SESSION, "", 0)
+                response = self.redirect_home()
+                self.session_cookie(response, self.session, "", 0)
                 return response
             rows = self.grants(db, owner)
             bulk = action in {"review-all", "revoke-all"}
             selected = rows if bulk else [r for r in rows if r["id"] == form.get("grant")]
             if not selected:
-                return page("Connection unavailable", '<p>Connection unavailable. <a href="/">View connections</a></p>', 404)
+                return page("Connection unavailable", f'<p>Connection unavailable. <a href="{self.home_path}">View connections</a></p>', 404)
             gid = selected[0]["id"]
             if action == "rename":
                 label = str(form.get("label", "")).strip()
                 if len(label) > 80 or not all(c.isprintable() for c in label):
-                    return page("Invalid label", '<p>Use a label of up to 80 printable characters. <a href="/">Return</a></p>', 400)
+                    return page("Invalid label", f'<p>Use a label of up to 80 printable characters. <a href="{self.home_path}">Return</a></p>', 400)
                 db.execute("""INSERT INTO grant_activity(grant_id,label) VALUES (?,?)
                     ON CONFLICT(grant_id) DO UPDATE SET label=excluded.label""", (gid, label))
-                return redirect_home()
+                return self.redirect_home()
             ids = ",".join(r["id"] for r in selected)
             confirm = hmac.digest(token.encode(), f"{bulk}:{ids}".encode(), "sha256").hex()
             if action in {"review", "review-all"}:
                 target = f"all {len(selected)} connections" if bulk else escape(selected[0]["label"] or selected[0]["agent"])
                 operation = "revoke-all" if bulk else "revoke"
                 return page("Confirm revocation", f'<h1>Revoke {target}?</h1><p>Reconnecting requires a fresh gateway sign-in.</p>'
-                            '<form method="post" action="/connections/manage">' + csrf_input(csrf) +
+                            f'<form method="post" action="{self.home_path}connections/manage">' + csrf_input(csrf) +
                             f'<input type="hidden" name="grant" value="{escape(gid)}">'
                             f'<input type="hidden" name="confirmation" value="{confirm}">'
                             f'<div class="actions"><button name="action" value="{operation}">Confirm revocation</button>'
-                            '<a href="/">Cancel</a></div></form>')
+                            f'<a href="{self.home_path}">Cancel</a></div></form>')
             if action not in {"revoke", "revoke-all"} or not valid_csrf(confirm, form.get("confirmation")):
-                return page("Confirmation required", '<p>Review the current connections before revoking. <a href="/">Return</a></p>', 409)
+                return page("Confirmation required", f'<p>Review the current connections before revoking. <a href="{self.home_path}">Return</a></p>', 409)
             db.executemany("DELETE FROM grants WHERE id=? AND subject=?", [(r["id"], owner) for r in selected])
-            return redirect_home()
+            return self.redirect_home()
