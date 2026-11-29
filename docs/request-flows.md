@@ -32,7 +32,7 @@ sequenceDiagram
 
 In local authorization mode the gateway advertises RFC 9207 issuer identification. It returns the same issuer on approval, cancellation and authorization errors redirected to the client. This lets a new ChatGPT connector register its stable callback URL. A clean installation has fresh client registrations. If ChatGPT reuses an old client ID, recreate its registration and approve the new connection.
 
-Every later arrow to the **public gateway** in this guide travels through the same HTTPS edge, tunnel and local HTTP listener. Responses return the same way. The registered callback belongs to ChatGPT or Claude. Registering a client gives it an identifier. It still needs the owner's authorization and a token before it can use a tool.
+Every later arrow to the **public gateway** in this guide travels through the same HTTPS edge, tunnel and local HTTP listener. Responses return the same way. The edge decrypts each request before forwarding it. It sees a password typed on the public sign-in form, bearer and refresh tokens, and note content. [What your HTTPS edge can see](oauth-storage.md#what-your-https-edge-can-see) The registered callback belongs to ChatGPT or Claude. Registering a client gives it an identifier. It still needs the owner's authorization and a token before it can use a tool.
 
 ## Approve a connector with the gateway password
 
@@ -177,4 +177,4 @@ sequenceDiagram
     G-->>C: OAuth error invalid_grant
 ```
 
-A local access token lasts one hour. Successful renewal starts a fresh 30-day window for the new refresh token. To resume after revocation the connector needs fresh owner approval. [Token lifetime and revocation](oauth-storage.md#token-lifetime-and-revocation)
+A local access token lasts one hour. Successful renewal starts a fresh 30-day window for the new refresh token. A renewal with a valid refresh token draws on its client's own `/token` budget, so a flood of invalid token requests does not delay it. [Public endpoint limits](oauth-storage.md#public-endpoint-limits-and-storage) To resume after revocation the connector needs fresh owner approval. [Token lifetime and revocation](oauth-storage.md#token-lifetime-and-revocation)

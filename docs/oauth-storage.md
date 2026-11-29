@@ -33,14 +33,48 @@ The public gateway in this diagram is reached through your HTTPS proxy. The owne
 
 | Locally issued credential | Valid for | What happens next |
 | --- | --- | --- |
-| Pending sign-in request | 10 minutes | Restart Connect if the request expires. |
+| Pending sign-in request | 10 minutes or 5 failed password attempts | Restart Connect if the request expires or ends. |
 | Authorization code | 2 minutes | The connector exchanges the code and its PKCE verifier for tokens. |
 | Access token | 1 hour | The connector sends it on MCP calls. An earlier access token can remain valid after refresh until it expires or its grant is revoked. |
 | Refresh token | 30 days from issue | One successful exchange returns a new access token and a new single-use refresh token with a fresh 30-day window. An active connection can last longer than 30 days. |
 
 If you suspect a leak, revoke the connection from **Connections**. The gateway rejects its access and refresh tokens on the next use. Replay of a spent refresh token by the same client within its original validity window also revokes that grant. Ordinary refresh alone cannot detect a copied access token. Each authorization has its own grant, so revoking one leaves other connections usable. [Dashboard and CLI instructions](../README.md#manage-connections)
 
-The gateway stores owner password verifiers, client registrations and grants in `/state/auth/local-oauth.sqlite`. The gateway stores only hashes of authorization codes, access tokens and refresh tokens. Treat the state backup as a credential.
+The gateway stores owner password verifiers, client registrations and grants in `/state/auth/local-oauth.sqlite`. Each client registration is a JSON record. Unless the connector registered as a public client with `token_endpoint_auth_method` set to `none`, the record includes the client secret the gateway issued, in plain text. Dynamic registration issues a secret by default. The gateway stores only hashes of authorization codes, access tokens and refresh tokens. Treat the state backup as a credential. In OIDC mode FastMCP keeps its registrations encrypted under `/state/auth/oauth-proxy` and issues no client secrets.
+
+When the gateway starts, it upgrades the database schema in place and records the version in SQLite's `user_version`. A database created before versioning is adopted without data loss, and a gateway from before versioning still runs on the upgraded database. A versioned gateway refuses to start on a database newer than it supports. To roll back past such a change, restore the cold backup you took before upgrading.
+
+### Failed sign-ins
+
+Each Connect request allows 5 password attempts. After the fifth failure the gateway ends the request, and you start again from ChatGPT or Claude. The **Connections** sign-in page works the same way: after 5 failures on one page, choose **Start again** to load a fresh form. A sign-in page opened before a gateway restart expires, so reload it.
+
+Repeated failures also slow down further attempts. The first 3 failures cost nothing. After that, the gateway waits after each failure before it checks another password: 1 second, then 2, 4 and so on, up to 60 seconds. During the wait it answers HTTP 429 with `Retry-After` and does not check the password. A successful sign-in clears the count, and 15 minutes without a failure resets it. The count lives in memory and resets when the gateway restarts.
+
+Without `OAUTH_CLIENT_IP_HEADER`, one count covers every caller. Someone guessing your password can then make you wait up to 60 seconds to sign in, and all guessers together get about 1,440 attempts per day. With the header set, each client address has its own count, so a guesser cannot slow you down from another address. A guesser using many addresses is then held back only by the route budgets. The gateway delays attempts instead of locking the account, so that nobody can lock you out by failing on purpose. Either way, use a long random password.
+
+### What your HTTPS edge can see
+
+Your tunnel or HTTPS proxy terminates TLS, so it sees each request in plain text. With the default public sign-in, that includes the owner password typed on the sign-in form and on **Connections**. On every setup it includes bearer tokens, refresh tokens and the note content that tools read and write. Use an edge operator you trust with all three. To keep the password off the edge, use [private approvals](../README.md#restrict-approvals-to-tailscale), which send sign-in and **Connections** through Tailscale. To stop floods before they reach the gateway, add rate-limiting rules at the edge for the routes listed under [public endpoint limits](#public-endpoint-limits-and-storage).
+
+### Security log
+
+The gateway writes one line per security event to standard error under the logger name `notes.auth`. Read the lines with `docker compose logs gateway`. Each line names the event and then lists fields with JSON-encoded values. Lines never contain passwords, tokens, authorization codes or cookies.
+
+```text
+2026-11-29 16:14:19,813 WARNING notes.auth event=sign_in_failed route="/connections/login" owner="owner" address="203.0.113.7" attempt=1 limit=5
+```
+
+| Event | Level | Logged when | Fields |
+| --- | --- | --- | --- |
+| `sign_in` | INFO | A password is accepted | `route`, `owner`, `address` |
+| `sign_in_failed` | WARNING | A password is rejected | `route`, `owner`, `address`, `attempt`, `limit` |
+| `sign_in_throttled` | WARNING | An attempt arrives during the wait | `route`, `address`, `retry_after` |
+| `grant_created` | INFO | You approve a connection | `owner`, `agent`, `grant`, `address` |
+| `grant_revoked` | INFO, or WARNING for `replay` | A grant is removed | `owner`, `grant`, `reason` |
+| `oauth_rate_limited` | WARNING | A request budget runs out, at most once per route per minute | `route`, `address`, `rejected`, `retry_after` |
+| `legacy_cleanup_unavailable` | WARNING | In migration mode, at startup, if FastMCP lacks the expected cleanup method | none |
+
+`owner` is `null` on a failed sign-in when the name typed is not a configured owner. `address` is `null` unless `OAUTH_CLIENT_IP_HEADER` is set and the request carried a valid address. `grant` is the ID that **Connections** shortens and `local_auth.py grants` prints. `reason` is `dashboard`, `client_request` for a connector's revocation request, `replay` for reuse of a spent refresh token, `cli` or `password_reset`. `rejected` counts the requests refused on that route since its previous line. Revocations made with `local_auth.py revoke` or `set-password` are logged to the terminal running `docker compose exec`, not to the container log. In OIDC mode your identity provider logs sign-ins, and the gateway logs only `oauth_rate_limited`.
 
 ## External identity provider
 
@@ -93,7 +127,7 @@ In external or migration mode, restrict sign-in for the gateway’s OIDC client 
 
 ## Public endpoint limits and storage
 
-The gateway enforces independent, process-wide request budgets on the public OAuth routes. The budgets use a monotonic clock and apply to all callers without relying on proxy headers.
+The gateway gives each public OAuth route its own request budget. The budgets use a monotonic clock, reset on restart and apply separately to each worker.
 
 | Route | Burst | Refill |
 | --- | ---: | ---: |
@@ -101,12 +135,18 @@ The gateway enforces independent, process-wide request budgets on the public OAu
 | `GET`, `HEAD`, `POST /authorize` | 30 | 1 request per 5 seconds |
 | `GET`, `HEAD`, `POST /consent` | 30 | 1 request per 5 seconds |
 | `GET`, `POST /local-login` | 16 | 1 request per 5 seconds |
+| `POST /connections/login` | 8 | 1 request per 10 seconds |
+| `POST /connections/manage` | 40 | 1 request per 2 seconds |
 | `POST /revoke` | 30 | 1 request per 2 seconds |
 | `POST /token` | 60 | 1 request per second |
 
-On these routes the gateway accepts query strings up to 8 KiB and bodies up to 16 KiB. A body must finish within 10 seconds. The gateway responds with HTTP 429 and `Retry-After` when a budget runs out. The `/token` budget covers authorization-code exchanges and refreshes. A connector may need to wait for `Retry-After` even when it already has a grant. The budgets reset on restart and apply separately to each worker. Discovery, the IdP callback and MCP use their normal routes.
+On these routes the gateway accepts query strings up to 8 KiB and bodies up to 16 KiB. A body must finish within 10 seconds. The gateway responds with HTTP 429 and `Retry-After` when a budget runs out. Discovery, the IdP callback and MCP use their normal routes.
 
-The gateway responds with HTTP 503 and `Retry-After: 60` on registration, authorization and consent when OAuth storage falls below its reserve or the filesystem usage check fails. `OAUTH_MIN_FREE_BYTES` defaults to `134217728` (128 MiB) and `OAUTH_MIN_FREE_INODES` to `1024`. Set either to `0` to disable that threshold. Setting both to `0` skips the filesystem usage check. The inode reserve applies on filesystems that report an inode total. If the OAuth home has yet to be created, the gateway checks its nearest existing parent. Existing sessions can still access MCP. The callback and token endpoint remain available under the storage reserve, subject to the token budget and available disk space. Writes can fail if storage fills completely. Check available space and inodes on the filesystem backing the gateway state, recover space, and retry sign-in.
+By default every caller of a route shares its budget. Set `OAUTH_CLIENT_IP_HEADER` to the header in which your proxy passes the client address, for example `CF-Connecting-IP` behind Cloudflare, and each address gets the burst and refill in the table. A route-wide ceiling of four times the burst, refilling four times as fast, then caps all addresses together. The gateway groups IPv6 addresses by their /64 prefix. Requests whose header is missing, repeated or not an IP address share one budget. The gateway tracks up to 4096 address budgets and forgets the least recently used one beyond that, which gives that address a fresh budget. Set the header only if your proxy replaces any value the client sends and the gateway is reachable only through that proxy. A client that can set the header itself can claim a new address on every request, and only the route-wide ceiling then limits it. Leave it empty if you are unsure.
+
+`POST /token` is split by credential rather than by address. A request carrying a valid refresh token or authorization code for its client ID draws on a budget for that client, with the burst and refill in the table. Everything else, such as unknown clients, malformed requests and forged tokens, draws on the shared or per-address budget. Invalid token requests therefore cannot make a connected client wait. In OIDC mode the gateway checks a refresh token's signature but not whether it was already spent. It cannot check an upstream authorization code without spending it, so a code exchange counts as credentialed when its client ID is registered. The gateway tracks up to 4096 client budgets. It reads a token request's body before choosing the budget.
+
+The gateway responds with HTTP 503 and `Retry-After: 60` on every route in the table except `/token`, `/connections/login` and `/connections/manage` when OAuth storage falls below its reserve or the filesystem usage check fails. `OAUTH_MIN_FREE_BYTES` defaults to `134217728` (128 MiB) and `OAUTH_MIN_FREE_INODES` to `1024`. Set either to `0` to disable that threshold. Setting both to `0` skips the filesystem usage check. The inode reserve applies on filesystems that report an inode total. If the OAuth home has yet to be created, the gateway checks its nearest existing parent. Existing sessions can still access MCP. The callback and token endpoint remain available under the storage reserve, subject to the token budget and available disk space. Writes can fail if storage fills completely. Check available space and inodes on the filesystem backing the gateway state, recover space, and retry sign-in.
 
 In external OIDC mode, FastMCP sets a 15-minute lifetime on unfinished authorization transactions. New dynamic client registrations expire after 30 days without a successful token exchange or refresh. Active connectors renew their registrations as they get tokens. A connector that returns after a longer gap may need to reconnect. The first OAuth flow after restart can start a background cleanup of expired records, and traffic can trigger further cleanup at most once per hour.
 
