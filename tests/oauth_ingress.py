@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import importlib
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -12,6 +13,20 @@ from unittest.mock import AsyncMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from httpx2 import ASGITransport, AsyncClient
+from starlette.responses import PlainTextResponse
+
+
+class AuditLines(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+async def accepted(scope, receive, send):
+    await PlainTextResponse("accepted")(scope, receive, send)
 
 
 async def test_oauth(server):
@@ -205,6 +220,102 @@ async def test_limits(server):
         statvfs.assert_not_called()
 
 
+async def test_client_budgets(server):
+    from oauth_limits import ROUTES
+
+    auth = server.auth
+    now = [5000]
+    routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
+    audit = AuditLines()
+    logging.getLogger("notes.auth").addHandler(audit)
+    callback = "https://claude.ai/api/mcp/auth_callback"
+    with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+        app = server.mcp.http_app(middleware=server.HTTP_MIDDLEWARE, stateless_http=True)
+        async with AsyncClient(transport=ASGITransport(app), base_url=str(auth.base_url)) as client:
+            registered = (await client.post("/register", json={
+                "redirect_uris": [callback], "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"]})).json()["client_id"]
+            for _ in range(2):
+                assert (await client.post("/token", data={})).status_code == 401
+            assert (await client.post("/token", data={})).status_code == 429
+            stolen = auth.jwt_issuer.issue_refresh_token(client_id="another-client", scopes=["openid"], jti="other", expires_in=600)
+            for junk in ({"client_id": "unregistered", "grant_type": "authorization_code", "code": "junk"},
+                         {"client_id": registered, "grant_type": "refresh_token", "refresh_token": "junk"},
+                         {"client_id": registered, "grant_type": "refresh_token", "refresh_token": stolen}):
+                assert (await client.post("/token", data=junk)).status_code == 429
+            exchange = await client.post("/token", data={
+                "client_id": registered, "grant_type": "authorization_code", "code": "expired",
+                "code_verifier": "v" * 43, "redirect_uri": callback})
+            assert exchange.status_code in (400, 401) and exchange.json()["error"] == "invalid_grant", exchange.text
+            refresh = auth.jwt_issuer.issue_refresh_token(client_id=registered, scopes=["openid"], jti="fixture", expires_in=600)
+            renewal = {"client_id": registered, "grant_type": "refresh_token", "refresh_token": refresh}
+            response = await client.post("/token", data=renewal)
+            assert response.status_code in (400, 401) and response.json()["error"] == "invalid_grant", response.text
+            assert (await client.post("/token", data=renewal)).status_code == 429
+            now[0] += 60
+            for _ in range(2):
+                assert (await client.post("/token", data={})).status_code == 401
+            assert (await client.post("/token", data={})).status_code == 429
+    limited = [line for line in audit.lines if line.startswith("event=oauth_rate_limited ")]
+    assert len(limited) == 2 and "rejected=1" in limited[0] and "rejected=5" in limited[1], limited
+    assert all('route="/token"' in line and "address=null" in line for line in limited)
+
+
+async def test_address_budgets():
+    from oauth_limits import OAuthLimits, ROUTES
+
+    now = [100]
+    routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
+    settings = {"OAUTH_CLIENT_IP_HEADER": "CF-Connecting-IP", "OAUTH_MIN_FREE_BYTES": "0", "OAUTH_MIN_FREE_INODES": "0"}
+
+    def gate(**options):
+        with patch.dict(os.environ, settings):
+            return OAuthLimits(accepted, state_dir="/tmp", cull=lambda: None, **options)
+
+    with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+        limits = gate()
+        async with AsyncClient(transport=ASGITransport(limits), base_url="https://gateway.example.test") as client:
+            async def register(*headers):
+                return (await client.post("/register", headers=list(headers), content=b"{}")).status_code
+
+            def address(value):
+                return "CF-Connecting-IP", value
+
+            assert [await register(address("203.0.113.7")) for _ in range(3)] == [200, 200, 429]
+            assert [await register(address(value)) for value in ("198.51.100.20", "::ffff:198.51.100.20", "198.51.100.20")] == [200, 200, 429]
+            assert (await client.get("/authorize", headers=[address("203.0.113.7")])).status_code == 200
+            assert [await register(address(value)) for value in ("2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:2::7")] == [200, 200, 429]
+            assert [await register(*values) for values in ((), [address("not-an-address")],
+                    [address("203.0.113.9, 198.51.100.1")], [address("192.0.2.1"), address("192.0.2.2")])] == [200, 200, 429, 429]
+            assert await register(address("192.0.2.10")) == 429
+
+    with (patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])),
+          patch("oauth_limits.MAX_TRACKED_BUDGETS", 8), patch("oauth_limits.SHARED_CEILING_FACTOR", 1000)):
+        limits = gate()
+        async with AsyncClient(transport=ASGITransport(limits), base_url="https://gateway.example.test") as client:
+            for index in range(50):
+                assert (await client.get("/authorize", headers={"CF-Connecting-IP": f"10.0.{index}.1"})).status_code == 200
+            assert len(limits.addresses) == 8 and len(limits.shared) == 1
+            for _ in range(2):
+                assert (await client.get("/authorize", headers={"CF-Connecting-IP": "10.0.0.1"})).status_code == 200
+            assert (await client.get("/authorize", headers={"CF-Connecting-IP": "10.0.0.1"})).status_code == 429
+        trusted = gate(provider=SimpleNamespace(holds_grant=AsyncMock(return_value=True)))
+        async with AsyncClient(transport=ASGITransport(trusted), base_url="https://gateway.example.test") as client:
+            for index in range(50):
+                assert (await client.post("/token", data={"client_id": f"client-{index}", "grant_type": "refresh_token",
+                                                          "refresh_token": "fixture"})).status_code == 200
+            assert len(trusted.clients) == 8 and not trusted.shared and not trusted.addresses
+
+    for value in ("CF Connecting IP", "X-Real-IP:"):
+        with patch.dict(os.environ, {"OAUTH_CLIENT_IP_HEADER": value}):
+            try:
+                OAuthLimits(accepted, state_dir="/tmp", cull=lambda: None)
+            except ValueError as error:
+                assert "OAUTH_CLIENT_IP_HEADER" in str(error)
+            else:
+                raise AssertionError("An invalid client address header was accepted")
+
+
 async def main():
     with TemporaryDirectory() as state:
         auth_home = Path(state) / "auth"
@@ -224,7 +335,10 @@ async def main():
             await test_oauth(server)
             await test_cleanup(server)
             await test_limits(server)
-    print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, and ingress limits.")
+            await test_client_budgets(server)
+            await test_address_budgets()
+    print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, ingress limits, per-client token budgets, "
+          "per-address budgets with a shared ceiling, and bounded budget tables.")
 
 
 if __name__ == "__main__":

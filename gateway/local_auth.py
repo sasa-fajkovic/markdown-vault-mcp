@@ -2,6 +2,7 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -26,12 +27,35 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
-from oauth_limits import REGISTRATION_TTL_SECONDS
+from oauth_limits import (
+    MAX_SIGN_IN_FAILURES, REGISTRATION_TTL_SECONDS, SignInBackoff, address_header, address_key, audit, client_address,
+    proxy_holds_grant,
+)
 from owner_portal import HEADERS, OwnerPortal, digest
 
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
 SCOPES = ["openid", "offline_access"]
+GRANT_KINDS = {"authorization_code": "code", "refresh_token": "refresh"}
+SCHEMA = (
+    (
+        "CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER)",
+        "CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY, salt BLOB, verifier BLOB)",
+        """CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, client TEXT, params TEXT,
+            expires INTEGER, browser TEXT)""",
+        """CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, client TEXT, subject TEXT,
+            agent TEXT, scopes TEXT, created INTEGER)""",
+        """CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, kind TEXT, grant_id TEXT
+            REFERENCES grants(id) ON DELETE CASCADE, expires INTEGER, details TEXT)""",
+        """CREATE TABLE IF NOT EXISTS owner_sessions(hash TEXT PRIMARY KEY, subject TEXT NOT NULL
+            REFERENCES owners(id) ON DELETE CASCADE, expires INTEGER NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS grant_activity(grant_id TEXT PRIMARY KEY
+            REFERENCES grants(id) ON DELETE CASCADE, label TEXT, last_used INTEGER)""",
+        "CREATE INDEX IF NOT EXISTS tokens_by_grant ON tokens(grant_id)",
+        "CREATE INDEX IF NOT EXISTS clients_by_expiry ON clients(expires)",
+    ),
+    ("ALTER TABLE pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",),
+)
 
 
 def password_hash(password, salt):
@@ -64,27 +88,26 @@ class LocalAuth(OAuthProvider):
         self.callbacks = callbacks
         self.claim_key = claim_key
         self.legacy = legacy
+        self.cull_legacy = getattr(legacy, "_maybe_cull_expired_state", None)
+        if legacy is not None and self.cull_legacy is None:
+            audit("legacy_cleanup_unavailable", logging.WARNING)
+        self.address_header = address_header()
+        self.backoff = SignInBackoff()
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "local-oauth.sqlite"
         os.close(os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        self.migrate()
+
+    def migrate(self):
         with self.db() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER);
-                CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY, salt BLOB, verifier BLOB);
-                CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, client TEXT, params TEXT,
-                    expires INTEGER, browser TEXT);
-                CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, client TEXT, subject TEXT,
-                    agent TEXT, scopes TEXT, created INTEGER);
-                CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, kind TEXT, grant_id TEXT
-                    REFERENCES grants(id) ON DELETE CASCADE, expires INTEGER, details TEXT);
-                CREATE TABLE IF NOT EXISTS owner_sessions(hash TEXT PRIMARY KEY, subject TEXT NOT NULL
-                    REFERENCES owners(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS grant_activity(grant_id TEXT PRIMARY KEY
-                    REFERENCES grants(id) ON DELETE CASCADE, label TEXT, last_used INTEGER);
-                CREATE INDEX IF NOT EXISTS tokens_by_grant ON tokens(grant_id);
-                CREATE INDEX IF NOT EXISTS clients_by_expiry ON clients(expires);
-            """)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > len(SCHEMA):
+                raise RuntimeError(f"{self.path} has schema version {version}; this gateway supports up to {len(SCHEMA)}")
+            for number, statements in enumerate(SCHEMA[version:], version + 1):
+                for statement in statements:
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version={number}")
 
     @contextmanager
     def db(self, *, write=True):
@@ -102,8 +125,8 @@ class LocalAuth(OAuthProvider):
             db.execute("DELETE FROM tokens WHERE expires<=?", (now,))
             db.execute("DELETE FROM grants WHERE NOT EXISTS (SELECT 1 FROM tokens WHERE grant_id=grants.id AND kind!='used')")
             db.execute("DELETE FROM clients WHERE expires<=? AND id NOT IN (SELECT client FROM grants)", (now,))
-        if self.legacy:
-            self.legacy._maybe_cull_expired_state()
+        if self.cull_legacy:
+            self.cull_legacy()
 
     async def get_client(self, client_id):
         with self.db(write=False) as db:
@@ -114,6 +137,12 @@ class LocalAuth(OAuthProvider):
         if self.legacy:
             return await self.legacy.get_client(client_id)
         return None
+
+    async def holds_grant(self, client_id, grant_type, secret):
+        if grant_type == "refresh_token" and self.legacy and not secret.startswith("notes_"):
+            return await proxy_holds_grant(self.legacy, client_id, grant_type, secret)
+        with self.db(write=False) as db:
+            return self.lookup(db, secret, GRANT_KINDS.get(grant_type), client_id) is not None
 
     def agent(self, client):
         redirects = client.redirect_uris or []
@@ -189,6 +218,28 @@ class LocalAuth(OAuthProvider):
         verifier = password_hash(password, stored["salt"] if stored else bytes(16))
         return stored and hmac.compare_digest(stored["verifier"], verifier) and owner in self.subjects
 
+    def seen_address(self, request):
+        address = client_address(request.headers, self.address_header)
+        return address and str(address)
+
+    def sign_in(self, db, request, form, route, attempt):
+        address = client_address(request.headers, self.address_header)
+        key = address_key(address) if self.address_header else None
+        seen = address and str(address)
+        retry = self.backoff.retry_after(key)
+        if retry:
+            audit("sign_in_throttled", logging.WARNING, route=route, address=seen, retry_after=retry)
+            return None, retry
+        owner = str(form.get("owner", ""))
+        if self.verify_owner(db, owner, str(form.get("password", ""))):
+            self.backoff.succeeded(key)
+            audit("sign_in", route=route, owner=owner, address=seen)
+            return owner, 0
+        self.backoff.failed(key)
+        audit("sign_in_failed", logging.WARNING, route=route, owner=owner if owner in self.subjects else None,
+              address=seen, attempt=attempt, limit=MAX_SIGN_IN_FAILURES)
+        return None, 0
+
     def login_form(self, request, form):
         txn = request.query_params.get("request", "")
         key = digest(txn)
@@ -227,9 +278,17 @@ class LocalAuth(OAuthProvider):
             if form.get("action") == "deny":
                 query = {"error": "access_denied"}
             elif form.get("action") == "approve":
-                owner = str(form.get("owner", ""))
-                if not self.verify_owner(db, owner, str(form.get("password", ""))):
+                attempt = row["failures"] + 1
+                owner, retry = self.sign_in(db, request, form, "/local-login", attempt)
+                if retry:
+                    return HTMLResponse(f"Too many failed sign-ins. Wait {retry} seconds, then return to the form and try again.",
+                                        429, {**HEADERS, "Retry-After": str(retry)})
+                if not owner and attempt < MAX_SIGN_IN_FAILURES:
+                    db.execute("UPDATE pending SET failures=? WHERE id=?", (attempt, key))
                     return HTMLResponse("Sign-in failed. Return to the form to try again.", 403, HEADERS)
+                if not owner:
+                    db.execute("DELETE FROM pending WHERE id=?", (key,))
+                    return HTMLResponse("Sign-in failed too many times. Connect again from the app.", 403, HEADERS)
                 label = str(form.get("label", "")).strip()
                 if len(label) > 80 or not all(c.isprintable() for c in label):
                     return HTMLResponse("Use up to 80 printable characters for the label.", 400, HEADERS)
@@ -240,6 +299,7 @@ class LocalAuth(OAuthProvider):
                            (digest(code), "code", gid, now + 120, params.model_dump_json()))
                 if label:
                     db.execute("INSERT INTO grant_activity(grant_id,label) VALUES (?,?)", (gid, label))
+                audit("grant_created", owner=owner, agent=agent, grant=gid, address=self.seen_address(request))
                 query = {"code": code}
             else:
                 return HTMLResponse("Choose Connect or Cancel.", 400, HEADERS)
@@ -260,6 +320,7 @@ class LocalAuth(OAuthProvider):
         used = self.lookup(db, token, kind, client_id)
         if used:
             db.execute("DELETE FROM grants WHERE id=?", (used["id"],))
+            audit("grant_revoked", logging.WARNING, owner=used["subject"], grant=used["id"], reason="replay")
 
     async def load_authorization_code(self, client, authorization_code):
         with self.db(write=False) as db:
@@ -335,8 +396,9 @@ class LocalAuth(OAuthProvider):
         if not token.token.startswith("notes_") and self.legacy:
             return await self.legacy.revoke_token(token)
         with self.db() as db:
-            db.execute("DELETE FROM grants WHERE id IN (SELECT grant_id FROM tokens WHERE hash=?)",
-                       (digest(token.token),))
+            for grant in db.execute("DELETE FROM grants WHERE id IN (SELECT grant_id FROM tokens WHERE hash=?) RETURNING id,subject",
+                                    (digest(token.token),)).fetchall():
+                audit("grant_revoked", owner=grant["subject"], grant=grant["id"], reason="client_request")
 
     def manage(self, args):
         if args.action == "set-password" and args.owner not in self.subjects:
@@ -357,11 +419,14 @@ class LocalAuth(OAuthProvider):
                 for row in db.execute("SELECT id,subject,agent,created FROM grants ORDER BY created"):
                     print(*row)
             elif args.action == "revoke":
-                if not db.execute("DELETE FROM grants WHERE id=?", (args.value,)).rowcount:
+                revoked = db.execute("DELETE FROM grants WHERE id=? RETURNING subject", (args.value,)).fetchall()
+                if not revoked:
                     raise SystemExit("Unknown grant")
+                audit("grant_revoked", owner=revoked[0]["subject"], grant=args.value, reason="cli")
             elif args.action == "set-password":
                 db.execute("INSERT OR REPLACE INTO owners VALUES (?,?,?)", (args.owner, salt, verifier))
-                db.execute("DELETE FROM grants WHERE subject=?", (args.owner,))
+                for grant in db.execute("DELETE FROM grants WHERE subject=? RETURNING id", (args.owner,)).fetchall():
+                    audit("grant_revoked", owner=args.owner, grant=grant["id"], reason="password_reset")
 
 
 if __name__ == "__main__":

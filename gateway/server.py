@@ -104,7 +104,7 @@ auth = external if mode == "oidc" else LocalAuth(
 def oauth_middleware(hide_owner=False):
     return [Middleware(OAuthLimits, state_dir=settings.home,
                        cull=auth._maybe_cull_expired_state if mode == "oidc" else auth.cull,
-                       resource=None if mode == "oidc" else auth.resource, hide_owner=hide_owner)]
+                       resource=None if mode == "oidc" else auth.resource, hide_owner=hide_owner, provider=auth)]
 
 
 HTTP_MIDDLEWARE = oauth_middleware(isinstance(auth, LocalAuth) and bool(auth.owner_origin))

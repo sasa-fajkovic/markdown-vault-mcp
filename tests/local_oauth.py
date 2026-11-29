@@ -1,23 +1,56 @@
 import asyncio
 import base64
 import hashlib
+import logging
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from httpx2 import ASGITransport, AsyncClient
 
+UNVERSIONED_SCHEMA = """
+    CREATE TABLE clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER);
+    CREATE TABLE owners(id TEXT PRIMARY KEY, salt BLOB, verifier BLOB);
+    CREATE TABLE pending(id TEXT PRIMARY KEY, client TEXT, params TEXT, expires INTEGER, browser TEXT);
+    CREATE TABLE grants(id TEXT PRIMARY KEY, client TEXT, subject TEXT, agent TEXT, scopes TEXT, created INTEGER);
+    CREATE TABLE tokens(hash TEXT PRIMARY KEY, kind TEXT, grant_id TEXT
+        REFERENCES grants(id) ON DELETE CASCADE, expires INTEGER, details TEXT);
+    CREATE TABLE owner_sessions(hash TEXT PRIMARY KEY, subject TEXT NOT NULL
+        REFERENCES owners(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+    CREATE TABLE grant_activity(grant_id TEXT PRIMARY KEY
+        REFERENCES grants(id) ON DELETE CASCADE, label TEXT, last_used INTEGER);
+    CREATE INDEX tokens_by_grant ON tokens(grant_id);
+    CREATE INDEX clients_by_expiry ON clients(expires);
+"""
+
+
+class AuditLines(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+    def events(self, event):
+        return [line for line in self.lines if line.split(" ", 1)[0] == f"event={event}"]
+
 
 async def exercise(directory):
     import server
-    from local_auth import LocalAuth
-    from oauth_limits import OAuthLimits
+    from local_auth import SCHEMA, LocalAuth
+    from oauth_limits import MAX_SIGN_IN_FAILURES, OAuthLimits, ROUTES
 
+    audit = AuditLines()
+    logging.getLogger("notes.auth").addHandler(audit)
     auth = server.auth
     assert isinstance(auth, LocalAuth) and auth.legacy is None
     owner = auth.private_subject or sorted(auth.subjects)[0]
@@ -190,6 +223,129 @@ async def exercise(directory):
         assert "Sign in to manage connections" in (await browser.get("/")).text
         await tools(pairs[1],401)
 
+    def hidden(page, name):
+        return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
+
+    async def open_sign_in(client, uri, headers=None):
+        start = await browser.get("/authorize", params={
+            "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
+            "resource": auth.resource, "state": "limits", "code_challenge": challenge, "code_challenge_method": "S256"})
+        login = start.headers["location"]
+        page = await owner_browser.get(login, headers=headers)
+        return login, {"action": "approve", "owner": owner, "csrf": re.search("name=csrf value='([^']+)'", page.text)[1]}
+
+    async def check_sign_in_limits(client, uri):
+        now = [10_000]
+        with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            login, form = await open_sign_in(client, uri)
+            for attempt in range(1, MAX_SIGN_IN_FAILURES):
+                assert (await owner_browser.post(login, data={**form, "password": "incorrect"})).status_code == 403
+                now[0] += 120
+            ended = await owner_browser.post(login, data={**form, "password": "incorrect"})
+            assert ended.status_code == 403 and "Connect again" in ended.text
+            assert (await owner_browser.post(login, data={**form, "password": password})).status_code == 400
+            with auth.db(write=False) as db:
+                txn = parse_qs(urlsplit(login).query)["request"][0]
+                assert not db.execute("SELECT 1 FROM pending WHERE id=?", (hashlib.sha256(txn.encode()).hexdigest(),)).fetchone()
+            login, form = await open_sign_in(client, uri)
+            throttled = await owner_browser.post(login, data={**form, "password": password})
+            assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4", throttled.text
+            now[0] += 4
+            assert (await owner_browser.post(login, data={**form, "password": password})).status_code == 303
+
+            mistyped = "password-typed-into-owner-field"
+            login, form = await open_sign_in(client, uri)
+            assert (await owner_browser.post(login, data={**form, "owner": mistyped, "password": "x"})).status_code == 403
+            assert (await owner_browser.post(login, data={**form, "password": password})).status_code == 303
+
+            page = await owner_browser.get("/")
+            nonce = hidden(page, "csrf")
+            wrong = {"owner": owner, "password": "incorrect", "csrf": nonce}
+            for _ in range(1, MAX_SIGN_IN_FAILURES):
+                failed = await owner_browser.post("/connections/login", data=wrong)
+                assert failed.status_code == 403 and hidden(failed, "csrf") == nonce
+                now[0] += 120
+            retired = await owner_browser.post("/connections/login", data=wrong)
+            assert retired.status_code == 403 and "Start again" in retired.text and 'name="csrf"' not in retired.text
+            cookie = {"Cookie": f"{auth.cookie_prefix}notes-signin={nonce}"}
+            async with AsyncClient(transport=ASGITransport(private_app), base_url=owner_browser.base_url,
+                                   headers={**owner_browser.headers, **cookie}) as replay:
+                reused = await replay.post("/connections/login", data={**wrong, "password": password})
+                assert reused.status_code == 403 and "Start again" in reused.text
+            async with AsyncClient(transport=ASGITransport(private_app), base_url=owner_browser.base_url,
+                                   headers={**owner_browser.headers, "Cookie": f"{auth.cookie_prefix}notes-signin=forged"}) as forger:
+                forged = await forger.post("/connections/login", data={**wrong, "password": password, "csrf": "forged"})
+                assert forged.status_code == 403 and "Sign-in expired" in forged.text
+            page = await owner_browser.get("/")
+            correct = {"owner": owner, "password": password, "csrf": hidden(page, "csrf")}
+            throttled = await owner_browser.post("/connections/login", data=correct)
+            assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4"
+            now[0] += 4
+            assert (await owner_browser.post("/connections/login", data=correct)).status_code == 303
+
+            with patch.object(auth, "address_header", "CF-Connecting-IP"):
+                guesser, owner_address = {"CF-Connecting-IP": "203.0.113.7"}, {"CF-Connecting-IP": "2001:db8::7"}
+                login, form = await open_sign_in(client, uri, guesser)
+                for _ in range(3):
+                    assert (await owner_browser.post(login, headers=guesser, data={**form, "password": "incorrect"})).status_code == 403
+                assert (await owner_browser.post(login, headers=guesser, data={**form, "password": password})).status_code == 429
+                assert (await owner_browser.post(login, headers=owner_address, data={**form, "password": password})).status_code == 303
+        set_password()
+
+    async def check_token_budgets(client, other, pair, other_pair):
+        now = [50_000]
+        routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
+        with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            for _ in range(2):
+                assert (await browser.post("/token", data={"grant_type": "refresh_token"})).status_code == 401
+            assert (await browser.post("/token", data={"grant_type": "refresh_token"})).status_code == 429
+            for forged in ("notes_forged", other_pair["refresh_token"]):
+                junk = {"grant_type": "refresh_token", "client_id": client, "refresh_token": forged}
+                assert (await browser.post("/token", data=junk)).status_code == 429
+            for _ in range(2):
+                rotated = await renew(client, pair)
+                assert rotated.status_code == 200, rotated.text
+                pair = rotated.json()
+            assert (await renew(client, pair)).status_code == 429
+            assert (await renew(other, other_pair)).status_code == 200
+        limited = audit.events("oauth_rate_limited")
+        assert len(limited) == 1 and 'route="/token"' in limited[0] and "rejected=1" in limited[0]
+
+    def check_schema_adoption():
+        with tempfile.TemporaryDirectory() as old_state:
+            with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db, db:
+                db.executescript(UNVERSIONED_SCHEMA)
+                db.execute("INSERT INTO grants VALUES ('kept','fixture-client',?,'claude','openid',1)", (owner,))
+                db.execute("INSERT INTO pending(id,client,params,expires) VALUES ('waiting','fixture-client','{}',?)", (2**40,))
+            for _ in range(2):
+                adopted = LocalAuth(origin, old_state, auth.subjects, auth.callbacks, auth.claim_key)
+                with adopted.db(write=False) as db:
+                    assert db.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+                    assert db.execute("SELECT subject FROM grants WHERE id='kept'").fetchone()[0] == owner
+                    assert db.execute("SELECT failures FROM pending WHERE id='waiting'").fetchone()[0] == 0
+            with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db:
+                db.execute(f"PRAGMA user_version={len(SCHEMA) + 1}")
+            try:
+                LocalAuth(origin, old_state, auth.subjects, auth.callbacks, auth.claim_key)
+            except RuntimeError as error:
+                assert "schema version" in str(error)
+            else:
+                raise AssertionError("A newer authorization database was opened")
+
+    def check_legacy_cleanup():
+        LocalAuth(origin, directory, auth.subjects, auth.callbacks, auth.claim_key, legacy=SimpleNamespace()).cull()
+        assert audit.events("legacy_cleanup_unavailable")
+        failing = Mock(side_effect=RuntimeError("store failure"))
+        try:
+            LocalAuth(origin, directory, auth.subjects, auth.callbacks, auth.claim_key,
+                      legacy=SimpleNamespace(_maybe_cull_expired_state=failing)).cull()
+        except RuntimeError:
+            failing.assert_called_once()
+        else:
+            raise AssertionError("A legacy cleanup failure was hidden")
+
+    check_schema_adoption()
+    check_legacy_cleanup()
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
         async with app.router.lifespan_context(app):
@@ -252,7 +408,18 @@ async def exercise(directory):
             auth.manage(Namespace(action="revoke",value=gid))
             await tools(new_pair,401)
             await check_portal(client, first_uri, other, second_uri)
+            await check_sign_in_limits(client, first_uri)
+            budget_pairs = [await connect(client, first_uri), await connect(other, second_uri)]
+    await check_token_budgets(client, other, *budget_pairs)
 
+    joined = "\n".join(audit.lines)
+    for event in ("sign_in", "sign_in_failed", "sign_in_throttled", "grant_created", "grant_revoked"):
+        assert audit.events(event), event
+    assert all(f'reason="{reason}"' in joined for reason in ("dashboard", "client_request", "replay", "cli", "password_reset"))
+    assert 'route="/local-login"' in joined and 'route="/connections/login"' in joined
+    assert f'owner="{owner}"' in joined and "owner=null" in joined
+    assert 'address="203.0.113.7"' in joined and 'address="2001:db8::7"' in joined
+    assert password not in joined and "incorrect" not in joined and "notes_" not in joined and "typed-into" not in joined
 
     await browser.aclose()
     if owner_browser is not browser:
@@ -263,4 +430,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation and owner isolation.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, audit lines, per-client token budgets, schema adoption and legacy cleanup.")
