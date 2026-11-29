@@ -176,7 +176,7 @@ class LocalAuth(OAuthProvider):
 
     def remember_device(self, response, value):
         response.set_cookie(self.device_cookie, value, max_age=DEVICE_SECONDS, path=self.cookie_path,
-                            secure=True, httponly=True, samesite="strict")
+                            secure=True, httponly=True, samesite="lax")
 
     def agent(self, client):
         redirects = client.redirect_uris or []

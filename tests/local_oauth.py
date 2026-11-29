@@ -273,7 +273,7 @@ async def exercise(directory):
                 assert approved.status_code == 303
                 device = [line for line in approved.headers.get_list("set-cookie") if line.startswith(auth.device_cookie + "=")]
                 assert len(device) == 1 and all(value in device[0].lower() for value in (
-                    "httponly", "secure", "samesite=strict", "path=" + auth.cookie_path, "max-age=31536000"))
+                    "httponly", "secure", "samesite=lax", "path=" + auth.cookie_path, "max-age=31536000"))
                 assert auth.known_device(visitor.cookies)
 
                 mistyped = "password-typed-into-owner-field"
@@ -390,7 +390,11 @@ async def exercise(directory):
             owner_side = owner_app(auth, server.oauth_middleware()) if auth.owner_origin else public
             async with (AsyncClient(transport=ASGITransport(public), base_url=origin) as connector,
                         stranger(owner_side) as known, stranger(owner_side) as newcomer, stranger(owner_side) as attacker):
-                assert (await dashboard_sign_in(known, password, {header: "192.0.2.50"})).status_code == 303
+                signed = await dashboard_sign_in(known, password, {header: "192.0.2.50"})
+                assert signed.status_code == 303
+                device = [line for line in signed.headers.get_list("set-cookie") if line.startswith(auth.device_cookie + "=")]
+                assert len(device) == 1 and all(value in device[0].lower() for value in (
+                    "httponly", "secure", "samesite=lax", "path=" + auth.cookie_path, "max-age=31536000"))
 
                 async def login_page():
                     start = await connector.get("/authorize", params={
@@ -404,7 +408,11 @@ async def exercise(directory):
                 assert flood.count(429) >= 48, flood
                 assert (await newcomer.get(await login_page(), headers={header: "192.0.2.60"})).status_code == 429
                 login = await login_page()
-                page = await known.get(login, headers={header: "192.0.2.50"})
+                sent = "; ".join(f"{cookie.name}={cookie.value}" for cookie in known.cookies.jar
+                                 if (cookie.get_nonstandard_attr("SameSite") or "").lower() != "strict")
+                async with stranger(owner_side, {"Cookie": sent}) as navigation:
+                    page = await navigation.get(login, headers={header: "192.0.2.50"})
+                    known.cookies.update(navigation.cookies)
                 assert page.status_code == 200, page.text
                 csrf = re.search("name=csrf value='([^']+)'", page.text)[1]
                 approved = await known.post(login, headers={header: "192.0.2.50"},
