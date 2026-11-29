@@ -1,14 +1,4 @@
 *
 !Dockerfile
 !requirements.txt
-!conflicts.py
-!files.py
-!local_auth.py
-!log_entries.py
-!oauth_limits.py
-!owner_portal.py
-!private_owner.py
-!policy.py
-!sections.py
-!server.py
-!vaults.py
+!*.py
