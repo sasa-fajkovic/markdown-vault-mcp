@@ -73,6 +73,15 @@ class VaultAuth(OIDCProxy):
         })
 
 
+def expired_state_cull(provider):
+    cull = getattr(provider, "_maybe_cull_expired_state", None)
+    if callable(cull):
+        return cull
+    logging.getLogger("notes.oauth").warning(
+        "This fastmcp version has no _maybe_cull_expired_state. OAuth state cleanup is left to fastmcp.")
+    return lambda: None
+
+
 def operator_instructions():
     text = os.getenv("MCP_EXTRA_INSTRUCTIONS", "").strip()
     if len(text) > 2000 or any(ord(c) < 32 or ord(c) == 127 for c in text):
@@ -111,7 +120,7 @@ auth = external if mode == "oidc" else LocalAuth(
     PUBLIC_URL, settings.home, [policy.OWNER], CALLBACK_AGENTS, "notes_client", legacy=external)
 def oauth_middleware(hide_owner=False):
     return [Middleware(OAuthLimits, state_dir=settings.home,
-                       cull=auth._maybe_cull_expired_state if mode == "oidc" else auth.cull,
+                       cull=expired_state_cull(auth) if mode == "oidc" else auth.cull,
                        resource=None if mode == "oidc" else auth.resource, hide_owner=hide_owner)]
 
 
