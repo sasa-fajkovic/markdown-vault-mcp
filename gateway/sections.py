@@ -6,6 +6,31 @@ from markdown_it import MarkdownIt
 import files
 
 
+LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
+PAGE_CHARS = 12000
+
+
+def line_page(text, start_line, start_column, limit):
+    result = []
+    remaining = PAGE_CHARS
+    for number, match in enumerate(LINE.finditer(text), 1):
+        if number < start_line:
+            continue
+        column = start_column if number == start_line else 1
+        if number >= start_line + limit or remaining == 0:
+            return "".join(result), {"start_line": number, "start_column": 1}
+        if column > len(match[0]):
+            raise ValueError("Column is outside the requested line.")
+        part = match[0][column - 1:column - 1 + remaining]
+        result.append(part)
+        remaining -= len(part)
+        if column - 1 + len(part) < len(match[0]):
+            return "".join(result), {"start_line": number, "start_column": column + len(part)}
+    if not result and (text or (start_line, start_column) != (1, 1)):
+        raise ValueError("Line is outside the file.")
+    return "".join(result), None
+
+
 @dataclass
 class Section:
     title: str
@@ -26,7 +51,7 @@ class Note:
             data, self.revision = files.snapshot(fd, name)
         if expected is not None and self.revision != expected:
             raise ValueError("The file changed. List its sections again.")
-        self.lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", data.decode())
+        self.lines = LINE.findall(data.decode())
         first = 0
         if self.lines and self.lines[0].strip() == "---":
             first = next((i + 1 for i in range(1, len(self.lines)) if self.lines[i].rstrip() in ("---", "...")), 0)

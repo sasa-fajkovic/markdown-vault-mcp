@@ -1,19 +1,29 @@
 import base64
 import ctypes
+import errno
+import fcntl
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import stat
+import time
 import unicodedata
 import uuid
+import zipfile
 from itertools import islice
 from contextlib import contextmanager
 from pathlib import Path
 
 import vaults
 LIMIT = 4 * 1024 * 1024
+EDIT_ARCHIVE = ".brain-mcp-edits"
+EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
+EDIT_ARCHIVE_MIN_AGE = 7 * 86400
+EDIT_ARCHIVE_MAX_FILES = 256
+EDIT_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 
@@ -34,6 +44,10 @@ def path_parts(path):
 def check_placement(path):
     if any(folder.strip().casefold() == "attachments" for folder in path_parts(path)[:-1]):
         raise ValueError("Use a descriptive project or topic folder instead of a generic Attachments folder.")
+
+
+def changes_instructions(*paths):
+    return any(part.casefold() == "agents.md" for path in paths for part in path_parts(path))
 
 
 @contextmanager
@@ -193,11 +207,94 @@ def save(path, content, encoding, expected=None):
     if len(data) > LIMIT:
         raise ValueError("File exceeds 4 MiB")
     with parent(path, create=expected is None) as (fd, name):
-        saved = write_bytes(fd, name, data, expected, 0o660)
+        saved = write_bytes(fd, name, data, expected, 0o660,
+                            before_replace=lambda previous: archive_edit(path, expected, previous))
     return {"path": path, "revision": saved}
 
 
-def write_bytes(fd, name, data, expected=None, mode=0o600):
+def archive_edit(path, expected, data):
+    with directory([]) as root:
+        try:
+            os.mkdir(EDIT_ARCHIVE, mode=0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        else:
+            os.fsync(root)
+    key = hashlib.sha256((path + "\0" + expected).encode()).hexdigest()
+    name = key + ".zip"
+    with directory([EDIT_ARCHIVE]) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        entries = []
+        for entry in os.listdir(fd):
+            if re.fullmatch(r"\.brain-write-[a-f0-9]{32}", entry):
+                os.unlink(entry, dir_fd=fd)
+            elif EDIT_ARCHIVE_NAME.fullmatch(entry):
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Expected a regular edit archive")
+                if entry == name:
+                    archive = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        os.utime(archive, None)
+                        os.fsync(archive)
+                    finally:
+                        os.close(archive)
+                    os.fsync(fd)
+                    return
+                entries.append((info.st_mtime_ns, entry, info.st_size))
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as bundle:
+            bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
+            bundle.writestr("content", data)
+        count = len(entries) + 1
+        size = sum(entry[2] for entry in entries) + payload.tell()
+        cutoff = time.time_ns() - EDIT_ARCHIVE_MIN_AGE * 1_000_000_000
+        evictions = []
+        if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
+            for _, entry, length in sorted(item for item in entries if item[0] <= cutoff):
+                evictions.append(entry)
+                count -= 1
+                size -= length
+                if count <= EDIT_ARCHIVE_MAX_FILES and size <= EDIT_ARCHIVE_MAX_BYTES:
+                    break
+        if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
+            raise ValueError("Edit recovery storage is full. Recent archives are retained. Try again after older archives become eligible or back them up and free space.")
+        for entry in evictions:
+            os.unlink(entry, dir_fd=fd)
+        write_bytes(fd, name, payload.getvalue())
+        os.fsync(fd)
+
+
+def purge_edits(days, apply=False):
+    if type(days) is not int or days * 86400 < EDIT_ARCHIVE_MIN_AGE:
+        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days")
+    cutoff = time.time_ns() - days * 86400 * 1_000_000_000
+    with directory([]) as root:
+        try:
+            fd = os.open(EDIT_ARCHIVE, DIRECTORY, dir_fd=root)
+        except FileNotFoundError:
+            return 0
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            expired = []
+            for entry in os.listdir(fd):
+                if not EDIT_ARCHIVE_NAME.fullmatch(entry):
+                    continue
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Expected a regular edit archive without links")
+                if info.st_mtime_ns < cutoff:
+                    expired.append(entry)
+            if apply and expired:
+                for entry in expired:
+                    os.unlink(entry, dir_fd=fd)
+                os.fsync(fd)
+            return len(expired)
+        finally:
+            os.close(fd)
+
+
+def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
     temp = ".brain-write-" + uuid.uuid4().hex
     with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=fd), "wb") as stream:
         try:
@@ -207,6 +304,11 @@ def write_bytes(fd, name, data, expected=None, mode=0o600):
             if expected is None:
                 move_exclusive(fd, temp, fd, name)
             else:
+                if before_replace is not None:
+                    previous, current = snapshot(fd, name)
+                    if current != expected:
+                        raise ValueError("The file changed. Read the latest revision first.")
+                    before_replace(previous)
                 check(fd, name, expected)
                 os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
             return revision(os.fstat(stream.fileno()), data)
@@ -268,62 +370,128 @@ def delete_ticket(trash_fd, path, expected):
     return hmac.digest(key, path.encode() + b"\x00" + expected.encode(), "sha256").hex()[:32]
 
 
-def trash(path, expected):
+def trash(path, expected, observer):
     path_parts(path)
     (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
-    trash_fd = os.open(vaults.root() / ".brain-mcp-trash", DIRECTORY)
-    try:
-        ticket = delete_ticket(trash_fd, path, expected)
+    with directory([".brain-mcp-trash"]) as archive:
+        fcntl.flock(archive, fcntl.LOCK_EX)
+        ticket = delete_ticket(archive, path, expected)
         metadata = ticket + ".json"
         receipt = {"restore_id": ticket, "path": path}
         try:
-            recorded = read_bytes(trash_fd, metadata)
+            record = json.loads(read_bytes(archive, metadata))
         except FileNotFoundError:
-            recorded = None
-        if recorded is not None:
-            if json.loads(recorded) != path:
-                raise ValueError("Trash receipt does not match this path")
+            record = None
+        if record is not None and record != path:
+            raise ValueError("Trash receipt does not match this path")
+        if record is not None:
             try:
-                stored = os.stat(ticket, dir_fd=trash_fd, follow_symlinks=False)
+                base_revision = read_bytes(archive, ticket + ".base").decode()
+            except FileNotFoundError:
+                read_bytes(archive, ticket)
+                return {**receipt, "sync_status": "legacy_unverified"}
+        if record is None:
+            with parent(path) as (fd, name):
+                data, current = snapshot(fd, name)
+                if current != expected:
+                    raise ValueError("The file changed. Read the latest revision first.")
+                digest = hashlib.sha256(data).hexdigest()
+                deadline = time.monotonic() + 5
+                while True:
+                    base = observer("/delete-base", path=path, digest=digest)
+                    if base["ready"]:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError("The sync server does not yet match this file. Retry after sync.")
+                    time.sleep(0.1)
+                check(fd, name, expected)
+                base_revision = base["revision"]
+                try:
+                    write_bytes(archive, ticket, data)
+                except FileExistsError:
+                    if read_bytes(archive, ticket) != data:
+                        raise ValueError("Archived bytes differ from the current file")
+                try:
+                    write_bytes(archive, ticket + ".base", base_revision.encode())
+                except FileExistsError:
+                    base_revision = read_bytes(archive, ticket + ".base").decode()
+                os.fsync(archive)
+                write_bytes(archive, metadata, json.dumps(path).encode())
+                os.fsync(archive)
+        try:
+            remote = read_bytes(archive, ticket + ".confirmed").decode()
+        except FileNotFoundError:
+            try:
+                with parent(path) as (fd, name):
+                    if snapshot(fd, name)[1] != expected and not observer("/status", path=path).get("remote_deleted"):
+                        raise ValueError("The file changed. Read the latest revision first.")
             except FileNotFoundError:
                 pass
-            else:
-                if not stat.S_ISREG(stored.st_mode):
-                    raise ValueError("Expected a regular file in the trash")
-                return receipt
-        with parent(path) as (fd, name):
-            check(fd, name, expected)
-            if recorded is None:
-                write_bytes(trash_fd, metadata, json.dumps(path).encode())
-            move_exclusive(fd, name, trash_fd, ticket)
-        return receipt
-    finally:
-        os.close(trash_fd)
+            remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
+            write_bytes(archive, ticket + ".confirmed", remote.encode())
+            os.fsync(archive)
+        deadline = time.monotonic() + 4
+        while True:
+            try:
+                with parent(path) as (fd, name):
+                    _, current = snapshot(fd, name)
+            except FileNotFoundError:
+                return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
+            if current != expected or time.monotonic() >= deadline:
+                return {**receipt, "sync_status": "remote_confirmed_check_mirror", "remote_revision": remote}
+            time.sleep(0.05)
 
 
-def restore(ticket, guard):
+def restore_path(ticket):
+    if not re.fullmatch("[a-f0-9]{32}", ticket):
+        raise ValueError("Invalid restore ID")
+    with directory([".brain-mcp-trash"]) as fd:
+        try:
+            return json.loads(read_bytes(fd, ticket + ".restored"))
+        except FileNotFoundError:
+            return json.loads(read_bytes(fd, ticket + ".json"))
+
+
+def restore(ticket, guard, expected_path=None):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
         raise ValueError("Invalid restore ID")
     metadata = ticket + ".json"
     completed = ticket + ".restored"
     witness = ticket + ".restoring"
     with directory([".brain-mcp-trash"]) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             path = json.loads(read_bytes(fd, completed))
         except FileNotFoundError:
             pass
         else:
             path_parts(path)
+            if expected_path is not None and expected_path != path:
+                raise ValueError("The restore path changed. Retry the restore.")
             guard(path)
-            remove_restore_witness(fd, witness)
+            remove_restore_markers(fd, ticket)
             return {"path": path, "status": "already_restored"}
         path = json.loads(read_bytes(fd, metadata))
+        if expected_path is not None and expected_path != path:
+            raise ValueError("The restore path changed. Retry the restore.")
+        try:
+            read_bytes(fd, ticket + ".base")
+        except FileNotFoundError:
+            deletion = None
+        else:
+            try:
+                deletion = read_bytes(fd, ticket + ".confirmed").decode()
+            except FileNotFoundError:
+                raise ValueError("Deletion has not been confirmed. Retry the original delete first.") from None
         path_parts(path)
-        guard(path)
+        state = guard(path)
         try:
             stored = os.stat(ticket, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
-            original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
+            try:
+                original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                raise ValueError("Archived bytes are unavailable. Check vault history or a backup.") from None
             uncertain = "Restore was interrupted. Check the original path and vault history."
             try:
                 with parent(path) as (dest_fd, name):
@@ -339,23 +507,64 @@ def restore(ticket, guard):
                 raise ValueError("Expected a regular file in the trash")
             with parent(path, create=True) as (dest_fd, name):
                 try:
+                    os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+                if deletion and not state.get("remote_deleted"):
+                    raise ValueError("The remote path changed after deletion. Inspect its current version before restoring.")
+                try:
                     os.link(ticket, witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
                     if not os.path.samestat(stored, os.stat(witness, dir_fd=fd, follow_symlinks=False)):
                         raise ValueError("Restore witness does not match the deleted file")
                 os.fsync(fd)
+                os.utime(ticket, dir_fd=fd, follow_symlinks=False)
                 move_exclusive(fd, ticket, dest_fd, name)
                 os.fsync(dest_fd)
             status = "restored"
         os.fsync(fd)
         move_exclusive(fd, metadata, fd, completed)
         os.fsync(fd)
-        remove_restore_witness(fd, witness)
+        remove_restore_markers(fd, ticket)
         return {"path": path, "status": status}
 
 
-def remove_restore_witness(fd, witness):
+def remove_restore_markers(fd, ticket):
+    for suffix in (".restoring", ".base", ".confirmed"):
+        try:
+            os.unlink(ticket + suffix, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+    os.fsync(fd)
+
+
+def purge_trash(days, apply=False):
+    if days < 1:
+        raise ValueError("Trash retention must be at least one day")
+    cutoff = time.time() - days * 86400
     try:
-        os.unlink(witness, dir_fd=fd)
+        with directory([".brain-mcp-trash"]) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            names = set(os.listdir(fd))
+            expired = []
+            for name in sorted(names):
+                if not re.fullmatch(r"[a-f0-9]{32}\.confirmed", name):
+                    continue
+                ticket = name.removesuffix(".confirmed")
+                required = (ticket, ticket + ".base", ticket + ".json", name)
+                if not names.issuperset(required) or ticket + ".restoring" in names:
+                    continue
+                records = [os.stat(entry, dir_fd=fd, follow_symlinks=False) for entry in required]
+                if all(stat.S_ISREG(info.st_mode) for info in records) and records[-1].st_mtime < cutoff:
+                    expired.append(ticket)
+            if apply:
+                for ticket in expired:
+                    os.unlink(ticket, dir_fd=fd)
+                os.fsync(fd)
+            return len(expired)
     except FileNotFoundError:
-        pass
+        if (vaults.root() / ".brain-mcp-trash").exists():
+            raise
+        return 0

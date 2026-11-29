@@ -1,6 +1,6 @@
 # Markdown Vault MCP
 
-Give ChatGPT or Claude access to one self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor. Each deployment serves one owner. You choose which operations each agent can perform.
+Keep your 2nd brain in a self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor and give ChatGPT or Claude access through MCP. Each deployment serves one owner. You choose which operations each agent can perform.
 
 ```text
 Obsidian + Self-hosted LiveSync
@@ -16,9 +16,11 @@ Obsidian + Self-hosted LiveSync
 
 The server running the mirror and gateway can read the notes. LiveSync encrypts document content and obfuscates paths in CouchDB. A connected agent receives the content it reads. Tailscale provides device connectivity. Hosted agents need a separate, publicly reachable HTTPS gateway.
 
+For an optional browser client, see [Run Obsidian in a browser](docs/deployment.md#run-obsidian-in-a-browser). For service boundaries, deployment checks and recovery, see [Rehearse a deployment](docs/deployment.md).
+
 ## Start a fresh vault
 
-You need Docker with Compose, an HTTPS reverse proxy for the gateway, and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
+You need Docker with Compose, an HTTPS route to the gateway (reverse proxy or tunnel), and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
 
 1. Copy the environment template and restrict access.
 
@@ -57,7 +59,7 @@ You need Docker with Compose, an HTTPS reverse proxy for the gateway, and an Ope
 
 5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
 
-6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in as the configured owner. Both clients use OAuth dynamic registration. Grant operations as described below. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in as the configured owner. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
 
 ## Agent permissions
 
@@ -72,14 +74,18 @@ docker compose exec -T gateway python policy.py pending
 docker compose exec -T gateway python policy.py approve REQUEST_ID
 ```
 
-Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. Substitute `claude` to configure Claude. An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. Pending requests include the arguments, which may contain note text. Keep gateway state and its backups private.
+Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. Substitute `claude` to configure Claude. The separate `instructions` rule defaults to `deny` and applies to MCP changes to `AGENTS.md`, including both ends of a move, restores to an instructions path and conflict merges. The gateway uses the stricter of the two rules and issues at most one approval request. To enable per-request owner review, run `docker compose exec -T gateway python policy.py set chatgpt instructions ask`. Obsidian and direct filesystem access retain their own permissions.
+
+An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. Pending requests show argument metadata, including note-body size and SHA-256 when supplied. The full arguments are bound to the approval by a fingerprint. Expired rows are removed on authorized operations or policy administration. Keep gateway state and earlier backups private.
+
+On first use after upgrade, the gateway removes old approval bodies, rebuilds the policy database to clear deleted approval data from SQLite pages, and retains live approval fingerprints. The rebuild needs free space on the policy volume. If interrupted, the next access retries it. Earlier backups may still contain note bodies.
 
 ## Tools
 
 | Task | Tools |
 | --- | --- |
 | Navigate notes and local guidance | `list_files`, `search`, `get_folder_instructions` |
-| Read and write | `read_file`, `create_file`, `edit_file`, `move_file` |
+| Read and write | `read_file`, `read_lines`, `create_file`, `edit_file`, `move_file` |
 | Work with one heading | `list_sections`, `read_section`, `replace_section` |
 | Capture a retry-safe event | `create_log_entry` |
 | Delete and recover | `delete_file`, `restore_file` |
@@ -91,7 +97,15 @@ Paths are relative to the vault. Place attachments with the material they suppor
 
 ## History, backup and recovery
 
-An agent deletion moves one file into the server vault's hidden `.brain-mcp-trash` directory and returns a restore ID. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
+
+An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+
+To preview removal of trash payloads confirmed more than 90 days ago, run `docker compose exec -T gateway python policy.py purge-trash --older-than-days 90`. Add `--apply` to remove eligible payloads. The command keeps receipt metadata and skips legacy, unconfirmed and interrupted restores. Purged bytes require history or backup recovery. Trash stays intact until the operator runs a purge.
+
+Whole-file edits and section replacements save the exact previous file in the hidden `.brain-mcp-edits` directory before overwriting it. Each vault shares a limit of 256 archives and 256 MiB of archived ZIP files. When a new archive would exceed either limit, the gateway removes the oldest archives that are at least seven days old. If eligible archives cannot free enough space, the gateway rejects the edit and keeps the existing archives. Each ZIP contains `metadata.json` with the original path and revision, and `content` with the previous bytes. Inspect `metadata.json` and extract `content` to a separate location before reapplying changes. Conflict merges write directly to CouchDB. Read their competing revisions before merging. Native edits, conflict merges and archives already evicted by an earlier version rely on sync history and backups.
+
+To preview removal of edit archives older than 90 days, run `docker compose exec -T gateway python policy.py purge-edits --older-than-days 90`. Add `--apply` to remove eligible ZIPs. The cutoff must be at least seven days. Purged revisions require sync history or a backup for recovery.
 
 For periodic history of visible notes and attachments, run the included script on a Linux host with Bash, Git, rsync, flock and GNU coreutils. Give it a dedicated private history directory outside the vault and an account with read access to the files.
 
@@ -116,3 +130,9 @@ docker compose exec -T gateway python - < tests/smoke.py
 The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
 
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
+
+[Dependabot](.github/dependabot.yml) checks the gateway’s Python packages and base image and the Compose images weekly. The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
+
+## License
+
+Markdown Vault MCP is licensed under the [GNU Affero General Public License, version 3.0](LICENSE) (AGPL-3.0-only).

@@ -14,7 +14,7 @@ function loadLiveSync() {
     library.filename = file;
     library.paths = Module._nodeModulePaths("/app/dist");
     library._compile(source.slice(0, source.indexOf(marker)) +
-        "\nmodule.exports={SettingService,PathServiceCompat,prepareSettingsForLoad,activateRemoteConfiguration,decryptMetaWithHKDF,incomingEncryptHKDF,outgoingDecryptHKDF,HashManager};", file);
+        "\nmodule.exports={SettingService,PathServiceCompat,prepareSettingsForLoad,activateRemoteConfiguration,decryptMetaWithHKDF,incomingEncryptHKDF,outgoingDecryptHKDF,HashManager,decodeBinary};", file);
     return library.exports;
 }
 
@@ -78,9 +78,10 @@ async function openVault() {
     }
 
     async function status(path) {
-        const branches = revisions(await head(await documentId(path))).length;
+        const doc = await head(await documentId(path));
+        const branches = revisions(doc).length;
         if (!branches) return { state: "no_known_conflict", remote_document: false };
-        return { state: branches > 1 ? "conflict" : "no_known_conflict", remote_document: true, branches };
+        return { state: branches > 1 ? "conflict" : "no_known_conflict", remote_document: true, remote_deleted: !!doc.deleted, remote_revision: doc._rev, branches };
     }
 
     const hashes = new api.HashManager({ settingService: { currentSettings: () => settings } });
@@ -120,6 +121,65 @@ async function openVault() {
     function assertRevisions(actual, expected) {
         if (actual.length !== expected.length || actual.some((v, i) => v !== expected[i]))
             throw new RecoveryError(409, "The branches changed. Read the current versions again.");
+    }
+
+    async function deletionBase(path, digest) {
+        if (!/^[a-f0-9]{64}$/.test(digest)) throw new RecoveryError(422, "Invalid file digest");
+        const id = await documentId(path);
+        const raw = await head(id);
+        if (!raw || raw.deleted) return { ready: false };
+        assertRevisions(revisions(raw), [raw._rev]);
+        const codec = await codecs();
+        const doc = await codec.decrypt(raw);
+        if (doc.path !== path || !["plain", "newnote"].includes(doc.type))
+            throw new RecoveryError(409, "Remote path or file type differs from the mirror.");
+        if (!Number.isSafeInteger(doc.size) || doc.size < 0 || doc.size > LIMIT ||
+            !Array.isArray(doc.children) || doc.children.length > 16384)
+            throw new RecoveryError(413, "Remote file exceeds the supported limit.");
+        const chunks = [];
+        let encodedSize = 0;
+        for (const child of doc.children) {
+            const chunk = await piece(child, doc, codec);
+            encodedSize += Buffer.byteLength(chunk);
+            if (encodedSize > LIMIT * 4) throw new RecoveryError(413, "Remote content exceeds the supported limit.");
+            chunks.push(chunk);
+        }
+        const data = doc.type === "plain" ? Buffer.from(chunks.join(""), "utf8") : Buffer.from(api.decodeBinary(chunks));
+        return data.length === doc.size && createHash("sha256").update(data).digest("hex") === digest
+            ? { ready: true, revision: raw._rev } : { ready: false };
+    }
+
+    async function applyDeletion(path, revision) {
+        const id = await documentId(path);
+        const raw = await head(id);
+        if (!raw) throw new RecoveryError(409, "The remote file is missing. Inspect the path before retrying.");
+        assertRevisions(revisions(raw), [raw._rev]);
+        if (raw.deleted) {
+            const history = await request(encodeURIComponent(id) + "?revs=true");
+            if (!history.ok) throw Error("Cannot verify deletion ancestry");
+            const doc = await history.json();
+            if (doc._rev === raw._rev && doc._revisions?.ids[1] &&
+                revision === (doc._revisions.start - 1) + "-" + doc._revisions.ids[1])
+                return { remote_revision: raw._rev };
+            throw new RecoveryError(409, "The remote deletion belongs to another revision.");
+        }
+        assertRevisions([raw._rev], [revision]);
+        const codec = await codecs();
+        const doc = await codec.decrypt(raw);
+        if (doc.path !== path || !["plain", "newnote"].includes(doc.type))
+            throw new RecoveryError(409, "Remote path or file type differs from the mirror.");
+        doc.deleted = true;
+        doc.mtime = Math.max(Date.now(), doc.mtime + 1);
+        const saved = await request(encodeURIComponent(id), {
+            method: "PUT", body: JSON.stringify(await codec.encrypt(doc)),
+        });
+        if (saved.status === 409) throw new RecoveryError(409, "The remote revision changed. Read the path again.");
+        if (!saved.ok) throw Error("Cannot store deletion");
+        const rev = (await saved.json()).rev;
+        const current = await head(id);
+        assertRevisions(revisions(current), [rev]);
+        if (!current.deleted) throw new RecoveryError(409, "The remote deletion is no longer current.");
+        return { remote_revision: rev };
     }
 
     async function inspect(path, expected) {
@@ -244,7 +304,7 @@ async function openVault() {
         }
         return { conflicts: entries, unclassified, next: page.docs.length === 50 ? page.bookmark : null };
     }
-    return { status, list, readVersions, merge };
+    return { status, list, readVersions, merge, deletionBase, applyDeletion };
 }
 
 async function serve() {
@@ -266,7 +326,19 @@ async function serve() {
                 const {path, revisions, content} = JSON.parse(Buffer.concat(buffers).toString("utf8"));
                 result = await vault.merge(path, revisions, content);
             }
+            else if (req.method === "POST" && url.pathname === "/delete") {
+                const input = [];
+                let size = 0;
+                for await (const buffer of req) {
+                    size += buffer.length;
+                    if (size > 32768) throw new RecoveryError(413, "Request too large");
+                    input.push(buffer);
+                }
+                const { path, revision } = JSON.parse(Buffer.concat(input));
+                result = await vault.applyDeletion(path, revision);
+            }
             else if (req.method !== "GET") throw Error("Invalid method");
+            else if (url.pathname === "/delete-base") result = await vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest"));
             else if (url.pathname === "/versions") result = await vault.readVersions(url.searchParams.get("path"));
             else if (url.pathname === "/status") result = await vault.status(url.searchParams.get("path"));
             else if (url.pathname === "/conflicts") result = await vault.list(url.searchParams.get("bookmark"));
@@ -279,11 +351,8 @@ async function serve() {
         }
     });
     try { fs.unlinkSync(socket); } catch (e) { if (e.code !== "ENOENT") throw e; }
-    process.umask(0o117);
-    server.listen(socket, () => {
-        fs.chownSync(socket, 0, 16842);
-        fs.chmodSync(socket, 0o660);
-    });
+    process.umask(0o177);
+    server.listen(socket);
 }
 
 if (require.main === module) serve().catch(() => { console.error("Conflict observer unavailable"); process.exitCode = 1; });
