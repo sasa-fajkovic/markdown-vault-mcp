@@ -1,23 +1,59 @@
 import asyncio
 import base64
 import hashlib
+import logging
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
+import threading
 from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from httpx2 import ASGITransport, AsyncClient
+
+UNVERSIONED_SCHEMA = """
+    CREATE TABLE clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER);
+    CREATE TABLE owners(id TEXT PRIMARY KEY, salt BLOB, verifier BLOB);
+    CREATE TABLE pending(id TEXT PRIMARY KEY, client TEXT, params TEXT, expires INTEGER, browser TEXT);
+    CREATE TABLE grants(id TEXT PRIMARY KEY, client TEXT, subject TEXT, agent TEXT, scopes TEXT, created INTEGER);
+    CREATE TABLE tokens(hash TEXT PRIMARY KEY, kind TEXT, grant_id TEXT
+        REFERENCES grants(id) ON DELETE CASCADE, expires INTEGER, details TEXT);
+    CREATE TABLE owner_sessions(hash TEXT PRIMARY KEY, subject TEXT NOT NULL
+        REFERENCES owners(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+    CREATE TABLE grant_activity(grant_id TEXT PRIMARY KEY
+        REFERENCES grants(id) ON DELETE CASCADE, label TEXT, last_used INTEGER);
+    CREATE INDEX tokens_by_grant ON tokens(grant_id);
+    CREATE INDEX clients_by_expiry ON clients(expires);
+"""
+
+
+class AuditLines(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+    def events(self, event):
+        return [line for line in self.lines if line.split(" ", 1)[0] == f"event={event}"]
 
 
 async def exercise(directory):
     import server
-    from local_auth import LocalAuth
-    from oauth_limits import OAuthLimits
+    from local_auth import SCHEMA, LocalAuth
+    from oauth_limits import (
+        FREE_SHARED_SIGN_IN_FAILURES, FREE_SIGN_IN_FAILURES, MAX_SIGN_IN_FAILURES, OAuthLimits, ROUTES, SignInBackoff,
+    )
 
+    audit = AuditLines()
+    logging.getLogger("notes.auth").addHandler(audit)
     auth = server.auth
     assert isinstance(auth, LocalAuth) and auth.legacy is None
     owner = auth.private_subject or sorted(auth.subjects)[0]
@@ -65,7 +101,7 @@ async def exercise(directory):
         return await browser.post("/register", json={"redirect_uris": [uri], "application_type": "web",
                                   "token_endpoint_auth_method": method, "grant_types": ["authorization_code", "refresh_token"]})
 
-    async def connect(client, uri, action="approve", replay=False, headers=None):
+    async def connect(client, uri, action="approve", replay=False, headers=None, exchange=True):
         state = secrets.token_urlsafe(32)
         start = await browser.get("/authorize", params={
             "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
@@ -95,6 +131,8 @@ async def exercise(directory):
                 "redirect_uri": uri, "code_verifier": verifier, "resource": auth.resource, **credentials.get(client, {})}
         if headers:
             data.pop("client_id")
+        if not exchange:
+            return data
         assert (await browser.post("/token", headers=headers, data={**data, "resource": "https://elsewhere.invalid/mcp"})).status_code == 400
         rejected = await browser.post("/token", headers=headers, data={**data, "code_verifier": "x"*43})
         assert rejected.status_code in (400, 401) and rejected.json()["error"] == "invalid_grant"
@@ -190,6 +228,356 @@ async def exercise(directory):
         assert "Sign in to manage connections" in (await browser.get("/")).text
         await tools(pairs[1],401)
 
+    def hidden(page, name):
+        return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
+
+    def stranger(target=None, headers=None):
+        return AsyncClient(transport=ASGITransport(target or private_app), base_url=owner_browser.base_url,
+                           headers={**owner_browser.headers, **(headers or {})})
+
+    async def open_sign_in(client, uri, headers=None, visitor=None):
+        start = await browser.get("/authorize", params={
+            "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
+            "resource": auth.resource, "state": "limits", "code_challenge": challenge, "code_challenge_method": "S256"})
+        login = start.headers["location"]
+        page = await (visitor or owner_browser).get(login, headers=headers)
+        return login, {"action": "approve", "owner": owner, "csrf": re.search("name=csrf value='([^']+)'", page.text)[1]}
+
+    async def dashboard_sign_in(visitor, secret, headers=None):
+        page = await visitor.get("/", headers=headers)
+        return await visitor.post("/connections/login", headers=headers,
+                                  data={"owner": owner, "password": secret, "csrf": hidden(page, "csrf")})
+
+    def failed_checks():
+        return len(audit.events("sign_in_failed"))
+
+    async def check_sign_in_limits(client, uri):
+        now = [10_000]
+        auth.backoff = SignInBackoff()
+        with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            async with stranger() as visitor:
+                login, form = await open_sign_in(client, uri, visitor=visitor)
+                for attempt in range(1, MAX_SIGN_IN_FAILURES):
+                    assert (await visitor.post(login, data={**form, "password": "incorrect"})).status_code == 403
+                    now[0] += 120
+                ended = await visitor.post(login, data={**form, "password": "incorrect"})
+                assert ended.status_code == 403 and "Connect again" in ended.text
+                assert (await visitor.post(login, data={**form, "password": password})).status_code == 400
+                with auth.db(write=False) as db:
+                    txn = parse_qs(urlsplit(login).query)["request"][0]
+                    assert not db.execute("SELECT 1 FROM pending WHERE id=?", (hashlib.sha256(txn.encode()).hexdigest(),)).fetchone()
+                login, form = await open_sign_in(client, uri, visitor=visitor)
+                throttled = await visitor.post(login, data={**form, "password": password})
+                assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4", throttled.text
+                now[0] += 4
+                approved = await visitor.post(login, data={**form, "password": password})
+                assert approved.status_code == 303
+                device = [line for line in approved.headers.get_list("set-cookie") if line.startswith(auth.device_cookie + "=")]
+                assert len(device) == 1 and all(value in device[0].lower() for value in (
+                    "httponly", "secure", "samesite=lax", "path=" + auth.cookie_path, "max-age=31536000"))
+                assert auth.known_device(visitor.cookies)
+
+                mistyped = "password-typed-into-owner-field"
+                login, form = await open_sign_in(client, uri, visitor=visitor)
+                assert (await visitor.post(login, data={**form, "owner": mistyped, "password": "x"})).status_code == 403
+                assert (await visitor.post(login, data={**form, "password": password})).status_code == 303
+
+                page = await visitor.get("/")
+                nonce = hidden(page, "csrf")
+                wrong = {"owner": owner, "password": "incorrect", "csrf": nonce}
+                for _ in range(1, MAX_SIGN_IN_FAILURES):
+                    failed = await visitor.post("/connections/login", data=wrong)
+                    assert failed.status_code == 403 and hidden(failed, "csrf") == nonce
+                    now[0] += 120
+                retired = await visitor.post("/connections/login", data=wrong)
+                assert retired.status_code == 403 and "Start again" in retired.text and 'name="csrf"' not in retired.text
+                async with stranger(headers={"Cookie": f"{auth.cookie_prefix}notes-signin={nonce}"}) as replay:
+                    reused = await replay.post("/connections/login", data={**wrong, "password": password})
+                    assert reused.status_code == 403 and "Start again" in reused.text
+                async with stranger(headers={"Cookie": f"{auth.cookie_prefix}notes-signin=forged"}) as forger:
+                    forged = await forger.post("/connections/login", data={**wrong, "password": password, "csrf": "forged"})
+                    assert forged.status_code == 403 and "Sign-in expired" in forged.text
+                throttled = await dashboard_sign_in(visitor, password)
+                assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4"
+                now[0] += 4
+                assert (await dashboard_sign_in(visitor, password)).status_code == 303
+
+                auth.backoff = SignInBackoff()
+                with patch.object(auth, "address_header", "CF-Connecting-IP"):
+                    guesser, owner_address = {"CF-Connecting-IP": "203.0.113.7"}, {"CF-Connecting-IP": "2001:db8::7"}
+                    async with stranger() as guessing, stranger() as newcomer:
+                        login, form = await open_sign_in(client, uri, guesser, guessing)
+                        for _ in range(3):
+                            assert (await guessing.post(login, headers=guesser, data={**form, "password": "incorrect"})).status_code == 403
+                        assert (await guessing.post(login, headers=guesser, data={**form, "password": password})).status_code == 429
+                        login, form = await open_sign_in(client, uri, owner_address, newcomer)
+                        assert (await newcomer.post(login, headers=owner_address, data={**form, "password": password})).status_code == 303
+                set_password()
+                assert not auth.known_device(visitor.cookies)
+
+    async def check_known_device_under_attack():
+        now = [100_000]
+        auth.backoff = SignInBackoff()
+        session = auth.cookie_prefix + "notes-owner"
+        with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            async with stranger() as known, stranger() as attacker:
+                assert (await dashboard_sign_in(known, password)).status_code == 303
+                known.cookies.delete(session)
+                ready, newcomers, start = now[0], [], failed_checks()
+                for tick in range(180):
+                    for _ in range(FREE_SIGN_IN_FAILURES + 2):
+                        if now[0] < ready:
+                            break
+                        guess = await dashboard_sign_in(attacker, "incorrect")
+                        ready = now[0] + int(guess.headers.get("retry-after", 0))
+                    async with stranger() as newcomer:
+                        newcomers.append((await dashboard_sign_in(newcomer, password)).status_code)
+                    if tick % 30 == 29:
+                        signed = await dashboard_sign_in(known, password)
+                        assert signed.status_code == 303, signed.text
+                        known.cookies.delete(session)
+                    now[0] += 10
+                guesses = failed_checks() - start
+        assert guesses <= 40, guesses
+        assert set(newcomers) == {429}, newcomers
+
+    async def count_guesses(client, uri, header, start):
+        now = [start]
+        auth.backoff = SignInBackoff()
+        end, ready, index, checked = now[0] + 1200, now[0], 0, failed_checks()
+        with patch.object(auth, "address_header", header), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            while now[0] < end and failed_checks() - checked <= 120:
+                if now[0] >= ready:
+                    index += 1
+                    address = {"CF-Connecting-IP": f"2001:db8:0:ab{index % 256:02x}::1"}
+                    async with stranger(headers=address) as guesser:
+                        if index % 2:
+                            login, form = await open_sign_in(client, uri, visitor=guesser)
+                            guess = await guesser.post(login, data={**form, "password": "incorrect"})
+                        else:
+                            guess = await dashboard_sign_in(guesser, "incorrect")
+                    ready = now[0] + int(guess.headers.get("retry-after", 0))
+                now[0] += 1
+        return failed_checks() - checked
+
+    async def check_guessing_rates(client, uri):
+        shared = await count_guesses(client, uri, "", 300_000)
+        by_address = await count_guesses(client, uri, "CF-Connecting-IP", 302_000)
+        assert shared <= 30 and by_address <= shared + FREE_SHARED_SIGN_IN_FAILURES - FREE_SIGN_IN_FAILURES, (shared, by_address)
+
+    async def check_parallel_page_cap():
+        auth.backoff = SignInBackoff()
+        with patch.object(auth, "address_header", "CF-Connecting-IP"):
+            async with stranger() as visitor:
+                nonce = hidden(await visitor.get("/"), "csrf")
+                start = failed_checks()
+
+                async def guess(index):
+                    return (await visitor.post("/connections/login", headers={"CF-Connecting-IP": f"198.51.100.{index}"},
+                                               data={"owner": owner, "password": "incorrect", "csrf": nonce})).status_code
+
+                statuses = await asyncio.gather(*(guess(index) for index in range(1, 21)))
+                assert set(statuses) == {403} and failed_checks() - start == MAX_SIGN_IN_FAILURES, (statuses, failed_checks() - start)
+
+    async def check_known_device_route_budget(client, uri):
+        from private_owner import owner_app
+
+        auth.backoff = SignInBackoff()
+        now = [400_000]
+        header = "CF-Connecting-IP"
+        with (patch.dict(os.environ, OAUTH_CLIENT_IP_HEADER=header), patch.object(auth, "address_header", header),
+              patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0]))):
+            public = server.mcp.http_app(stateless_http=True, middleware=server.HTTP_MIDDLEWARE)
+            owner_side = owner_app(auth, server.oauth_middleware()) if auth.owner_origin else public
+            async with (AsyncClient(transport=ASGITransport(public), base_url=origin) as connector,
+                        stranger(owner_side) as known, stranger(owner_side) as newcomer, stranger(owner_side) as attacker):
+                signed = await dashboard_sign_in(known, password, {header: "192.0.2.50"})
+                assert signed.status_code == 303
+                device = [line for line in signed.headers.get_list("set-cookie") if line.startswith(auth.device_cookie + "=")]
+                assert len(device) == 1 and all(value in device[0].lower() for value in (
+                    "httponly", "secure", "samesite=lax", "path=" + auth.cookie_path, "max-age=31536000"))
+
+                async def login_page():
+                    start = await connector.get("/authorize", params={
+                        "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
+                        "resource": auth.resource, "state": "route", "code_challenge": challenge, "code_challenge_method": "S256"})
+                    return start.headers["location"]
+
+                junk = (await login_page()).split("?")[0] + "?request=junk"
+                flood = [(await attacker.post(junk, headers={header: f"2001:db8:0:{block}::1"})).status_code
+                         for block in range(1, 5) for _ in range(16)]
+                assert flood.count(429) >= 48, flood
+                assert (await newcomer.get(await login_page(), headers={header: "192.0.2.60"})).status_code == 429
+                login = await login_page()
+                sent = "; ".join(f"{cookie.name}={cookie.value}" for cookie in known.cookies.jar
+                                 if (cookie.get_nonstandard_attr("SameSite") or "").lower() != "strict")
+                async with stranger(owner_side, {"Cookie": sent}) as navigation:
+                    page = await navigation.get(login, headers={header: "192.0.2.50"})
+                    known.cookies.update(navigation.cookies)
+                assert page.status_code == 200, page.text
+                csrf = re.search("name=csrf value='([^']+)'", page.text)[1]
+                approved = await known.post(login, headers={header: "192.0.2.50"},
+                                            data={"action": "approve", "owner": owner, "password": password, "csrf": csrf})
+                assert approved.status_code == 303, approved.text
+
+    async def check_token_budgets(client, other, pair, other_pair, victim):
+        now = [50_000]
+        routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
+        with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            for _ in range(2):
+                assert (await browser.post("/token", data={"grant_type": "refresh_token"})).status_code == 401
+            assert (await browser.post("/token", data={"grant_type": "refresh_token"})).status_code == 429
+            for forged in ("notes_forged", other_pair["refresh_token"]):
+                junk = {"grant_type": "refresh_token", "client_id": client, "refresh_token": forged}
+                assert (await browser.post("/token", data=junk)).status_code == 429
+            for _ in range(2):
+                rotated = await renew(client, pair)
+                assert rotated.status_code == 200, rotated.text
+                pair = rotated.json()
+            assert (await renew(client, pair)).status_code == 429
+            assert (await renew(other, other_pair)).status_code == 200
+        limited = audit.events("oauth_rate_limited")
+        assert len(limited) == 1 and 'route="/token"' in limited[0] and "rejected=1" in limited[0]
+        with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            now[0] += 600
+            thief = await renew(client, victim)
+            assert thief.status_code == 200, thief.text
+            thief = thief.json()
+            assert await auth.load_access_token(thief["access_token"])
+            flood = [(await browser.post("/token", data={"grant_type": "refresh_token", "client_id": client,
+                                                         "refresh_token": f"notes_junk{index}"})).status_code for index in range(4)]
+            assert flood[-1] == 429, flood
+            replayed = await renew(client, victim)
+            assert replayed.status_code in (400, 401) and replayed.json()["error"] == "invalid_grant", replayed.text
+            assert not await auth.load_access_token(thief["access_token"])
+            await tools(thief, 401)
+
+    async def check_client_authentication(public, confidential, pair, code, basic, basic_pair, basic_headers):
+        now = [70_000]
+        routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
+        wrong_basic = {"Authorization": "Basic " + base64.b64encode(f"{basic}:wrong".encode()).decode()}
+
+        async def refresh(client, token, headers=None, **fields):
+            return await browser.post("/token", headers=headers, data={
+                "grant_type": "refresh_token", "client_id": client, "refresh_token": token, "resource": auth.resource, **fields})
+
+        async def drain():
+            now[0] += 10
+            for _ in range(3):
+                await browser.post("/token", data={"grant_type": "refresh_token"})
+
+        with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            rotated = await renew(confidential, pair)
+            assert rotated.status_code == 200, rotated.text
+            spent, live = pair["refresh_token"], rotated.json()
+            attacker, renewals = [], []
+            for tick in range(120):
+                attacker.append((await refresh(confidential, spent)).status_code)
+                if tick % 20 == 19:
+                    renewed = await renew(confidential, live)
+                    renewals.append(renewed.status_code)
+                    live = renewed.json() if renewed.status_code == 200 else live
+                now[0] += 0.5
+            assert renewals == [200] * 6 and set(attacker) == {401, 429}, (renewals, attacker)
+
+            await drain()
+            smuggled = urlencode({"client_id": confidential, "grant_type": "refresh_token", "refresh_token": spent,
+                                  "resource": auth.resource}) + "&split=;client_id=" + public
+            copies = [await refresh(confidential, spent), await refresh(confidential, spent, client_secret="wrong"),
+                      await refresh(confidential, live["refresh_token"]),
+                      await browser.post("/token", data={name: value for name, value in code.items() if name != "client_secret"}),
+                      await browser.post("/token", data={**code, "client_secret": "wrong"}),
+                      await refresh(basic, basic_pair["refresh_token"]),
+                      await refresh(basic, basic_pair["refresh_token"], wrong_basic),
+                      await browser.post("/token", content=smuggled, headers={"Content-Type": "application/x-www-form-urlencoded"})]
+            assert [copy.status_code for copy in copies] == [429] * 8, [(copy.status_code, copy.text) for copy in copies]
+            redeemed = await browser.post("/token", data=code)
+            assert redeemed.status_code == 200, redeemed.text
+            basic_live = await browser.post("/token", headers=basic_headers, data={
+                "grant_type": "refresh_token", "refresh_token": basic_pair["refresh_token"], "resource": auth.resource})
+            assert basic_live.status_code == 200, basic_live.text
+
+            await drain()
+            replayed = await refresh(confidential, spent, **credentials[confidential])
+            assert replayed.status_code in (400, 401) and replayed.json()["error"] == "invalid_grant", replayed.text
+            assert not await auth.load_access_token(live["access_token"])
+            await tools(live, 401)
+            replayed = await browser.post("/token", headers=basic_headers, data={
+                "grant_type": "refresh_token", "refresh_token": basic_pair["refresh_token"], "resource": auth.resource})
+            assert replayed.status_code in (400, 401) and replayed.json()["error"] == "invalid_grant", replayed.text
+            await tools(basic_live.json(), 401)
+            assert await auth.load_access_token(redeemed.json()["access_token"])
+
+    def check_reader_threads():
+        with tempfile.TemporaryDirectory() as state:
+            isolated = LocalAuth(origin, state, auth.subjects, auth.callbacks, auth.claim_key)
+            with isolated.db() as db:
+                value = isolated.new_device(db)
+            cookies = {isolated.device_cookie: value}
+            assert isolated.known_device(cookies) == value.split(".")[0]
+            seen = [[], []]
+
+            def look(results):
+                for _ in range(20_000):
+                    try:
+                        results.append(isolated.known_device(cookies))
+                    except Exception as error:
+                        results.append(type(error).__name__)
+                results.append(isolated.reader())
+
+            threads = [threading.Thread(target=look, args=(results,)) for results in seen]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            assert len({id(seen[0][-1]), id(seen[1][-1]), id(isolated.reader())}) == 3
+            outcomes = {result for results in seen for result in results[:-1]}
+            assert outcomes == {value.split(".")[0]}, outcomes
+            replacement = Path(state) / "replacement.sqlite"
+            with closing(sqlite3.connect(isolated.path)) as source, closing(sqlite3.connect(replacement)) as target:
+                source.backup(target)
+                with target:
+                    target.execute("UPDATE signing_keys SET value=? WHERE name='device'", (secrets.token_bytes(32),))
+            os.replace(replacement, isolated.path)
+            assert isolated.known_device(cookies) is None
+
+    def check_schema_adoption():
+        with tempfile.TemporaryDirectory() as old_state:
+            with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db, db:
+                db.executescript(UNVERSIONED_SCHEMA)
+                db.execute("INSERT INTO grants VALUES ('kept','fixture-client',?,'claude','openid',1)", (owner,))
+                db.execute("INSERT INTO pending(id,client,params,expires) VALUES ('waiting','fixture-client','{}',?)", (2**40,))
+            for _ in range(2):
+                adopted = LocalAuth(origin, old_state, auth.subjects, auth.callbacks, auth.claim_key)
+                with adopted.db(write=False) as db:
+                    assert db.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+                    assert db.execute("SELECT subject FROM grants WHERE id='kept'").fetchone()[0] == owner
+                    assert db.execute("SELECT failures FROM pending WHERE id='waiting'").fetchone()[0] == 0
+                    assert len(db.execute("SELECT value FROM signing_keys WHERE name='device'").fetchone()[0]) == 32
+            with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db:
+                db.execute(f"PRAGMA user_version={len(SCHEMA) + 1}")
+            try:
+                LocalAuth(origin, old_state, auth.subjects, auth.callbacks, auth.claim_key)
+            except RuntimeError as error:
+                assert "schema version" in str(error)
+            else:
+                raise AssertionError("A newer authorization database was opened")
+
+    def check_legacy_cleanup():
+        LocalAuth(origin, directory, auth.subjects, auth.callbacks, auth.claim_key, legacy=SimpleNamespace()).cull()
+        assert audit.events("legacy_cleanup_unavailable")
+        failing = Mock(side_effect=RuntimeError("store failure"))
+        try:
+            LocalAuth(origin, directory, auth.subjects, auth.callbacks, auth.claim_key,
+                      legacy=SimpleNamespace(_maybe_cull_expired_state=failing)).cull()
+        except RuntimeError:
+            failing.assert_called_once()
+        else:
+            raise AssertionError("A legacy cleanup failure was hidden")
+
+    check_schema_adoption()
+    check_legacy_cleanup()
+    check_reader_threads()
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
         async with app.router.lifespan_context(app):
@@ -252,7 +640,28 @@ async def exercise(directory):
             auth.manage(Namespace(action="revoke",value=gid))
             await tools(new_pair,401)
             await check_portal(client, first_uri, other, second_uri)
+            await check_sign_in_limits(client, first_uri)
+            await check_known_device_under_attack()
+            await check_guessing_rates(client, first_uri)
+            await check_parallel_page_cap()
+            auth.backoff = SignInBackoff()
+            budget_pairs = [await connect(client, first_uri), await connect(other, second_uri), await connect(client, first_uri)]
+            authenticated = [client, confidential["client_id"], await connect(confidential["client_id"], first_uri),
+                             await connect(confidential["client_id"], first_uri, exchange=False),
+                             basic["client_id"], await connect(basic["client_id"], first_uri, headers=basic_headers), basic_headers]
+    await check_token_budgets(client, other, *budget_pairs)
+    await check_client_authentication(*authenticated)
+    await check_known_device_route_budget(client, first_uri)
 
+    joined = "\n".join(audit.lines)
+    for event in ("sign_in", "sign_in_failed", "sign_in_throttled", "grant_created", "grant_revoked"):
+        assert audit.events(event), event
+    assert all(f'reason="{reason}"' in joined for reason in ("dashboard", "client_request", "replay", "cli", "password_reset"))
+    assert 'route="/local-login"' in joined and 'route="/connections/login"' in joined
+    assert f'owner="{owner}"' in joined and "owner=null" in joined
+    assert 'address="203.0.113.7"' in joined and 'address="2001:db8::7"' in joined
+    assert "known_device=true" in joined and "known_device=false" in joined
+    assert password not in joined and "incorrect" not in joined and "notes_" not in joined and "typed-into" not in joined
 
     await browser.aclose()
     if owner_browser is not browser:
@@ -263,4 +672,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation and owner isolation.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, per-thread readers, schema adoption and legacy cleanup.")

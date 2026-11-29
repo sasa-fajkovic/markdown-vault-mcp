@@ -2,13 +2,17 @@ import base64
 import hashlib
 import hmac
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from html import escape
 
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
+
+from oauth_limits import MAX_SIGN_IN_FAILURES, audit, remember
 
 
 SESSION_SECONDS = 1800
@@ -60,6 +64,9 @@ class OwnerPortal:
         self.home_path = auth.cookie_path
         self.session = auth.cookie_prefix + "notes-owner"
         self.login_cookie = auth.cookie_prefix + "notes-signin"
+        self.nonce_key = secrets.token_bytes(32)
+        self.failed_sign_ins = OrderedDict()
+        self.lock = threading.Lock()
 
     def session_cookie(self, response, name, value, seconds):
         response.set_cookie(name, value, max_age=seconds, path=self.home_path, secure=True, httponly=True, samesite="strict")
@@ -80,15 +87,39 @@ class OwnerPortal:
                 return row[0]
         return None
 
-    def sign_in_page(self, status=200, message=""):
-        nonce = secrets.token_urlsafe(32)
+    def nonce_signature(self, value):
+        return hmac.digest(self.nonce_key, value.encode(), "sha256").hex()
+
+    def issued_nonce(self, nonce):
+        value, _, signature = nonce.partition(".")
+        return hmac.compare_digest(signature.encode(), self.nonce_signature(value).encode())
+
+    def sign_in_page(self, status=200, message="", nonce=None, retry_after=0):
+        if not nonce:
+            value = secrets.token_urlsafe(32)
+            nonce = value + "." + self.nonce_signature(value)
         body = ('<h1>Sign in to manage connections</h1>' + message +
                 f'<form class="signin" method="post" action="{self.home_path}connections/login">' + csrf_input(nonce) +
                 '<label>Owner <input name="owner" autocomplete="username" required></label>'
                 '<label>Password <input type="password" name="password" autocomplete="current-password" required></label>'
                 '<button>Sign in</button></form>')
         response = page("Sign in", body, status)
+        if retry_after:
+            response.headers["Retry-After"] = str(retry_after)
         self.session_cookie(response, self.login_cookie, nonce, 600)
+        return response
+
+    def sign_in_failures(self, nonce, added=0):
+        key = digest(nonce)
+        with self.lock:
+            count = self.failed_sign_ins.get(key, 0) + added
+            if added:
+                remember(self.failed_sign_ins, key, count)
+        return count
+
+    def sign_in_retired(self):
+        response = page("Sign-in failed", f'<p>Sign-in failed too many times. <a href="{self.home_path}">Start again</a></p>', 403)
+        self.session_cookie(response, self.login_cookie, "", 0)
         return response
 
     def grants(self, db, owner):
@@ -144,12 +175,22 @@ class OwnerPortal:
     def handle(self, request, form):
         token = request.cookies.get(self.session, "")
         if request.url.path == "/connections/login":
-            if not valid_csrf(request.cookies.get(self.login_cookie, ""), form.get("csrf")):
+            nonce = request.cookies.get(self.login_cookie, "")
+            if not valid_csrf(nonce, form.get("csrf")) or not self.issued_nonce(nonce):
                 return self.sign_in_page(403, "<p>Sign-in expired. Try again.</p>")
-            owner = str(form.get("owner", ""))
             with self.auth.db() as db:
-                if not self.auth.verify_owner(db, owner, str(form.get("password", ""))):
-                    return self.sign_in_page(403, "<p>Sign-in failed. Try again.</p>")
+                failures = self.sign_in_failures(nonce)
+                if failures >= MAX_SIGN_IN_FAILURES:
+                    return self.sign_in_retired()
+                owner, retry = self.auth.sign_in(db, request, form, "/connections/login", failures + 1)
+                if retry:
+                    return self.sign_in_page(429, f"<p>Too many failed sign-ins. Wait {retry} seconds and try again.</p>",
+                                             nonce, retry)
+                if not owner and self.sign_in_failures(nonce, 1) < MAX_SIGN_IN_FAILURES:
+                    return self.sign_in_page(403, "<p>Sign-in failed. Try again.</p>", nonce)
+                if not owner:
+                    return self.sign_in_retired()
+                device = self.auth.new_device(db)
                 db.execute("DELETE FROM owner_sessions WHERE hash=? OR expires<=?", (digest(token), int(time.time())))
                 token = secrets.token_urlsafe(32)
                 db.execute("INSERT INTO owner_sessions VALUES (?,?,?)",
@@ -157,6 +198,7 @@ class OwnerPortal:
             response = self.redirect_home()
             self.session_cookie(response, self.session, token, SESSION_SECONDS)
             self.session_cookie(response, self.login_cookie, "", 0)
+            self.auth.remember_device(response, device)
             return response
         csrf = digest("csrf:" + token)
         with self.auth.db() as db:
@@ -198,4 +240,6 @@ class OwnerPortal:
             if action not in {"revoke", "revoke-all"} or not valid_csrf(confirm, form.get("confirmation")):
                 return page("Confirmation required", f'<p>Review the current connections before revoking. <a href="{self.home_path}">Return</a></p>', 409)
             db.executemany("DELETE FROM grants WHERE id=? AND subject=?", [(r["id"], owner) for r in selected])
+            for row in selected:
+                audit("grant_revoked", owner=owner, grant=row["id"], reason="dashboard")
             return self.redirect_home()
