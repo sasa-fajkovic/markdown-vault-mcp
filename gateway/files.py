@@ -85,6 +85,31 @@ def edit_archive_limits():
                                  "gigabytes for all edit archives, 0 for no cap"))
 
 
+def check_write_support():
+    hidden = [name for name in (EDIT_ARCHIVE, ".brain-mcp-trash") if (vaults.root() / name).is_dir()]
+    created, moved, linked = (".brain-write-" + uuid.uuid4().hex for _ in range(3))
+    with directory(hidden[:1]) as fd:
+        present = []
+        try:
+            operation = "create files"
+            os.close(os.open(created, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
+            present = [created]
+            operation = "rename without replacing (renameat2 RENAME_NOREPLACE)"
+            move_exclusive(fd, created, fd, moved)
+            present = [moved]
+            operation = "create hard links"
+            os.link(moved, linked, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            present.append(linked)
+        except OSError as error:
+            raise ValueError(f"The gateway cannot {operation} in the vault at {vaults.root()}: "
+                             f"{error.strerror or error}. Agent writes need this. Put VAULT_DIR on a filesystem "
+                             "that supports it and that UID 16842 can write, such as ext4, XFS or Btrfs on Linux, "
+                             "then run `docker compose up -d gateway`.") from None
+        finally:
+            for name in present:
+                os.unlink(name, dir_fd=fd)
+
+
 def check_placement(path):
     rejected = {folder_key(name): name for name in rejected_folders()}
     for folder in path_parts(path)[:-1]:

@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import errno
 import hashlib
 import importlib.util
@@ -514,6 +515,45 @@ def check_directory_sync(root):
     assert not [item for item in root.rglob(".brain-write-*")]
 
 
+def check_write_support(root):
+    def listing():
+        return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+    link = os.link
+    linked_in = []
+
+    def recorded_link(source, target, **options):
+        linked_in.append(os.fstat(options["src_dir_fd"]).st_ino)
+        link(source, target, **options)
+
+    (root / "Note.md").write_text("kept\n")
+    for hidden in ("", ".brain-mcp-trash", files.EDIT_ARCHIVE):
+        if hidden:
+            (root / hidden).mkdir()
+        before = listing()
+        with patch.object(files.os, "link", side_effect=recorded_link):
+            files.check_write_support()
+        assert listing() == before and linked_in.pop() == (root / hidden).stat().st_ino
+
+    def unsupported_rename(*args):
+        ctypes.set_errno(errno.EINVAL)
+        return -1
+
+    before = listing()
+    with patch.object(files, "renameat2", side_effect=unsupported_rename):
+        message = rejected(ValueError, "cannot rename without replacing (renameat2 RENAME_NOREPLACE) in the vault at "
+                           + str(root), files.check_write_support)
+    assert "Invalid argument" in message and "VAULT_DIR" in message and listing() == before
+    with patch.object(files.os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")):
+        message = rejected(ValueError, "cannot create hard links in the vault", files.check_write_support)
+    assert "Operation not permitted" in message and listing() == before
+    locked = root / "Locked vault"
+    locked.mkdir(mode=0o500)
+    with patch.object(vaults, "root", return_value=locked):
+        message = rejected(ValueError, "cannot create files in the vault", files.check_write_support)
+    assert "Permission denied" in message and "UID 16842" in message and not any(locked.iterdir())
+
+
 def check_outlines(root):
     marked = "Marked.md"
     server.create_file(marked, "\ufeff# Title\r\n\r\n## Part\r\nBody.\r\n")
@@ -993,7 +1033,7 @@ def main():
             check_folder_names(vault)
             check_syncing_names(vault)
             for check in (check_archive_retention, check_archive_scans, check_archive_cap, check_archived_lookup,
-                          check_unchanged_edits, check_archive_format, check_directory_sync,
+                          check_unchanged_edits, check_archive_format, check_directory_sync, check_write_support,
                           check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
                           check_instruction_race, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
@@ -1001,9 +1041,9 @@ def main():
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync and its failures, section outlines and boundaries, tables, stale revisions, instruction "
-          "races, unreadable entries, new-name checks, edit archive retention, hourly scans, size cap and settings, and "
-          "both archive purges passed.")
+          "directory sync and its failures, the start-up write probe, section outlines and boundaries, tables, stale "
+          "revisions, instruction races, unreadable entries, new-name checks, edit archive retention, hourly scans, size "
+          "cap and settings, and both archive purges passed.")
 
 
 if __name__ == "__main__":

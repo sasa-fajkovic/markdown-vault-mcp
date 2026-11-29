@@ -405,6 +405,7 @@ def restore_file(restore_id: str) -> dict:
 
 
 if __name__ == "__main__":
+    files.check_write_support()
     if isinstance(auth, LocalAuth) and auth.owner_origin:
         start_owner_server(auth, oauth_middleware())
     mcp.run(transport="http", host="0.0.0.0", port=8080,

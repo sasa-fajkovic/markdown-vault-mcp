@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file. The format is b
 - Headings underlined with `=` or `-` characters are sections, alongside `#` headings.
 - `sync_status` and the observer and gateway logs give a reason code when sync status is unknown, such as `couchdb_auth` or `database_missing`.
 - The observer answers `GET /health`, and Compose healthchecks cover the observer and the gateway.
+- At start-up the gateway checks that it can create files, rename without replacing and create hard links in the vault, and otherwise stops with a message naming the missing operation.
 - `OAUTH_CLIENT_IP_HEADER` names the proxy header that carries the client address, for request budgets per address.
 - `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
