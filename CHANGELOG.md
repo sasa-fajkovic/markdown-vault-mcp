@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Dependabot also updates the GitHub Actions used by CI. It no longer proposes Python minor or major upgrades of the gateway base image, or LiveSync CLI image updates; these are made by hand.
 - The gateway image copies every Python module in `gateway/`, so a new module needs no change to the Dockerfile or `.dockerignore`.
+- The gateway base image is Debian trixie instead of bookworm, and CouchDB is pinned as `couchdb:3.5.3` with an unchanged digest, so Dependabot updates name the CouchDB version.
 - The Excalidraw sentence in the server instructions and the rejection of `Attachments` folders are no longer defaults. Set `MCP_EXTRA_INSTRUCTIONS` and `MCP_REJECTED_FOLDER_NAMES` to keep them.
 - Creating, moving, restoring or logging to a name that differs from an existing file or non-empty folder only by letter case or Unicode form is refused, as is a new name ending in a dot or space. A rename that changes only case goes through an intermediate name.
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
