@@ -75,6 +75,7 @@ async def exercise(directory):
         assert login.startswith((auth.owner_origin or origin) + auth.cookie_path + "local-login?")
         page = await owner_browser.get(login)
         assert page.status_code == 200, page.text
+        assert page.headers["referrer-policy"] == "same-origin"
         assert "Path=" + auth.cookie_path in page.headers["set-cookie"]
         csrf = re.search("name=csrf value='([^']+)'", page.text)[1]
         form = {"action": action, "csrf": csrf}
@@ -82,7 +83,7 @@ async def exercise(directory):
             assert (await other.post(login, data=form)).status_code == 403
         assert (await owner_browser.post(login, data={**form, "action":"approve","owner":owner,"password":"incorrect"})).status_code == 403
         form.update(owner=owner, password=password)
-        response = await owner_browser.post(login, data=form)
+        response = await owner_browser.post(login, data=form, headers={"Origin": auth.owner_origin or origin})
         assert response.status_code == 303, response.text
         result = parse_qs(urlsplit(response.headers["location"]).query)
         assert result["state"] == [state] and result["iss"] == [issuer]

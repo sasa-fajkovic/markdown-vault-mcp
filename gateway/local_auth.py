@@ -216,7 +216,7 @@ class LocalAuth(OAuthProvider):
                         f"<input type=hidden name=csrf value='{escape(browser)}'> "
                         "<button name=action value=approve>Connect</button> <button name=action value=deny>Cancel</button></form>"
                         )
-                headers = {**HEADERS, "Content-Security-Policy": (
+                headers = {**HEADERS, "Referrer-Policy": "same-origin", "Content-Security-Policy": (
                     "default-src 'none'; frame-ancestors 'none'; form-action 'self' " + str(params.redirect_uri))}
                 response = HTMLResponse(html, headers=headers)
                 response.set_cookie(cookie, browser, secure=True, httponly=True, samesite="lax", path=self.cookie_path, max_age=600)
