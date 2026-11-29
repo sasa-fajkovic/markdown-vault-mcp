@@ -366,6 +366,8 @@ async def exercise(directory):
         accept = {"Accept": "application/json, text/event-stream"}
         forged = {**accept, "Authorization": "Bearer notes_forged-probe"}
         start = len(audit.events("mcp_token_rejected"))
+        per_request = AuditLines()
+        logging.getLogger("fastmcp.server.auth.middleware").addHandler(per_request)
         with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
             assert (await browser.post("/mcp", headers=accept, json=probe)).status_code == 401
             assert len(audit.events("mcp_token_rejected")) == start
@@ -378,6 +380,8 @@ async def exercise(directory):
             now[0] += 1
             assert (await browser.post("/mcp", headers=forged, json=probe)).status_code == 401
             assert audit.events("mcp_token_rejected")[start:] == [first, "event=mcp_token_rejected address=null rejected=3"]
+        logging.getLogger("fastmcp.server.auth.middleware").removeHandler(per_request)
+        assert per_request.lines == [], per_request.lines
 
     def stranger(target=None, headers=None):
         return AsyncClient(transport=ASGITransport(target or private_app), base_url=owner_browser.base_url,

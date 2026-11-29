@@ -60,6 +60,7 @@ audit_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s
 audit_log.addHandler(audit_handler)
 audit_log.setLevel(logging.INFO)
 audit_log.propagate = False
+logging.getLogger("fastmcp.server.auth.middleware").setLevel(logging.WARNING)
 
 
 def event_line(event, fields):

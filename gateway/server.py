@@ -1,9 +1,11 @@
 import base64
+import json
 import logging
 import os
 import threading
 import time
 import unicodedata
+from contextlib import suppress
 from functools import wraps
 from uuid import UUID
 from typing import Literal
@@ -71,8 +73,9 @@ class VaultAuth(OIDCProxy):
         agent = CALLBACK_AGENTS.get(str(registration.redirect_uris[0]))
         if not agent:
             return None
+        claims = {name: value for name, value in verified.claims.items() if name != "notes_grant"}
         return verified.model_copy(update={
-            "client_id": client, "claims": {**verified.claims, "notes_client": agent},
+            "client_id": client, "claims": {**claims, "notes_client": agent},
         })
 
 
@@ -196,25 +199,56 @@ tool_audit.setLevel(logging.INFO)
 tool_audit.propagate = False
 AUDITED_ARGUMENTS = ("path", "destination", "folder", "restore_id", "entry_id", "section_id", "revision", "revisions")
 MEASURED_ARGUMENTS = {"query": "query_chars", "content": "content_chars"}
-AUDITED_RESULTS = {"path": "path", "restore_id": "restore_id", "revision": "result_revision", "status": "status",
-                   "sync_status": "sync_status"}
+AUDITED_RESULTS = {"restore_id": "restore_id", "revision": "result_revision", "remote_revision": "remote_revision",
+                   "status": "status", "sync_status": "sync_status"}
 MAX_AUDIT_CHARS = 512
+MAX_AUDIT_LIST_CHARS = 1024
 MAX_AUDIT_ITEMS = 16
+
+
+def encoded_length(value):
+    return len(json.dumps(value))
+
+
+def audit_text(value):
+    kept = value[:MAX_AUDIT_CHARS]
+    if encoded_length(kept) - 2 <= MAX_AUDIT_CHARS:
+        return kept, len(kept) < len(value)
+    low, high = 0, len(kept)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if encoded_length(kept[:middle]) - 2 <= MAX_AUDIT_CHARS:
+            low = middle
+        else:
+            high = middle - 1
+    return kept[:low], True
 
 
 def audit_scalar(value):
     if value is None or isinstance(value, bool) or isinstance(value, int) and abs(value) < 2 ** 63:
         return value, False
     if isinstance(value, str):
-        return value[:MAX_AUDIT_CHARS], len(value) > MAX_AUDIT_CHARS
+        return audit_text(value)
     return {"type": type(value).__name__}, False
 
 
 def audit_value(value):
     if not isinstance(value, list):
         return audit_scalar(value)
-    items = [audit_scalar(item) for item in value[:MAX_AUDIT_ITEMS]]
-    return [item for item, _ in items], len(value) > MAX_AUDIT_ITEMS or any(cut for _, cut in items)
+    items, size, cut = [], 2, len(value) > MAX_AUDIT_ITEMS
+    for item in value[:MAX_AUDIT_ITEMS]:
+        item, item_cut = audit_scalar(item)
+        size += encoded_length(item) + (2 if items else 0)
+        if size > MAX_AUDIT_LIST_CHARS:
+            return items, True
+        items.append(item)
+        cut = cut or item_cut
+    return items, cut
+
+
+def error_name(error):
+    kind = type(error)
+    return f"{kind.__module__}.{kind.__name__}" if kind.__name__ == "Error" else kind.__name__
 
 
 def audit_outcome(error, decision):
@@ -251,12 +285,12 @@ def audit_fields(message, call, elapsed, result, error):
     fields = {"tool": message.name, "operation": call.get("operation"), "agent": claims.get("notes_client"),
               "grant": claims.get("notes_grant"), "client": token.client_id if token else None}
     fields.update((name, arguments[name]) for name in AUDITED_ARGUMENTS if name in arguments)
-    if "path" not in fields and (call.get("path") or outputs.get("path")):
-        fields["path"] = call.get("path") or outputs["path"]
+    if "path" not in fields and call.get("path"):
+        fields["path"] = call["path"]
     fields.update((field, len(arguments[name])) for name, field in MEASURED_ARGUMENTS.items()
                   if isinstance(arguments.get(name), str))
     fields.update(decision=call.get("decision"), request=call.get("request"),
-                  outcome=audit_outcome(error, call.get("decision")), error=type(error).__name__ if error else None)
+                  outcome=audit_outcome(error, call.get("decision")), error=error_name(error) if error else None)
     fields.update((field, value) for field, value in outputs.items() if field not in fields)
     fields["elapsed_ms"] = int(elapsed * 1000)
     clipped = {name: audit_value(value) for name, value in fields.items()
@@ -265,14 +299,23 @@ def audit_fields(message, call, elapsed, result, error):
     return {name: value for name, (value, _) in clipped.items()} | ({"truncated": truncated} if truncated else {})
 
 
+def report_unrecorded(message, failure):
+    line = event_line("tool_call_unrecorded", {"tool": audit_scalar(message.name)[0], "error": error_name(failure)})
+    try:
+        tool_audit.error(line)
+    except Exception:
+        with suppress(Exception):
+            logging.lastResort.handle(logging.makeLogRecord(
+                {"name": tool_audit.name, "levelno": logging.ERROR, "levelname": "ERROR", "msg": line}))
+
+
 def write_audit(message, call, started, result=None, error=None):
     try:
-        line = event_line("tool_call", audit_fields(message, call, time.perf_counter() - started, result, error))
+        tool_audit.info(event_line("tool_call", audit_fields(message, call, time.perf_counter() - started, result,
+                                                             error)))
     except Exception as failure:
-        tool_audit.error(event_line("tool_call_unrecorded",
-                                    {"tool": audit_scalar(message.name)[0], "error": type(failure).__name__}))
-    else:
-        tool_audit.info(line)
+        with suppress(Exception):
+            report_unrecorded(message, failure)
 
 
 class ToolCallAudit(McpMiddleware):
