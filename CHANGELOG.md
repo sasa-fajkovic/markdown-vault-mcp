@@ -44,6 +44,7 @@ All notable changes to this project are documented in this file. The format is b
 - `replace_section` refuses a replacement that would change a heading outside the selected section.
 - One unreadable `AGENTS.md` no longer breaks reads below it. Its entry comes back with null content and an error.
 - Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
+- `MCP_AUTH_MODE` is checked before the owner settings, so a value such as `Local` is reported as an unknown mode, and OIDC and migration modes name a missing `OIDC_ISSUER`, `OIDC_ID` or `OIDC_SECRET`.
 - `read_file` on a file that is not UTF-8 says to read it as base64.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
