@@ -10,6 +10,7 @@ from typing import Literal
 from fastmcp import FastMCP, settings
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 from fastmcp.server.dependencies import get_access_token
+from mcp.types import ToolAnnotations
 from starlette.middleware import Middleware
 
 import conflicts
@@ -141,7 +142,12 @@ mcp = FastMCP(
 )
 write_lock = threading.Lock()
 Encoding = Literal["text", "base64"]
+READS = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 REJECTED_FOLDERS = " or ".join(files.rejected_folders())
+
+
+def writes(*, destructive, idempotent):
+    return ToolAnnotations(readOnlyHint=False, destructiveHint=destructive, idempotentHint=idempotent, openWorldHint=False)
 
 
 def identity():
@@ -187,7 +193,7 @@ def log_navigation_errors(function):
     return call
 
 
-@mcp.tool(description="Browse the notes tree. Explicit recursive=true returns structured subtree entries with path, type and optional folder readme_path. False returns structured immediate children. Omit recursive for legacy path strings (immediate children with folder, all files without it). Use an empty folder for the root. Page with offset and limit.")
+@mcp.tool(annotations=READS, description="Browse the notes tree. Explicit recursive=true returns structured subtree entries with path, type and optional folder readme_path. False returns structured immediate children. Omit recursive for legacy path strings (immediate children with folder, all files without it). Use an empty folder for the root. Page with offset and limit.")
 @log_navigation_errors
 def list_files(offset: int = 0, limit: int = 100, folder: str | None = None,
                recursive: bool | None = None) -> list[str | dict]:
@@ -205,7 +211,7 @@ def list_files(offset: int = 0, limit: int = 100, folder: str | None = None,
     return files.scan(offset=offset, limit=limit)
 
 
-@mcp.tool(description="Search your private vault by file name or literal text inside Markdown notes. Case-insensitive.")
+@mcp.tool(annotations=READS, description="Search your private vault by file name or literal text inside Markdown notes. Case-insensitive.")
 @log_navigation_errors
 def search(query: str, offset: int = 0, limit: int = 100) -> list[str]:
     permission("search", locals())
@@ -215,13 +221,13 @@ def search(query: str, offset: int = 0, limit: int = 100) -> list[str]:
     return files.scan(query, offset, limit)
 
 
-@mcp.tool(description="Check for competing revisions of one path on the sync server, including a locally missing file. Offline edits are invisible.")
+@mcp.tool(annotations=READS, description="Check for competing revisions of one path on the sync server, including a locally missing file. Offline edits are invisible.")
 def sync_status(path: str) -> dict:
     permission("read", locals())
     return {"path": path, **conflicts.status(path)}
 
 
-@mcp.tool(description="List currently unresolved LiveSync conflicts in your private vault. Pass next as bookmark to continue.")
+@mcp.tool(annotations=READS, description="List currently unresolved LiveSync conflicts in your private vault. Pass next as bookmark to continue.")
 def list_conflicts(bookmark: str = "") -> dict:
     permission("list", locals())
     if len(bookmark) > 4096:
@@ -229,14 +235,14 @@ def list_conflicts(bookmark: str = "") -> dict:
     return conflicts.request("/conflicts", bookmark=bookmark)
 
 
-@mcp.tool(description="Read the full text and immutable remote revisions of every current conflicting Markdown branch. A deletion has null content. Use the exact path from list_conflicts.")
+@mcp.tool(annotations=READS, description="Read the full text and immutable remote revisions of every current conflicting Markdown branch. A deletion has null content. Use the exact path from list_conflicts.")
 def read_conflict_versions(path: str) -> dict:
     permission("read", {"tool": "read_conflict_versions", **locals()})
     files.path_parts(path)
     return conflicts.request("/versions", path=path)
 
 
-@mcp.tool(description="Publish merged Markdown and retire only the reviewed competing revisions. Pass all revisions from read_conflict_versions. Returns the remote revision, SHA-256 and whether the gateway mirror already matches. Devices can still hold older copies.")
+@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Publish merged Markdown and retire only the reviewed competing revisions. Pass all revisions from read_conflict_versions. Returns the remote revision, SHA-256 and whether the gateway mirror already matches. Devices can still hold older copies.")
 def merge_conflict(path: str, revisions: list[str], content: str) -> dict:
     arguments = locals().copy()
     permission("edit", {"tool": "merge_conflict", **arguments}, path)
@@ -253,7 +259,7 @@ def merge_conflict(path: str, revisions: list[str], content: str) -> dict:
         return {**result, "mirror_matches": matches}
 
 
-@mcp.tool(description="Read a local mirror file as text or base64. Check sync_status before relying on its content. Use read_lines for bounded text, including the opening of a long note. The revision is opaque.")
+@mcp.tool(annotations=READS, description="Read a local mirror file as text or base64. Check sync_status before relying on its content. Use read_lines for bounded text, including the opening of a long note. The revision is opaque.")
 def read_file(path: str, encoding: Encoding = "text") -> dict:
     permission("read", locals())
     status = conflicts.status(path)
@@ -271,7 +277,7 @@ def read_file(path: str, encoding: Encoding = "text") -> dict:
     return result
 
 
-@mcp.tool(description="Read a bounded page of text from any visible UTF-8 file, including lines before the first heading. Starts at line 1 by default. For another page, pass next and the returned revision. Lines and columns are one-based. Use get_folder_instructions for local guidance.")
+@mcp.tool(annotations=READS, description="Read a bounded page of text from any visible UTF-8 file, including lines before the first heading. Starts at line 1 by default. For another page, pass next and the returned revision. Lines and columns are one-based. Use get_folder_instructions for local guidance.")
 def read_lines(path: str, start_line: int = 1, limit: int = 50, start_column: int = 1,
                revision: str | None = None) -> dict:
     permission("read", {"tool": "read_lines", **locals()})
@@ -286,13 +292,13 @@ def read_lines(path: str, start_line: int = 1, limit: int = 50, start_column: in
             "start_column": start_column, "next": cursor, "sync_status": conflicts.status(path)}
 
 
-@mcp.tool(description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the vault root. Returns sources root first, with the closest folder taking precedence. An empty list means no local rules apply.")
+@mcp.tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the vault root. Returns sources root first, with the closest folder taking precedence. An empty list means no local rules apply.")
 def get_folder_instructions(path: str) -> list[dict]:
     permission("read", {"tool": "get_folder_instructions", "path": path})
     return files.folder_instructions(path)
 
 
-@mcp.tool(description="List Markdown heading sections (# through ######) in document order with levels, inclusive line ranges, section IDs and file revision. Page with offset and limit. Section IDs are valid only for that revision.")
+@mcp.tool(annotations=READS, description="List Markdown heading sections (# through ######) in document order with levels, inclusive line ranges, section IDs and file revision. Page with offset and limit. Section IDs are valid only for that revision.")
 def list_sections(path: str, offset: int = 0, limit: int = 100) -> dict:
     permission("read", {"tool": "list_sections", **locals()})
     page(offset, limit)
@@ -303,7 +309,7 @@ def list_sections(path: str, offset: int = 0, limit: int = 100) -> dict:
             "next_offset": offset + limit if offset + limit < len(outline) else None}
 
 
-@mcp.tool(description="Read a Markdown section including its heading and nested subsections. Supply the section ID and file revision from list_sections.")
+@mcp.tool(annotations=READS, description="Read a Markdown section including its heading and nested subsections. Supply the section ID and file revision from list_sections.")
 def read_section(path: str, section_id: int, revision: str) -> dict:
     permission("read", {"tool": "read_section", **locals()})
     note = sections.Note(path, revision)
@@ -313,7 +319,7 @@ def read_section(path: str, section_id: int, revision: str) -> dict:
             "folder_instructions": files.folder_instructions(path)}
 
 
-@mcp.tool(description="Replace only the selected Markdown section, including its heading and nested subsections. Supply its ID and file revision from list_sections. Include all text to retain inside the section. An empty replacement removes that section.")
+@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Replace only the selected Markdown section, including its heading and nested subsections. Supply its ID and file revision from list_sections. Include all text to retain inside the section. An empty replacement removes that section.")
 def replace_section(path: str, section_id: int, revision: str, content: str) -> dict:
     permission("edit", {"tool": "replace_section", **locals()}, path)
     with write_lock:
@@ -323,14 +329,14 @@ def replace_section(path: str, section_id: int, revision: str, content: str) -> 
         return files.save(path, updated, "text", revision)
 
 
-@mcp.tool(description="Record one Markdown log event in its project or topic folder. Reuse the same folder, UUID and content on retry. already_recorded confirms an earlier capture whose original file has changed or disappeared. A retry never restores it.")
+@mcp.tool(annotations=writes(destructive=False, idempotent=True), description="Record one Markdown log event in its project or topic folder. Reuse the same folder, UUID and content on retry. already_recorded confirms an earlier capture whose original file has changed or disappeared. A retry never restores it.")
 def create_log_entry(folder: str, entry_id: str, content: str) -> dict:
     permission("create", locals(), *((folder,) if folder else ()))
     with write_lock:
         return log_entries.create(folder, str(UUID(entry_id)), content, conflicts.guard)
 
 
-@mcp.tool(description="Create a descriptively named file in the relevant project or topic subfolder, creating missing folders as needed. Consult get_folder_instructions for the intended path. Keep supporting files with their project or topic and link them relative to the note. "
+@mcp.tool(annotations=writes(destructive=False, idempotent=False), description="Create a descriptively named file in the relevant project or topic subfolder, creating missing folders as needed. Consult get_folder_instructions for the intended path. Keep supporting files with their project or topic and link them relative to the note. "
           + (f"Generic {REJECTED_FOLDERS} folders and existing destinations are rejected." if REJECTED_FOLDERS
              else "Existing destinations are rejected."))
 def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
@@ -341,7 +347,7 @@ def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
         return files.save(path, content, encoding)
 
 
-@mcp.tool(description="Replace an existing file using its most recently read revision.")
+@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Replace an existing file using its most recently read revision.")
 def edit_file(path: str, revision: str, content: str, encoding: Encoding = "text") -> dict:
     permission("edit", locals(), path)
     with write_lock:
@@ -349,7 +355,7 @@ def edit_file(path: str, revision: str, content: str, encoding: Encoding = "text
         return files.save(path, content, encoding, revision)
 
 
-@mcp.tool(description="Rename or move one file to an unused destination. Follow the destination folder conventions and use the relevant project or topic folder."
+@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Rename or move one file to an unused destination. Follow the destination folder conventions and use the relevant project or topic folder."
           + (f" Generic {REJECTED_FOLDERS} folders are rejected as destinations." if REJECTED_FOLDERS else ""))
 def move_file(path: str, destination: str, revision: str) -> dict:
     permission("move", locals(), path, destination)
@@ -360,7 +366,7 @@ def move_file(path: str, destination: str, revision: str) -> dict:
         return files.move(path, destination, revision)
 
 
-@mcp.tool(description="Archive the exact file and delete its matching revision on the sync server. Returns a restore ID and sync_status. Devices may still be catching up. Retry the same path and revision after an interrupted request.")
+@mcp.tool(annotations=writes(destructive=True, idempotent=True), description="Archive the exact file and delete its matching revision on the sync server. Returns a restore ID and sync_status. Devices may still be catching up. Retry the same path and revision after an interrupted request.")
 def delete_file(path: str, revision: str) -> dict:
     permission("delete", locals(), path)
     with write_lock:
@@ -368,7 +374,7 @@ def delete_file(path: str, revision: str) -> dict:
         return files.trash(path, revision, conflicts.request)
 
 
-@mcp.tool(description="Restore a deleted file to its original path if free. Retry the same ID after a lost reply. already_restored confirms the earlier restore and leaves any later changes alone.")
+@mcp.tool(annotations=writes(destructive=False, idempotent=True), description="Restore a deleted file to its original path if free. Retry the same ID after a lost reply. already_restored confirms the earlier restore and leaves any later changes alone.")
 def restore_file(restore_id: str) -> dict:
     with write_lock:
         path = permission("restore", {"restore_id": restore_id}, restore=True)
