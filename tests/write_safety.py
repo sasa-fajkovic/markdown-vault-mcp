@@ -284,6 +284,26 @@ def check_directory_sync(root):
     assert durable("Durable/Other", "Moved.md") and durable("Durable/New", "Note.md", present=False)
 
 
+def check_outlines(root):
+    marked = "Marked.md"
+    server.create_file(marked, "\ufeff# Title\r\n\r\n## Part\r\nBody.\r\n")
+    outline = server.list_sections(marked)
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+        (1, "Title", 1, 4), (3, "Part", 2, 4)]
+    assert server.read_section(marked, 1, outline["revision"])["content"] == "# Title\r\n\r\n## Part\r\nBody.\r\n"
+    server.replace_section(marked, 3, outline["revision"], "## Part\r\nChanged.\r\n")
+    assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nChanged.\r\n".encode()
+    setext = "Setext.md"
+    server.create_file(setext, "---\ntitle: x\n---\n# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n\nPart\n----\nAlso kept.\n"
+                               "\n```\n# fenced\nNot a title\n===\n```\n")
+    outline = server.list_sections(setext)
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+        (4, "Intro", 1, 7), (8, "Underlined", 1, 21), (13, "Part", 2, 21)]
+    server.replace_section(setext, 4, outline["revision"], "# Intro\n\nRevised.\n\n")
+    assert (root / setext).read_text() == ("---\ntitle: x\n---\n# Intro\n\nRevised.\n\nUnderlined\n==========\n\nKept.\n\n"
+                                           "Part\n----\nAlso kept.\n\n```\n# fenced\nNot a title\n===\n```\n")
+
+
 def check_trash(root):
     expired = "7" * 32
     unconfirmed = "8" * 32
@@ -437,13 +457,14 @@ def main():
             check_approval_window(vault)
             check_archives(vault)
             check_trash(vault)
-            for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_edit_purge):
+            for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
+                          check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync, edit retention and both archive purges passed.")
+          "directory sync, section outlines, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":

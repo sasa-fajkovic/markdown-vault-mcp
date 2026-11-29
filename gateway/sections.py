@@ -8,6 +8,7 @@ import files
 
 LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
 PAGE_CHARS = 12000
+BOM = "\ufeff"
 
 
 def line_page(text, start_line, start_column, limit):
@@ -51,7 +52,9 @@ class Note:
             data, self.revision = files.snapshot(fd, name)
         if expected is not None and self.revision != expected:
             raise ValueError("The file changed. List its sections again.")
-        self.lines = LINE.findall(data.decode())
+        text = data.decode()
+        self.bom = BOM if text.startswith(BOM) else ""
+        self.lines = LINE.findall(text[len(self.bom):])
         first = 0
         if self.lines and self.lines[0].strip() == "---":
             first = next((i + 1 for i in range(1, len(self.lines)) if self.lines[i].rstrip() in ("---", "...")), 0)
@@ -59,13 +62,16 @@ class Note:
         self.sections = {}
         parents = []
         for index, token in enumerate(tokens):
-            if token.type != "heading_open" or token.level != 0 or not token.markup.startswith("#"):
+            if token.type != "heading_open" or token.level != 0:
                 continue
-            level = len(token.markup)
+            level = int(token.tag[1:])
             start = first + token.map[0]
             while parents and parents[-1].level >= level:
                 parents.pop().stop = start
-            section = Section(tokens[index + 1].content, level, start, len(self.lines))
+            title = tokens[index + 1].content
+            if not token.markup.startswith("#"):
+                title = " ".join(part.strip() for part in title.splitlines())
+            section = Section(title, level, start, len(self.lines))
             self.sections[start + 1] = section
             parents.append(section)
 
@@ -78,4 +84,4 @@ class Note:
         if content and section.stop < len(self.lines) and not content.endswith(("\n", "\r")):
             previous = self.lines[section.stop - 1]
             content += previous[len(previous.rstrip("\r\n")):] or "\n"
-        return "".join(self.lines[:section.start]) + content + "".join(self.lines[section.stop:])
+        return self.bom + "".join(self.lines[:section.start]) + content + "".join(self.lines[section.stop:])
