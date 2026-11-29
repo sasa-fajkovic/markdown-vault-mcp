@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import closing, contextmanager
 from html import escape
@@ -97,7 +98,7 @@ class LocalAuth(OAuthProvider):
         self.address_header = address_header()
         self.backoff = SignInBackoff()
         self.device_cookie = self.cookie_prefix + "notes-device"
-        self.read_only = None
+        self.readers = threading.local()
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "local-oauth.sqlite"
@@ -116,10 +117,15 @@ class LocalAuth(OAuthProvider):
             db.execute("INSERT OR IGNORE INTO signing_keys VALUES ('device',?)", (secrets.token_bytes(32),))
 
     def reader(self):
-        if self.read_only is None:
-            self.read_only = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5,
-                                             check_same_thread=False, isolation_level=None)
-        return self.read_only
+        status = self.path.stat()
+        identity = status.st_dev, status.st_ino
+        if getattr(self.readers, "identity", None) != identity:
+            if getattr(self.readers, "db", None):
+                self.readers.db.close()
+            self.readers.db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5,
+                                              isolation_level=None)
+            self.readers.identity = identity
+        return self.readers.db
 
     @contextmanager
     def db(self, *, write=True):

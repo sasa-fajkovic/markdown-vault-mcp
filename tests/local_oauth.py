@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import threading
 from argparse import Namespace
 from contextlib import closing
 from pathlib import Path
@@ -507,6 +508,39 @@ async def exercise(directory):
             await tools(basic_live.json(), 401)
             assert await auth.load_access_token(redeemed.json()["access_token"])
 
+    def check_reader_threads():
+        with tempfile.TemporaryDirectory() as state:
+            isolated = LocalAuth(origin, state, auth.subjects, auth.callbacks, auth.claim_key)
+            with isolated.db() as db:
+                value = isolated.new_device(db)
+            cookies = {isolated.device_cookie: value}
+            assert isolated.known_device(cookies) == value.split(".")[0]
+            seen = [[], []]
+
+            def look(results):
+                for _ in range(20_000):
+                    try:
+                        results.append(isolated.known_device(cookies))
+                    except Exception as error:
+                        results.append(type(error).__name__)
+                results.append(isolated.reader())
+
+            threads = [threading.Thread(target=look, args=(results,)) for results in seen]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            assert len({id(seen[0][-1]), id(seen[1][-1]), id(isolated.reader())}) == 3
+            outcomes = {result for results in seen for result in results[:-1]}
+            assert outcomes == {value.split(".")[0]}, outcomes
+            replacement = Path(state) / "replacement.sqlite"
+            with closing(sqlite3.connect(isolated.path)) as source, closing(sqlite3.connect(replacement)) as target:
+                source.backup(target)
+                with target:
+                    target.execute("UPDATE signing_keys SET value=? WHERE name='device'", (secrets.token_bytes(32),))
+            os.replace(replacement, isolated.path)
+            assert isolated.known_device(cookies) is None
+
     def check_schema_adoption():
         with tempfile.TemporaryDirectory() as old_state:
             with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db, db:
@@ -543,6 +577,7 @@ async def exercise(directory):
 
     check_schema_adoption()
     check_legacy_cleanup()
+    check_reader_threads()
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
         async with app.router.lifespan_context(app):
@@ -637,4 +672,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, schema adoption and legacy cleanup.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, per-thread readers, schema adoption and legacy cleanup.")
