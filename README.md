@@ -2,27 +2,40 @@
 
 Keep your 2nd brain in a self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor and give ChatGPT or Claude access through MCP. Each deployment serves one owner. You choose which operations each agent can perform.
 
-```text
-Obsidian + Self-hosted LiveSync
-            │ HTTPS over Tailscale
-            ▼
-         CouchDB ◄────► LiveSync mirror ◄────► vault folder ───► optional Git history
-            ▲                                     ▲
-            │ encrypted revision lookup           │ ordinary files
-       conflict observer ◄── Unix socket ── MCP gateway
-                                                 ▲
-                            ChatGPT or Claude ────┘ HTTPS + OAuth
+## How it works
+
+```mermaid
+flowchart TB
+    Device["Obsidian on phone or laptop"] <-->|"Private HTTPS · LiveSync"| DB
+    Agent["ChatGPT or Claude"] <-->|"HTTPS · OAuth token"| Edge["Cloudflare Tunnel or another HTTPS proxy"]
+    subgraph Host["Your server"]
+        DB[("CouchDB")] <--> Mirror["LiveSync mirror"]
+        Mirror <--> Vault["Vault folder on disk"]
+        Gate["MCP gateway"] <-->|"Read and write files"| Vault
+        Gate <-->|"Unix socket"| Observer["Conflict observer"]
+        Observer <--> DB
+        Vault -.-> History["Optional Git history"]
+    end
+    Edge <--> Gate
 ```
 
-The LiveSync plugin syncs each device’s vault with CouchDB. The mirror runs the LiveSync CLI on the server and syncs an ordinary folder with the same database. The gateway reads and writes that folder even when every Obsidian app is closed.
+**When you edit a note**, the LiveSync plugin sends the change over your private sync route (for example, Tailscale) to CouchDB. The server mirror syncs the same database to ordinary Markdown files and attachments. Edits made through the gateway travel back along that path when your devices sync.
 
-The server running the mirror and gateway can read the notes. LiveSync encrypts document content and obfuscates paths in CouchDB. A connected agent receives the content it reads. Tailscale provides device connectivity. Hosted agents need a separate, publicly reachable HTTPS gateway.
+**When an agent reads a note**, its server calls the public `/mcp` endpoint. The gateway checks the token, owner and tool permissions, reads the requested content from the vault, and sends the result back through the HTTPS proxy. The provider receives the content its agent reads. Your devices can be offline. LiveSync encrypts note content and obfuscates paths in CouchDB. The mirror and gateway have access to plaintext files on your server.
 
-For service boundaries, deployment checks and recovery, see [Rehearse a deployment](docs/deployment.md).
+## Choose how to sign in
+
+| Setup | Where you approve a connector | Where you manage connections |
+| --- | --- | --- |
+| [Gateway password (default)](docs/oauth-storage.md#gateway-password) | Enter the owner username and password on the gateway’s public HTTPS page. | Open the public gateway homepage and sign in to **Connections**. |
+| [Gateway password on Tailscale](#restrict-approvals-to-tailscale) | Open the private sign-in page on an allowed device. Tailscale verifies your identity and the gateway checks your password. | Open **Connections** at the private owner URL. Hosted agents still call the public gateway. |
+| [External identity provider (OIDC)](docs/oauth-storage.md#external-identity-provider) | Your browser signs in at your provider. The gateway accepts the configured owner identity. | The built-in **Connections** dashboard is unavailable in OIDC mode. Manage the upstream authorization at your provider. |
+
+All three use OAuth bearer tokens for MCP requests. The gateway password is entered in a browser form. See the [authorization guide](docs/oauth-storage.md) for connection diagrams, token lifetimes and revocation. For routing and recovery, see [Rehearse a deployment](docs/deployment.md).
 
 ## Start a fresh vault
 
-You need Docker with Compose, and an HTTPS route to the gateway (reverse proxy or tunnel). The gateway authenticates the owner, issues connector tokens and serves MCP in one container. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
+These steps use the default gateway password. For an existing identity provider, follow the [OIDC configuration](docs/oauth-storage.md#external-identity-provider) when setting up authentication. You need Docker with Compose and an HTTPS route to the gateway (reverse proxy or tunnel). The gateway authenticates the owner, issues connector tokens and serves MCP in one container. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
 
 1. Copy the environment template and restrict access.
 
@@ -56,17 +69,17 @@ You need Docker with Compose, and an HTTPS route to the gateway (reverse proxy o
    docker compose logs --tail 25 mirror
    ```
 
-   Replace `owner` in the password command with your configured `VAULT_OWNER` and enter a unique password at the prompt.
+   For gateway password sign-in, replace `owner` in the password command with your configured `VAULT_OWNER` and enter a unique password at the prompt. For external OIDC, omit the password command.
 
    Provisioning creates one database, separate mirror and device logins, encrypted sync settings, and the device profile. Rerunning the command checks the existing membership and profile. Wait for the mirror to report `LiveSync active`. Run one gateway and one mirror per vault.
 
 5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
 
-6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in on your own gateway with the owner name and password. Leave the connector client ID and secret blank for dynamic registration. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude. Follow the browser prompt to sign in with your gateway password or at your configured identity provider. Leave the connector client ID and secret blank for dynamic registration. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
 
 ## Manage connections
 
-Open the private owner URL if configured, or the public gateway homepage in the default single-origin configuration. Sign in with your gateway owner account. **Connections** lists each active authorization, its approval time, and its last authenticated MCP request (UTC). Give each connection a label when signing in or edit it later to distinguish workspaces. Existing grants show “No request recorded yet” until their next request. Owner sessions last 30 minutes.
+For a locally issued grant, open the private owner URL if configured, or the public gateway homepage in the default single-origin configuration. Sign in with your gateway owner account. **Connections** lists each active authorization, its approval time, and its last authenticated MCP request (UTC). Give each connection a label when signing in or edit it later to distinguish workspaces. Existing grants show “No request recorded yet” until their next request. Owner sessions last 30 minutes.
 
 Choose **Revoke…** beside a connection and confirm to invalidate its access and refresh tokens. Other connections keep working. **Revoke all connections…** asks for a separate confirmation and affects every active connection for the signed-in owner. To restore access, reconnect the client and sign in again. The connector may still appear installed in that client after revocation.
 
@@ -102,6 +115,8 @@ In local authentication mode, you can require both an approved Tailscale device 
    ```
 
 4. On an allowed device with Tailscale connected, open the configured owner URL with a trailing slash and sign in. The public homepage should return HTTP 404 and an anonymous MCP request should return HTTP 401. Connect a test client from that device, approve it on the private page, then revoke it in **Connections** and verify its next MCP call returns HTTP 401.
+
+For a memorable dashboard address, you can configure a private HTTPS hostname to redirect its homepage to the full Tailscale owner URL, including the trailing slash. Keep `MCP_OWNER_URL` pointed at Tailscale Serve so new OAuth requests reach their request-specific approval page and the gateway receives the Tailscale identity. The shortcut is optional.
 
 ## Agent permissions
 
