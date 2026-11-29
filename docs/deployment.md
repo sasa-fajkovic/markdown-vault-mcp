@@ -21,14 +21,16 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 ## Verify a fresh installation
 
 1. Use new empty directories and a unique Compose project name for a rehearsal. On a host already running a vault, choose unused `MCP_BIND_PORT` and `SYNC_BIND_PORT` in the rehearsal environment, and give the test its own routes and owner credentials. Run all Compose commands with the same project name.
-2. Complete provisioning and start the stack. Run `docker compose ps`, check that CouchDB is healthy and the mirror logs contain `LiveSync active`. Run the [disposable smoke check](../README.md#test-an-installation). It checks for 18 registered tools and reports whether file operations, permissions and replication passed. Synthetic files remain in the test vault.
+2. Complete provisioning and start the stack. Run `docker compose ps`, check that CouchDB, the observer and the gateway are healthy and the mirror logs contain `LiveSync active`. When sync status is unknown, `docker compose logs observer` and `docker compose logs gateway` show a `reason=` code. Run the [disposable smoke check](../README.md#test-an-installation). It checks for 18 registered tools and reports whether file operations, permissions and replication passed. Synthetic files remain in the test vault.
 3. On a new device, join an empty local vault using the generated setup URI and its wrapping passphrase. On a rootful Linux Docker host, use `sudo` to read the root-owned `device.uri` and `device.passphrase` files from the private pairing directory. Keep both files at mode 0600. Keep the app open for initial replication. Create a Markdown note and attach a small image beside it. Check that both paths and their bytes arrive in the server folder.
 4. Sign in from each intended hosted agent and [grant the operations](../README.md#agent-permissions) you want to test. Have the agent read the note and replace one section. Confirm the change on the device. Take the device offline, edit, reconnect and confirm the agent can read the new line. Run a delete and restore on a disposable file if those operations will be enabled.
 5. Take an independent cold backup and restore it before retiring another installation. Record the tested revision, fresh pairing and sign-in results, and the restored file counts and checksums.
 
 ## Update dependencies
 
-Dependabot checks the gateway Python requirements and Dockerfile, and the image references in the root Compose file. Keep image tags and digests together. When updating LiveSync CLI, review the observer's bundle digest and private API calls against the new CLI, then rerun the disposable smoke check before upgrading.
+Dependabot checks the gateway Python requirements, digest refreshes of the gateway base image, the CouchDB image in the root Compose file and the GitHub Actions used by CI. Keep image tags and digests together.
+
+Two upgrades are manual, and Dependabot does not propose them. For a Python minor or major version, change the base image in `gateway/Dockerfile` and refresh the lock below in the same pull request, replacing 3.15 with the new version in the instructions and the `--python` flag. For LiveSync CLI, change the `x-sync` image in `compose.yaml` and the bundle SHA-256 in `sync/observer.cjs` and `sync/provision.cjs` together. Review the observer's and provisioner's private API calls against the new CLI, then rerun the disposable smoke check before upgrading. CI fails when the bundle in the pinned image does not match both hashes.
 
 For a manual Python lock refresh, use uv on Linux with Python 3.15. Copy the current pins to a temporary input and edit the packages you are updating. If the new version requires a transitive dependency change, adjust its pin as well. These commands were verified with uv 0.13.10. [uv lock documentation](https://docs.astral.sh/uv/pip/compile/)
 
@@ -45,18 +47,24 @@ Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, a
 
 ### Gateway merge checks
 
-Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve.
+Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin.
 
 ```sh
 (
   set -e
   gateway_image=$(docker build -q gateway)
-  for test in local_oauth oauth_ingress write_safety; do
+  for test in local_oauth oauth_ingress write_safety tool_surface; do
     docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
   done
+  docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+    -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
+    -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
+    "$gateway_image" python - < tests/local_oauth.py
 )
 ```
+
+The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file and compares the LiveSync bundle with the pinned hash.
 
 ## Recover the same installation
 

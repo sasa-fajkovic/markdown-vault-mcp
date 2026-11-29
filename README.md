@@ -33,7 +33,7 @@ Follow the [request-by-request network diagrams](docs/request-flows.md) for conn
 | [Gateway password on Tailscale](#restrict-approvals-to-tailscale) | Open the private sign-in page on an allowed device. Tailscale verifies your identity and the gateway checks your password. | Open **Connections** at the private owner URL. Hosted agents still call the public gateway. |
 | [External identity provider (OIDC)](docs/oauth-storage.md#external-identity-provider) | Your browser signs in at your provider. The gateway accepts the configured owner identity. | The built-in **Connections** dashboard is unavailable in OIDC mode. Manage the upstream authorization at your provider. |
 
-All three use OAuth bearer tokens for MCP requests. The gateway password is entered in a browser form. See the [authorization guide](docs/oauth-storage.md) for connection diagrams, token lifetimes and revocation. For routing and recovery, see [Rehearse a deployment](docs/deployment.md).
+All three use OAuth bearer tokens for MCP requests. The gateway password is entered in a browser form. For an internet-facing install, use [Tailscale approvals](#restrict-approvals-to-tailscale), because the default mode serves the owner password form on the public origin. See the [authorization guide](docs/oauth-storage.md) for connection diagrams, token lifetimes and revocation. For routing and recovery, see [Rehearse a deployment](docs/deployment.md).
 
 ## Start a fresh vault
 
@@ -58,6 +58,7 @@ These steps use the default gateway password. For an existing identity provider,
    | `DEVICE_URL` | Private HTTPS origin your devices will use to reach CouchDB, including the port. Use the address printed by Tailscale Serve. |
    | `COUCHDB_USER`, `COUCHDB_PASSWORD` | Database administrator login. Generate a new password locally, for example with `openssl rand -hex 32`. |
    | `VAULT_DIR`, `PAIRING_DIR` | Local directories for vault files and private pairing materials. Defaults live under the ignored `local/` directory. |
+   | `MCP_EXTRA_INSTRUCTIONS`, `MCP_REJECTED_FOLDER_NAMES` | Optional and empty by default. Your own text for the agent instructions, and folder names where agents may not create or move files. See [Tools](#tools). |
 
 3. Make the CouchDB listener available to your devices. On the Tailscale host that runs Docker, an example is `tailscale serve --bg --https=8444 http://127.0.0.1:15984`. Check the URL with `tailscale serve status` and restrict access to the intended devices in your tailnet policy. Configure your public reverse proxy to forward the entire gateway origin to `http://127.0.0.1:18080` on the Docker host. OAuth discovery, registration and callback routes all use that origin. Keep the CouchDB origin private. [Tailscale Serve documentation](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
@@ -75,7 +76,7 @@ These steps use the default gateway password. For an existing identity provider,
 
    Provisioning creates one database, separate mirror and device logins, encrypted sync settings, and the device profile. Rerunning the command checks the existing membership and profile. Wait for the mirror to report `LiveSync active`. Run one gateway and one mirror per vault.
 
-5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
+5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. On a rootful Linux Docker host, both files are owned by root with mode 0600, so read them with `sudo`, for example `sudo cat local/pairing/device.uri`. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
 
 6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude. Follow the browser prompt to sign in with your gateway password or at your configured identity provider. Leave the connector client ID and secret blank for dynamic registration. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
 
@@ -133,9 +134,13 @@ docker compose exec -T gateway python policy.py pending
 docker compose exec -T gateway python policy.py approve REQUEST_ID
 ```
 
-Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. Substitute `claude` to configure Claude. The separate `instructions` rule defaults to `deny` and applies to MCP changes to `AGENTS.md`, including both ends of a move, restores to an instructions path and conflict merges. The gateway uses the stricter of the two rules and issues at most one approval request. To enable per-request owner review, run `docker compose exec -T gateway python policy.py set chatgpt instructions ask`. Obsidian and direct filesystem access retain their own permissions.
+Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. [Tools](#tools) lists the operation each tool needs. Substitute `claude` to configure Claude. The separate `instructions` rule defaults to `deny` and applies to MCP changes to `AGENTS.md`, including both ends of a move, restores to an instructions path and conflict merges. The gateway uses the stricter of the two rules and issues at most one approval request. To approve each of these changes yourself, run `docker compose exec -T gateway python policy.py set chatgpt instructions ask`. Obsidian and direct filesystem access retain their own permissions.
 
-An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. Pending requests show argument metadata, including note-body size and SHA-256 when supplied. The full arguments are bound to the approval by a fingerprint. Expired rows are removed on authorized operations or policy administration. Keep gateway state and earlier backups private.
+Run `docker compose exec -T gateway python policy.py clients` to list the agent clients that have used the gateway, one JSON line per owner and client. A client appears after its first call that is allowed or held for approval. Calls denied by a rule are not recorded.
+
+Agents that can create or edit files can write any content into your notes, so a plugin on your devices that runs code from note content, such as Dataview JavaScript or Templater, would run what an agent wrote.
+
+An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. A decline also stays in force for an identical retry for the same ten minutes. You approve one specific change. The full arguments, including any note body, are bound to the approval by a fingerprint, so a retry with different content needs a new approval. `policy.py pending` does not show the note text. It shows the path and other arguments, with the size and SHA-256 of the UTF-8 text the agent sent as `content_bytes` and `content_sha256`. For a base64 write, shown as `"encoding": "base64"`, both describe the base64 text, not the decoded file bytes. Before you approve, read the proposed text in the agent conversation, or compare the SHA-256 of that exact text with `content_sha256`. Expired rows are removed on authorized operations or policy administration. Keep gateway state and earlier backups private.
 
 On first use after upgrade, the gateway removes old approval bodies, rebuilds the policy database to clear deleted approval data from SQLite pages, and retains live approval fingerprints. The rebuild needs free space on the policy volume. If interrupted, the next access retries it. Earlier backups may still contain note bodies.
 
@@ -150,21 +155,42 @@ On first use after upgrade, the gateway removes old approval bodies, rebuilds th
 | Delete and recover | `delete_file`, `restore_file` |
 | Inspect and resolve sync conflicts | `sync_status`, `list_conflicts`, `read_conflict_versions`, `merge_conflict` |
 
-Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+Each tool needs one [policy operation](#agent-permissions). A change to an `AGENTS.md` path also needs the `instructions` rule.
+
+| Operation | Tools |
+| --- | --- |
+| `list` | `list_files`, `list_conflicts` |
+| `search` | `search` |
+| `read` | `read_file`, `read_lines`, `get_folder_instructions`, `list_sections`, `read_section`, `sync_status`, `read_conflict_versions` |
+| `create` | `create_file`, `create_log_entry` |
+| `edit` | `edit_file`, `replace_section`, `merge_conflict` |
+| `move` | `move_file` |
+| `delete` | `delete_file` |
+| `restore` | `restore_file` |
+
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file` and `read_lines` return an error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+
+By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
+
+The gateway gives agents built-in instructions about paths, links, folder rules and conflicts. To add your own conventions, set `MCP_EXTRA_INSTRUCTIONS` in `.env` to plain text on one line, up to 2,000 characters. The gateway appends it to the built-in instructions. Run `docker compose up -d gateway` after changing either value.
 
 `edit_file` replaces a complete file. For one heading, list the sections and use `replace_section` with the returned section ID and revision. A stale revision requires a reread. The observer checks CouchDB for known competing revisions before a write. An edit on an offline device can still arrive later. A conflict blocks ordinary changes to that path. Read the competing versions before merging.
 
-## History, backup and recovery
+New names must stay distinct on every device. Creating, moving, restoring or logging to a file or folder name is refused when it differs from an existing one only by letter case or Unicode form. An empty variant folder does not block the name and is removed. A new name ending with a dot or space is refused because Windows drops it, but a deleted file can still be restored to its original path. A new name is also refused while the sync server still holds a live file under it or a letter-case variant. Retry once that change has synced. To change only the case of a name, move the file to a different name, wait until `sync_status` on the old path reports `remote_deleted`, then move it to the final name. Renaming a folder this way can leave a visible conflict on a case-insensitive device that the gateway cannot merge. Resolve it on that device.
+
+When two variant folders both hold files, neither accepts new files or log entries. A deleted file can still be restored to its original path in either folder, and a file from either folder can be moved to a new name in either one. A restore or move is refused when a variant folder already holds that name. Moving a file to the same name in the other folder is a case-only rename and is also refused. To merge the folders, move every file out of one of them to a distinct name, wait until `sync_status` reports the old paths deleted, then move the files to their final names.
 
 For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
 
-An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+## History, backup and recovery
+
+An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when it is free and the naming rules above allow it. Obsidian and direct filesystem deletions have their own behavior.
 
 To preview removal of trash payloads confirmed more than 90 days ago, run `docker compose exec -T gateway python policy.py purge-trash --older-than-days 90`. Add `--apply` to remove eligible payloads. The command keeps receipt metadata and skips legacy, unconfirmed and interrupted restores. Purged bytes require history or backup recovery. Trash stays intact until the operator runs a purge.
 
-Whole-file edits and section replacements save the exact previous file in the hidden `.brain-mcp-edits` directory before overwriting it. Each vault shares a limit of 256 archives and 256 MiB of archived ZIP files. When a new archive would exceed either limit, the gateway removes the oldest archives that are at least seven days old. If eligible archives cannot free enough space, the gateway rejects the edit and keeps the existing archives. Each ZIP contains `metadata.json` with the original path and revision, and `content` with the previous bytes. Inspect `metadata.json` and extract `content` to a separate location before reapplying changes. Conflict merges write directly to CouchDB. Read their competing revisions before merging. Native edits, conflict merges and archives already evicted by an earlier version rely on sync history and backups.
+Whole-file edits and section replacements save the exact previous file in the hidden `.brain-mcp-edits` directory before overwriting it. An edit that leaves the bytes unchanged writes nothing, creates no archive and returns the current revision. New archives are Deflate-compressed. Each vault shares a limit of 256 archives and 256 MiB of archived ZIP files. When a new archive would exceed either limit, the gateway removes the oldest archives that are at least seven days old. The gateway never removes younger archives by itself. If eligible archives cannot free enough space, the gateway rejects the edit, keeps the existing archives and names the `purge-edits` command below. Each ZIP contains `metadata.json` with the original path and revision, and `content` with the previous bytes. Inspect `metadata.json` and extract `content` to a separate location before reapplying changes. Conflict merges write directly to CouchDB. Read their competing revisions before merging. Native edits, conflict merges and archives already evicted by an earlier version rely on sync history and backups.
 
-To preview removal of edit archives older than 90 days, run `docker compose exec -T gateway python policy.py purge-edits --older-than-days 90`. Add `--apply` to remove eligible ZIPs. The cutoff must be at least seven days. Purged revisions require sync history or a backup for recovery.
+To preview removal of edit archives older than 90 days, run `docker compose exec -T gateway python policy.py purge-edits --older-than-days 90`. Add `--apply` to remove eligible ZIPs. The cutoff must be at least seven days unless you add `--allow-recent`, which accepts any cutoff from zero days. When edit recovery storage is full, back up `.brain-mcp-edits`, preview a shorter cutoff with `--allow-recent`, then add `--apply`. Purged revisions require sync history or a backup for recovery.
 
 For periodic history of visible notes and attachments, run the included script on a Linux host with Bash, Git, rsync, flock and GNU coreutils. Give it a dedicated private history directory outside the vault and an account with read access to the files.
 
@@ -174,7 +200,7 @@ git --git-dir=/srv/notes/history/vault.git log -- 'Projects/Garden/Plan.md'
 git --git-dir=/srv/notes/history/vault.git show 'COMMIT:Projects/Garden/Plan.md' > recovered-plan.md
 ```
 
-Each run commits visible changes to a local bare repository. A second run with identical files adds no commit. Hidden state and symlinks are excluded. Schedule it with your existing job runner at the recovery interval you need. The vault history contains private plaintext.
+Each run commits visible changes to a local bare repository. A second run with identical files adds no commit. Hidden state and symlinks are excluded. Schedule it with your existing job runner at the recovery interval you need. The vault history contains private plaintext. The history directory also keeps a plain copy of the visible vault files in `stage`, which roughly doubles their disk use and needs the same privacy as the history. You can delete `stage.*` directories left by interrupted runs of earlier versions of the script.
 
 For a full cold backup, stop the stack with `docker compose stop`. Back up the vault directory including hidden files, the pairing directory, `.env`, the history directory if enabled, and the Compose volumes for `couch`, `mirror-data` and `gateway-state`. Preserve file ownership and permissions. Store the backup privately on a second device, then run `docker compose up -d`. To restore, use the same Compose project name and configuration, restore these directories and volumes before startup, and rebuild with `docker compose up -d --build`. The observer recreates its socket. Keep your HTTPS routing configuration with your deployment records. External OIDC users also need their identity-provider registration.
 
@@ -188,9 +214,16 @@ docker compose exec -T gateway python - < tests/smoke.py
 
 The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
 
+To check conflict handling, the first command makes two temporary LiveSync CLI databases in the observer image write competing versions of a note under a unique `Examples/Conflict-…` folder and prints its path. The second checks that the gateway reports the conflict and refuses ordinary writes, reads both versions, merges them, and verifies a single surviving revision whose decrypted content and mirror file equal the merged text:
+
+```sh
+note=$(docker compose run --rm --no-deps -T -v /tmp -v "$PWD/tests/conflict_writers.cjs:/conflict.cjs:ro" --entrypoint node observer /conflict.cjs)
+docker compose exec -T gateway python - "$note" < tests/conflict_merge.py
+```
+
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
 
-[Dependabot](.github/dependabot.yml) checks the gateway’s Python packages and base image and the Compose images weekly. The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
+[Dependabot](.github/dependabot.yml) checks weekly for updates to the gateway’s Python packages, digest refreshes of its base image, the CouchDB image and the GitHub Actions used by CI. Python minor or major upgrades and LiveSync CLI upgrades are manual; see [Update dependencies](docs/deployment.md#update-dependencies). The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
 
 ## License
 

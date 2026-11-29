@@ -116,11 +116,16 @@ sequenceDiagram
     G->>O: Repeat status check under lock
     O->>D: Look up the current remote branches
     O-->>G: No known conflict
-    G->>V: Stage edit, verify revision, archive old bytes,<br/>recheck revision and replace file
-    G-->>C: Path and new local revision
+    alt Content differs
+        G->>V: Stage edit, verify revision, archive old bytes,<br/>recheck revision and replace file
+        G-->>C: Path and new local revision
+    else Content unchanged
+        G->>V: Verify revision
+        G-->>C: Path and the same revision,<br/>nothing written or archived
+    end
 ```
 
-The observer socket is `/run/brain-conflicts/status.sock`. The observer authenticates to CouchDB using the provisioned mirror login. The **local revision** belongs in `edit_file`; CouchDB's `_rev` describes remote replication state. A stale local revision requires a fresh read. An unavailable observer can leave a read marked `unknown`; an unknown status or an existing conflict blocks the edit. The successful edit response confirms the server file was replaced. Delivery to a device happens separately. [Read and edit tools](../README.md#tools)
+The observer socket is `/run/brain-conflicts/status.sock`. The observer authenticates to CouchDB using the provisioned mirror login. The **local revision** belongs in `edit_file`; CouchDB's `_rev` describes remote replication state. A stale local revision requires a fresh read. An unavailable observer can leave a read marked `unknown`; an unknown status or an existing conflict blocks the edit. A successful edit response with a new revision confirms the server file was replaced. Content identical to the file writes and archives nothing and returns the same revision. Delivery to a device happens separately. [Read and edit tools](../README.md#tools)
 
 ## Replicate the edit to a phone or laptop
 

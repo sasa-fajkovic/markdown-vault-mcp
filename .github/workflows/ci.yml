@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gateway:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GATEWAY_IMAGE: markdown-vault-gateway:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build gateway image
+        run: docker build --tag "$GATEWAY_IMAGE" gateway
+      - name: local_oauth
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/local_oauth.py
+      - name: oauth_ingress
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/oauth_ingress.py
+      - name: write_safety
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/write_safety.py
+      - name: tool_surface
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/tool_surface.py
+      - name: local_oauth with private owner approval
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
+            -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
+            "$GATEWAY_IMAGE" python - < tests/local_oauth.py
+
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check observer and provisioner syntax
+        run: |
+          for file in sync/*.cjs; do
+            node --check "$file"
+          done
+      - name: Lint history capture script
+        run: shellcheck history/capture.sh
+      - name: Compile gateway and tests with the gateway's Python
+        run: |
+          python_image=$(awk '$1 == "FROM" {print $2; exit}' gateway/Dockerfile)
+          docker run --rm --network none --read-only --tmpfs /tmp:size=64m,nosuid,nodev \
+            -e PYTHONPYCACHEPREFIX=/tmp/pycache -v "$PWD:/src:ro" \
+            "$python_image" python -m compileall -q /src/gateway /src/tests
+      - name: Validate Compose file
+        env:
+          COUCHDB_USER: ci
+          COUCHDB_PASSWORD: ci
+          MCP_PUBLIC_URL: https://notes.example.test
+          DEVICE_URL: https://sync.example.test
+        run: docker compose config -q
+
+  livesync-bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      COUCHDB_USER: ci
+      COUCHDB_PASSWORD: ci
+      MCP_PUBLIC_URL: https://notes.example.test
+      DEVICE_URL: https://sync.example.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the LiveSync bundle with the pinned hash
+        run: |
+          config=$(docker compose --profile setup config --format json)
+          image=$(jq -r '.services.observer.image // empty' <<<"$config")
+          provision_image=$(jq -r '.services.provision.image // empty' <<<"$config")
+          if [[ -z "$image" || "$image" != "$provision_image" ]]; then
+            echo "::error file=compose.yaml::The observer and provisioner must use the same LiveSync CLI image. Observer: ${image:-none}. Provisioner: ${provision_image:-none}."
+            exit 1
+          fi
+          docker pull --quiet "$image"
+          hash_bundle='process.stdout.write(require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync("/app/dist/index.cjs", "utf8")).digest("hex"))'
+          if ! actual=$(docker run --rm --network none --user 16842:16842 --entrypoint node "$image" -e "$hash_bundle"); then
+            echo "::error file=compose.yaml::$image has no readable /app/dist/index.cjs, so the observer and provisioner cannot load the LiveSync bundle."
+            exit 1
+          fi
+          echo "$image ships /app/dist/index.cjs with SHA-256 $actual"
+          status=0
+          for file in sync/observer.cjs sync/provision.cjs; do
+            pinned=$(grep -oE '[0-9a-f]{64}' "$file" | paste -sd ' ' - || true)
+            echo "$file pins ${pinned:-no SHA-256}"
+            if [[ "$pinned" != "$actual" ]]; then
+              echo "::error file=$file::$file pins LiveSync bundle SHA-256 ${pinned:-none}, but $image ships /app/dist/index.cjs with SHA-256 $actual. Change the image in compose.yaml and the hash in sync/observer.cjs and sync/provision.cjs together, after reviewing the private API calls against the new bundle."
+              status=1
+            fi
+          done
+          exit "$status"
+
+  ci:
+    if: always()
+    needs: [gateway, static, livesync-bundle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
