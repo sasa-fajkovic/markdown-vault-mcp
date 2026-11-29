@@ -200,7 +200,7 @@ git --git-dir=/srv/notes/history/vault.git log -- 'Projects/Garden/Plan.md'
 git --git-dir=/srv/notes/history/vault.git show 'COMMIT:Projects/Garden/Plan.md' > recovered-plan.md
 ```
 
-Each run commits visible changes to a local bare repository. A second run with identical files adds no commit. Hidden state and symlinks are excluded. Schedule it with your existing job runner at the recovery interval you need. The vault history contains private plaintext.
+Each run commits visible changes to a local bare repository. A second run with identical files adds no commit. Hidden state and symlinks are excluded. Schedule it with your existing job runner at the recovery interval you need. The vault history contains private plaintext. The history directory also keeps a plain copy of the visible vault files in `stage`, which roughly doubles their disk use and needs the same privacy as the history. You can delete `stage.*` directories left by interrupted runs of earlier versions of the script.
 
 For a full cold backup, stop the stack with `docker compose stop`. Back up the vault directory including hidden files, the pairing directory, `.env`, the history directory if enabled, and the Compose volumes for `couch`, `mirror-data` and `gateway-state`. Preserve file ownership and permissions. Store the backup privately on a second device, then run `docker compose up -d`. To restore, use the same Compose project name and configuration, restore these directories and volumes before startup, and rebuild with `docker compose up -d --build`. The observer recreates its socket. Keep your HTTPS routing configuration with your deployment records. External OIDC users also need their identity-provider registration.
 

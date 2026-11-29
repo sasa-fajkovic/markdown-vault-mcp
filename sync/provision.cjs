@@ -19,11 +19,33 @@ function library() {
     return lib.exports;
 }
 
-async function request(path, method, auth, body) {
-    const response = await fetch(local + path, { method, redirect: "error", headers: {
+async function send(path, method, auth, body) {
+    return fetch(local + path, { method, redirect: "error", headers: {
         authorization: "Basic " + Buffer.from(auth.join(":")).toString("base64"), "content-type": "application/json"
     }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(5000) });
-    return response.status;
+}
+
+async function request(path, method, auth, body) {
+    return (await send(path, method, auth, body)).status;
+}
+
+async function read(path, auth) {
+    const response = await send(path, "GET", auth);
+    return response.ok ? response.json() : null;
+}
+
+async function checkAdministrator(admin) {
+    const session = await send("/_session", "GET", admin);
+    if (session.status === 401) throw Error("CouchDB rejected the administrator login. Check COUCHDB_USER and COUCHDB_PASSWORD.");
+    if (!session.ok) throw Error("Could not check the CouchDB administrator login (HTTP " + session.status + ")");
+    if (!(await session.json()).userCtx?.roles?.includes("_admin")) throw Error("COUCHDB_USER is not a CouchDB server administrator");
+}
+
+async function unclaimed(db, admin) {
+    const [info, locals, security] = await Promise.all([db, db + "/_local_docs", db + "/_security"].map(path => read(path, admin)));
+    const untouched = group => !group?.names?.length && (group?.roles ?? []).every(role => role === "_admin");
+    return info?.doc_count === 0 && info.doc_del_count === 0 && String(info.update_seq).split("-")[0] === "0" &&
+        Array.isArray(locals?.rows) && !locals.rows.length && !!security && untouched(security.admins) && untouched(security.members);
 }
 
 function writeNew(path, value) {
@@ -35,6 +57,7 @@ async function provision(api, admin, remote) {
     const db = "/vault";
     const ownerPath = db + "/_local/vault_owner";
     const keysPath = join(dir, "keys.json");
+    await checkAdministrator(admin);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!fs.existsSync(keysPath)) {
         if (await request(db, "GET", admin) !== 404) throw Error("The vault database already exists without matching pairing keys");
@@ -43,10 +66,11 @@ async function provision(api, admin, remote) {
     }
     const keys = JSON.parse(fs.readFileSync(keysPath));
     const ownerId = ownerPath + "_" + keys.ownership;
-    if (await request(db, "GET", admin) === 404) {
-        if (await request(db, "PUT", admin) !== 201 || await request(ownerId, "PUT", admin, { owned: true }) !== 201)
-            throw Error("Could not initialize the vault database");
-    }
+    if (await request(db, "GET", admin) === 404 && await request(db, "PUT", admin) !== 201)
+        throw Error("Could not initialize the vault database");
+    if (await request(ownerId, "GET", admin) === 404 && await unclaimed(db, admin) &&
+        await request(ownerId, "PUT", admin, { owned: true }) !== 201)
+        throw Error("Could not mark the vault database as owned by the local pairing keys");
     if (await request(ownerId, "GET", admin) !== 200) throw Error("Existing vault does not match the local pairing keys");
     const names = Object.keys(keys.people).map(person => "vault_" + person);
     const security = { admins: { names: [], roles: ["_admin"] }, members: { names, roles: [] } };
