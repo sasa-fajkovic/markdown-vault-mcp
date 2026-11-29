@@ -104,11 +104,13 @@ services:
     pids_limit: 96
     environment:
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:?Set gateway HTTPS URL}
+      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-}
+      VAULT_OWNER: ${VAULT_OWNER:-}
       OIDC_PROVIDER: ${OIDC_PROVIDER:-discovery}
-      OIDC_ISSUER: ${OIDC_ISSUER:?Set HTTPS issuer}
-      OIDC_ID: ${OIDC_ID:?Set OIDC client ID}
-      OIDC_SECRET: ${OIDC_SECRET:?Set OIDC client secret}
-      OIDC_SUBJECT: ${OIDC_SUBJECT:?Set OIDC subject}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_ID: ${OIDC_ID:-}
+      OIDC_SECRET: ${OIDC_SECRET:-}
+      OIDC_SUBJECT: ${OIDC_SUBJECT:-}
       OAUTH_MIN_FREE_BYTES: ${OAUTH_MIN_FREE_BYTES:-134217728}
       OAUTH_MIN_FREE_INODES: ${OAUTH_MIN_FREE_INODES:-1024}
     ports:

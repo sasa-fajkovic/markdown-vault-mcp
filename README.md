@@ -22,7 +22,7 @@ For service boundaries, deployment checks and recovery, see [Rehearse a deployme
 
 ## Start a fresh vault
 
-You need Docker with Compose, an HTTPS route to the gateway (reverse proxy or tunnel), and an OpenID Connect provider that supports the authorization code flow, RS256 ID tokens and the `openid offline_access` scopes. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
+You need Docker with Compose, and an HTTPS route to the gateway (reverse proxy or tunnel). The gateway authenticates the owner, issues connector tokens and serves MCP in one container. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
 
 1. Copy the environment template and restrict access.
 
@@ -38,10 +38,8 @@ You need Docker with Compose, an HTTPS route to the gateway (reverse proxy or tu
 
    | Variable | Value |
    | --- | --- |
-   | `MCP_PUBLIC_URL` | Public HTTPS origin for the gateway, such as `https://notes.example.org`. Register its `/auth/callback` URL as the exact redirect in your identity provider. |
-   | `OIDC_ISSUER` | Issuer that signs the owner's ID token. The default provider reads its OpenID discovery document. For the Nextcloud OIDC Identity Provider app, set `OIDC_PROVIDER=nextcloud` and use the issuer origin. |
-   | `OIDC_ID`, `OIDC_SECRET` | Confidential OAuth client ID and secret issued by your provider. |
-   | `OIDC_SUBJECT` | The owner's exact `sub` claim for this OAuth client. Get it from your provider. |
+   | `MCP_PUBLIC_URL` | Public HTTPS origin of the gateway, for example `https://notes.example.org`. |
+   | `MCP_AUTH_MODE`, `VAULT_OWNER` | Leave the mode as `local`. Set the owner name you will enter on the connector sign-in page. |
    | `DEVICE_URL` | Private HTTPS origin your devices will use to reach CouchDB, including the port. Use the address printed by Tailscale Serve. |
    | `COUCHDB_USER`, `COUCHDB_PASSWORD` | Database administrator login. Generate a new password locally, for example with `openssl rand -hex 32`. |
    | `VAULT_DIR`, `PAIRING_DIR` | Local directories for vault files and private pairing materials. Defaults live under the ignored `local/` directory. |
@@ -53,15 +51,24 @@ You need Docker with Compose, an HTTPS route to the gateway (reverse proxy or tu
    ```sh
    docker compose --profile setup run --rm provision
    docker compose up -d --build
+   docker compose exec gateway python local_auth.py set-password owner
    docker compose ps
    docker compose logs --tail 25 mirror
    ```
+
+   Replace `owner` in the password command with your configured `VAULT_OWNER` and enter a unique password at the prompt.
 
    Provisioning creates one database, separate mirror and device logins, encrypted sync settings, and the device profile. Rerunning the command checks the existing membership and profile. Wait for the mirror to report `LiveSync active`. Run one gateway and one mirror per vault.
 
 5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
 
-6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in as the configured owner. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude and sign in on your own gateway with the owner name and password. Leave the connector client ID and secret blank for dynamic registration. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+
+## Manage connections
+
+Use `docker compose exec gateway python local_auth.py grants` to see each grant’s ID, owner, connector and creation time (Unix seconds). To disconnect a single authorization, run `docker compose exec gateway python local_auth.py revoke GRANT_ID`. Two sign-ins from the same client receive independent grants. At the connector, reconnect and sign in again for a new grant. Resetting an owner’s password with `set-password` invalidates all local grants for that owner.
+
+Existing OIDC installations can transition one client at a time. [Authentication modes and cutover](docs/oauth-storage.md)
 
 ## Agent permissions
 
@@ -119,7 +126,7 @@ git --git-dir=/srv/notes/history/vault.git show 'COMMIT:Projects/Garden/Plan.md'
 
 Each run commits visible changes to a local bare repository. A second run with identical files adds no commit. Hidden state and symlinks are excluded. Schedule it with your existing job runner at the recovery interval you need. The vault history contains private plaintext.
 
-For a full cold backup, stop the stack with `docker compose stop`. Back up the vault directory including hidden files, the pairing directory, `.env`, the history directory if enabled, and the Compose volumes for `couch`, `mirror-data` and `gateway-state`. Preserve file ownership and permissions. Store the backup privately on a second device, then run `docker compose up -d`. To restore, use the same Compose project name and configuration, restore these directories and volumes before startup, and rebuild with `docker compose up -d --build`. The observer recreates its socket. Keep your identity-provider registration and reverse-proxy configuration with your deployment records.
+For a full cold backup, stop the stack with `docker compose stop`. Back up the vault directory including hidden files, the pairing directory, `.env`, the history directory if enabled, and the Compose volumes for `couch`, `mirror-data` and `gateway-state`. Preserve file ownership and permissions. Store the backup privately on a second device, then run `docker compose up -d`. To restore, use the same Compose project name and configuration, restore these directories and volumes before startup, and rebuild with `docker compose up -d --build`. The observer recreates its socket. Keep your HTTPS routing configuration with your deployment records. External OIDC users also need their identity-provider registration.
 
 ## Test an installation
 

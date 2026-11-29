@@ -1,8 +1,11 @@
 import asyncio
+import base64
+import binascii
 import math
 import os
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlencode
 
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
@@ -18,12 +21,15 @@ ROUTES = {
     "/register": ({"POST"}, 12, 300),
     "/authorize": ({"GET", "HEAD", "POST"}, 30, 5),
     "/consent": ({"GET", "HEAD", "POST"}, 30, 5),
+    "/local-login": ({"GET", "POST"}, 16, 5),
+    "/revoke": ({"POST"}, 30, 2),
     "/token": ({"POST"}, 60, 1),
 }
 
 
 class OAuthLimits:
-    def __init__(self, app, state_dir, cull):
+    def __init__(self, app, state_dir, cull, resource=None):
+        self.resource = resource
         self.app = app
         self.state_dir = state_dir
         self.cull = cull
@@ -102,6 +108,27 @@ class OAuthLimits:
         except TimeoutError:
             return await reject(scope, receive, send, 408, "OAuth body timed out")
 
+        if self.resource and scope["method"] == "POST" and path in {"/token", "/revoke", "/local-login"}:
+            media_type = Headers(scope=scope).get("content-type", "").split(";", 1)[0].strip().lower()
+            if media_type != "application/x-www-form-urlencoded":
+                return await reject(scope, receive, send, 415, "Use application/x-www-form-urlencoded")
+        if self.resource and path in {"/token", "/revoke"}:
+            form = parse_qs(bytes(body).decode("latin1"), keep_blank_values=True)
+            if "resource" in form and form["resource"] != [self.resource]:
+                return await reject(scope, receive, send, 400, "invalid_target")
+            authorization = Headers(scope=scope).get("authorization", "")
+            if authorization.startswith("Basic "):
+                if "client_secret" in form:
+                    return await reject(scope, receive, send, 400, "Multiple client authentication methods")
+                if "client_id" not in form:
+                    try:
+                        decoded = base64.b64decode(authorization[6:], validate=True).decode()
+                        client_id, _ = decoded.split(":", 1)
+                    except (ValueError, UnicodeDecodeError, binascii.Error):
+                        return await reject(scope, receive, send, 401, "Invalid client authentication")
+                    body.extend(b"&" + urlencode({"client_id": unquote(client_id)}).encode())
+            if path == "/revoke" and "client_secret" not in form:
+                body.extend(b"&client_secret=")
         replay = {"type": "http.request", "body": bytes(body)}
 
         async def receive_body():

@@ -15,6 +15,7 @@ from starlette.middleware import Middleware
 import conflicts
 import files
 import log_entries
+from local_auth import LocalAuth
 from oauth_limits import OAuthLimits, REGISTRATION_TTL_SECONDS
 import policy
 import sections
@@ -26,9 +27,9 @@ CALLBACK_AGENTS = {
 }
 
 
-ISSUER = os.environ["OIDC_ISSUER"].rstrip("/")
+ISSUER = os.getenv("OIDC_ISSUER", "").rstrip("/")
 PUBLIC_URL = os.environ["MCP_PUBLIC_URL"].rstrip("/")
-if not all(url.startswith("https://") for url in (PUBLIC_URL, ISSUER)):
+if not PUBLIC_URL.startswith("https://") or (ISSUER and not ISSUER.startswith("https://")):
     raise ValueError("Configure HTTPS origins for the issuer and the MCP gateway")
 DISCOVERY = ISSUER + "/.well-known/openid-configuration"
 
@@ -70,26 +71,36 @@ class VaultAuth(OIDCProxy):
         })
 
 
-auth = VaultAuth(
-    config_url=DISCOVERY,
-    client_id=os.environ["OIDC_ID"],
-    client_secret=os.environ["OIDC_SECRET"],
-    base_url=PUBLIC_URL,
-    redirect_path="/auth/callback",
-    verify_id_token=True,
-    algorithm="RS256",
-    required_scopes=["openid"],
-    valid_scopes=["openid", "offline_access"],
-    extra_authorize_params={
-        "scope": "openid offline_access",
-    },
-    forward_resource=False,
-    client_registration_ttl_seconds=REGISTRATION_TTL_SECONDS,
-    enable_cimd=False,
-    allowed_client_redirect_uris=list(CALLBACK_AGENTS),
-)
+def external_auth():
+    return VaultAuth(
+        config_url=DISCOVERY,
+        client_id=os.environ["OIDC_ID"],
+        client_secret=os.environ["OIDC_SECRET"],
+        base_url=PUBLIC_URL,
+        redirect_path="/auth/callback",
+        verify_id_token=True,
+        algorithm="RS256",
+        required_scopes=["openid"],
+        valid_scopes=["openid", "offline_access"],
+        extra_authorize_params={
+            "scope": "openid offline_access",
+        },
+        forward_resource=False,
+        client_registration_ttl_seconds=REGISTRATION_TTL_SECONDS,
+        enable_cimd=False,
+        allowed_client_redirect_uris=list(CALLBACK_AGENTS),
+    )
+
+
+mode = policy.AUTH_MODE
+if mode not in {"local", "oidc", "migration"}:
+    raise ValueError("Use local, oidc or migration for MCP_AUTH_MODE")
+external = external_auth() if mode in {"oidc", "migration"} else None
+auth = external if mode == "oidc" else LocalAuth(
+    PUBLIC_URL, settings.home, [policy.OWNER], CALLBACK_AGENTS, "notes_client", legacy=external)
 HTTP_MIDDLEWARE = [
-    Middleware(OAuthLimits, state_dir=settings.home, cull=lambda: auth._maybe_cull_expired_state()),
+    Middleware(OAuthLimits, state_dir=settings.home, cull=auth._maybe_cull_expired_state if mode == "oidc" else auth.cull,
+               resource=None if mode == "oidc" else auth.resource),
 ]
 mcp = FastMCP(
     "Notes & Docs",

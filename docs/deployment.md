@@ -9,7 +9,7 @@ Use one Compose project per owner. Clone the repository, check out the revision 
 | CouchDB and the one-shot provisioner | Compose | The default host listener is loopback on port 15984. Give devices a private HTTPS address reachable from their network. |
 | LiveSync mirror and conflict observer | Compose | The mirror maintains plain files in the vault bind mount. The observer reads encrypted revisions and answers the gateway through a private Unix socket. |
 | MCP gateway | Compose, built from source | Host loopback port 18080 by default. Forward the entire public HTTPS origin, including OAuth discovery and callback paths. Agents connect at `/mcp`. |
-| Identity provider and HTTPS routing | Operator | Register the exact gateway callback and owner's subject, and configure private sync access before pairing devices. |
+| HTTPS routes | Operator | Give devices private sync access and the gateway a public origin. The gateway handles owner sign-in by default. |
 | History and backup | Operator | A Git capture script is included. Schedule it, select an independent backup destination and exercise recovery. |
 
 An existing reverse proxy or tunnel can serve the gateway. For Cloudflare Tunnel, create a published hostname for the whole gateway origin. A tunnel process on the Docker host can reach `http://127.0.0.1:18080`. A sidecar on the gateway's Compose network would use `http://gateway:8080`. Configure the tunnel and DNS in your own account and store its credentials privately. Keep the device sync endpoint off the public route. [Cloudflare Tunnel setup](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
@@ -20,7 +20,7 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 
 ## Verify a fresh installation
 
-1. Use new empty directories and a unique Compose project name for a rehearsal. On a host already running a vault, choose unused `MCP_BIND_PORT` and `SYNC_BIND_PORT` in the rehearsal environment, and give the test its own routes and identity registration. Run all Compose commands with the same project name.
+1. Use new empty directories and a unique Compose project name for a rehearsal. On a host already running a vault, choose unused `MCP_BIND_PORT` and `SYNC_BIND_PORT` in the rehearsal environment, and give the test its own routes and owner credentials. Run all Compose commands with the same project name.
 2. Complete provisioning and start the stack. Run `docker compose ps`, check that CouchDB is healthy and the mirror logs contain `LiveSync active`. Run the [disposable smoke check](../README.md#test-an-installation). It checks for 18 registered tools and reports whether file operations, permissions and replication passed. Synthetic files remain in the test vault.
 3. On a new device, join an empty local vault using the generated setup URI and its wrapping passphrase. On a rootful Linux Docker host, use `sudo` to read the root-owned `device.uri` and `device.passphrase` files from the private pairing directory. Keep both files at mode 0600. Keep the app open for initial replication. Create a Markdown note and attach a small image beside it. Check that both paths and their bytes arrive in the server folder.
 4. Sign in from each intended hosted agent and [grant the operations](../README.md#agent-permissions) you want to test. Have the agent read the note and replace one section. Confirm the change on the device. Take the device offline, edit, reconnect and confirm the agent can read the new line. Run a delete and restore on a disposable file if those operations will be enabled.
@@ -45,13 +45,13 @@ Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, a
 
 ### Gateway merge checks
 
-Run both tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve.
+Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve.
 
 ```sh
 (
   set -e
   gateway_image=$(docker build -q gateway)
-  for test in oauth_ingress write_safety; do
+  for test in local_oauth oauth_ingress write_safety; do
     docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
   done

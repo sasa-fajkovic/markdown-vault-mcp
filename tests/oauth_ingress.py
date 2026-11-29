@@ -8,13 +8,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import AsyncMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from httpx2 import ASGITransport, AsyncClient
 
 
 async def test_oauth(server):
+    from fastmcp.server.auth import AccessToken
+    from local_auth import LocalAuth
     from oauth_limits import OAuthLimits, REGISTRATION_TTL_SECONDS
 
     app = server.mcp.http_app(middleware=server.HTTP_MIDDLEWARE, stateless_http=True)
@@ -94,6 +96,16 @@ async def test_oauth(server):
         assert response.json()["token_type"].lower() == "bearer"
         _, ttl = await store.ttl(key=client_id, collection="mcp-oauth-proxy-clients")
         assert REGISTRATION_TTL_SECONDS - 10 < ttl <= REGISTRATION_TTL_SECONDS
+
+        legacy = server.external_auth()
+        transition = LocalAuth(str(auth.base_url), auth_home, ["fixture-subject"], server.CALLBACK_AGENTS, "notes_client", legacy)
+        transition.get_routes("/mcp")
+        assert (await transition.get_client(client_id)).client_id == client_id
+        verified = AccessToken(token="fixture-access", client_id=client_id, scopes=["openid"], claims={"sub":"fixture-subject"})
+        with patch.object(legacy, "_get_verification_token", return_value="fixture-access"), patch.object(
+                legacy._token_validator, "verify_token", new=AsyncMock(return_value=verified)):
+            migrated = await transition.load_access_token(response.json()["access_token"])
+        assert migrated and migrated.claims["notes_client"] == "chatgpt"
 
         recreated = server.mcp.http_app(middleware=server.HTTP_MIDDLEWARE, stateless_http=True)
         async with AsyncClient(transport=ASGITransport(recreated), base_url=str(auth.base_url)) as fresh:

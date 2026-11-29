@@ -1,0 +1,322 @@
+import argparse
+import getpass
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+import sys
+import time
+from contextlib import closing, contextmanager
+from html import escape
+from pathlib import Path
+from urllib.parse import urlencode
+
+from fastmcp.server.auth import AccessToken, OAuthProvider
+from mcp.server.auth.provider import (
+    AuthorizationCode, AuthorizationParams, AuthorizeError, RefreshToken, RegistrationError,
+    TokenError, construct_redirect_uri,
+)
+from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.routing import Route
+
+from oauth_limits import REGISTRATION_TTL_SECONDS
+
+ACCESS_SECONDS = 3600
+REFRESH_SECONDS = 30 * 86400
+SCOPES = ["openid", "offline_access"]
+HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+           "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+           "X-Content-Type-Options": "nosniff"}
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def password_hash(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64*1024*1024)
+
+
+class LocalAuth(OAuthProvider):
+    def __init__(self, origin, directory, subjects, callbacks, claim_key, legacy=None):
+        super().__init__(base_url=origin, required_scopes=["openid"],
+                         client_registration_options=ClientRegistrationOptions(
+                             enabled=True, default_scopes=SCOPES, valid_scopes=SCOPES),
+                         revocation_options=RevocationOptions(enabled=True))
+        self.origin = origin.rstrip("/")
+        self.resource = self.origin + "/mcp"
+        self.subjects = set(subjects)
+        self.callbacks = callbacks
+        self.claim_key = claim_key
+        self.legacy = legacy
+        directory = Path(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = directory / "local-oauth.sqlite"
+        os.close(os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        with self.db() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER);
+                CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY, salt BLOB, verifier BLOB);
+                CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, client TEXT, params TEXT,
+                    expires INTEGER, browser TEXT);
+                CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, client TEXT, subject TEXT,
+                    agent TEXT, scopes TEXT, created INTEGER);
+                CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, kind TEXT, grant_id TEXT
+                    REFERENCES grants(id) ON DELETE CASCADE, expires INTEGER, details TEXT);
+                CREATE INDEX IF NOT EXISTS tokens_by_grant ON tokens(grant_id);
+                CREATE INDEX IF NOT EXISTS clients_by_expiry ON clients(expires);
+            """)
+
+    @contextmanager
+    def db(self, *, write=True):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def cull(self):
+        now = int(time.time())
+        with self.db() as db:
+            db.execute("DELETE FROM pending WHERE expires<=?", (now,))
+            db.execute("DELETE FROM tokens WHERE expires<=?", (now,))
+            db.execute("DELETE FROM grants WHERE NOT EXISTS (SELECT 1 FROM tokens WHERE grant_id=grants.id AND kind!='used')")
+            db.execute("DELETE FROM clients WHERE expires<=? AND id NOT IN (SELECT client FROM grants)", (now,))
+        if self.legacy:
+            self.legacy._maybe_cull_expired_state()
+
+    async def get_client(self, client_id):
+        with self.db(write=False) as db:
+            row = db.execute("SELECT record FROM clients WHERE id=? AND (expires>? OR id IN (SELECT client FROM grants))",
+                             (client_id, time.time())).fetchone()
+        if row:
+            return OAuthClientInformationFull.model_validate_json(row[0])
+        if self.legacy:
+            return await self.legacy.get_client(client_id)
+        return None
+
+    def agent(self, client):
+        redirects = client.redirect_uris or []
+        if len(redirects) != 1 or str(redirects[0]) not in self.callbacks:
+            raise RegistrationError("invalid_redirect_uri", "Use one configured connector callback")
+        return self.callbacks[str(redirects[0])]
+
+    async def register_client(self, client_info):
+        self.agent(client_info)
+        with self.db() as db:
+            db.execute("INSERT INTO clients VALUES (?,?,?)", (
+                client_info.client_id, client_info.model_dump_json(), int(time.time()) + REGISTRATION_TTL_SECONDS))
+
+    async def authorize(self, client, params):
+        if params.resource and params.resource != self.resource:
+            raise AuthorizeError("invalid_target", "Unknown MCP resource")
+        self.agent(client)
+        if str(params.redirect_uri) not in self.callbacks or not params.code_challenge:
+            raise AuthorizeError("invalid_request", "A configured callback and PKCE are required")
+        txn = secrets.token_urlsafe(32)
+        now = int(time.time())
+        with self.db() as db:
+            db.execute("INSERT OR IGNORE INTO clients VALUES (?,?,?)",
+                       (client.client_id, client.model_dump_json(), now + REGISTRATION_TTL_SECONDS))
+            db.execute("INSERT INTO pending(id,client,params,expires) VALUES (?,?,?,?)",
+                       (digest(txn), client.client_id, params.model_dump_json(), now + 600))
+        return self.origin + "/local-login?" + urlencode({"request": txn})
+
+    def set_mcp_path(self, mcp_path):
+        super().set_mcp_path(mcp_path)
+        if self.legacy:
+            self.legacy.set_mcp_path(mcp_path)
+
+    def get_routes(self, mcp_path=None):
+        return [*super().get_routes(mcp_path), Route("/local-login", self.login, methods=["GET", "POST"])]
+
+    async def login(self, request):
+        form = await request.form() if request.method == "POST" else {}
+        return await run_in_threadpool(self.login_form, request, form)
+
+    def login_form(self, request, form):
+        txn = request.query_params.get("request", "")
+        key = digest(txn)
+        cookie = "__Host-notes-" + key[:16]
+        browser = request.cookies.get(cookie, "")
+        now = int(time.time())
+        with self.db() as db:
+            row = db.execute("SELECT * FROM pending WHERE id=? AND expires>?", (key, now)).fetchone()
+            if not row:
+                return HTMLResponse("Request expired. Connect again.", 400, HEADERS)
+            params = AuthorizationParams.model_validate_json(row["params"])
+            agent = self.callbacks[str(params.redirect_uri)]
+            if request.method == "GET":
+                if row["browser"] is None:
+                    browser = secrets.token_urlsafe(32)
+                    db.execute("UPDATE pending SET browser=? WHERE id=?",
+                               (digest(browser), key))
+                elif not hmac.compare_digest(row["browser"], digest(browser)):
+                    return HTMLResponse("Open the original browser session.", 403, HEADERS)
+                html = (f"<title>Connect Notes &amp; Docs</title><h1>Connect {escape(agent)} to Notes &amp; Docs</h1>"
+                        "<p>This connector will have the tool permissions configured for your account.</p>"
+                        "<form method=post><label>Owner <input name=owner autocomplete=username></label> "
+                        "<label>Password <input name=password type=password autocomplete=current-password></label>"
+                        f"<input type=hidden name=csrf value='{escape(browser)}'> "
+                        "<button name=action value=approve>Connect</button> <button name=action value=deny>Cancel</button></form>"
+                        )
+                headers = {**HEADERS, "Content-Security-Policy": (
+                    "default-src 'none'; frame-ancestors 'none'; form-action 'self' " + str(params.redirect_uri))}
+                response = HTMLResponse(html, headers=headers)
+                response.set_cookie(cookie, browser, secure=True, httponly=True, samesite="lax", path="/", max_age=600)
+                return response
+            if (not browser or not row["browser"] or not hmac.compare_digest(row["browser"], digest(browser))
+                    or not hmac.compare_digest(digest(str(form.get("csrf", ""))), row["browser"])):
+                return HTMLResponse("Browser verification failed.", 403, HEADERS)
+            if form.get("action") == "deny":
+                query = {"error": "access_denied"}
+            elif form.get("action") == "approve":
+                owner = str(form.get("owner", ""))
+                stored = db.execute("SELECT salt,verifier FROM owners WHERE id=?", (owner,)).fetchone()
+                verifier = password_hash(str(form.get("password", "")), stored["salt"] if stored else bytes(16))
+                if not stored or not hmac.compare_digest(stored["verifier"], verifier):
+                    return HTMLResponse("Sign-in failed. Return to the form to try again.", 403, HEADERS)
+                if owner not in self.subjects:
+                    return HTMLResponse("Owner unavailable.", 403, HEADERS)
+                gid, code = secrets.token_hex(16), secrets.token_urlsafe(32)
+                db.execute("INSERT INTO grants VALUES (?,?,?,?,?,?)", (gid, row["client"], owner, agent,
+                           " ".join(params.scopes or ["openid"]), now))
+                db.execute("INSERT INTO tokens VALUES (?,?,?,?,?)",
+                           (digest(code), "code", gid, now + 120, params.model_dump_json()))
+                query = {"code": code}
+            else:
+                return HTMLResponse("Choose Connect or Cancel.", 400, HEADERS)
+            db.execute("DELETE FROM pending WHERE id=?", (key,))
+        response = RedirectResponse(construct_redirect_uri(str(params.redirect_uri), state=params.state, iss=str(self.issuer_url), **query),
+                                    status_code=303, headers=HEADERS)
+        response.delete_cookie(cookie, path="/", secure=True, httponly=True, samesite="lax")
+        return response
+
+    def lookup(self, db, token, kind, client_id=None):
+        row = db.execute("""SELECT g.*,t.expires,t.details FROM tokens t JOIN grants g ON g.id=t.grant_id
+                         WHERE t.hash=? AND t.kind=? AND t.expires>?""", (digest(token), kind, time.time())).fetchone()
+        if row and row["subject"] in self.subjects and (client_id is None or row["client"] == client_id):
+            return row
+        return None
+
+    def revoke_replayed(self, db, token, kind, client_id):
+        used = self.lookup(db, token, kind, client_id)
+        if used:
+            db.execute("DELETE FROM grants WHERE id=?", (used["id"],))
+
+    async def load_authorization_code(self, client, authorization_code):
+        with self.db(write=False) as db:
+            row = self.lookup(db, authorization_code, "code", client.client_id)
+        if not row:
+            with self.db() as db:
+                self.revoke_replayed(db, authorization_code, "used-code", client.client_id)
+            return None
+        params = AuthorizationParams.model_validate_json(row["details"])
+        return AuthorizationCode(code=authorization_code, scopes=row["scopes"].split(),
+                                 client_id=row["client"], expires_at=row["expires"], subject=row["subject"],
+                                 resource=self.resource, redirect_uri=params.redirect_uri,
+                                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+                                 code_challenge=params.code_challenge)
+
+    def issue(self, db, row, scopes):
+        now = int(time.time())
+        access, refresh = ("notes_" + secrets.token_urlsafe(32) for _ in range(2))
+        scope = " ".join(scopes)
+        db.executemany("INSERT INTO tokens VALUES (?,?,?,?,?)", [
+            (digest(access), "access", row["id"], now + ACCESS_SECONDS, scope),
+            (digest(refresh), "refresh", row["id"], now + REFRESH_SECONDS, scope)])
+        db.execute("UPDATE clients SET expires=? WHERE id=?", (now + REGISTRATION_TTL_SECONDS, row["client"]))
+        return OAuthToken(access_token=access, refresh_token=refresh, expires_in=ACCESS_SECONDS, scope=scope)
+
+    async def exchange_authorization_code(self, client, authorization_code):
+        with self.db() as db:
+            row = self.lookup(db, authorization_code.code, "code", client.client_id)
+            if row:
+                db.execute("UPDATE tokens SET kind='used-code' WHERE hash=?", (digest(authorization_code.code),))
+                return self.issue(db, row, row["scopes"].split())
+            self.revoke_replayed(db, authorization_code.code, "used-code", client.client_id)
+        raise TokenError("invalid_grant", "Authorization code expired or consumed")
+
+    async def load_refresh_token(self, client, refresh_token):
+        if not refresh_token.startswith("notes_") and self.legacy:
+            return await self.legacy.load_refresh_token(client, refresh_token)
+        with self.db() as db:
+            row = self.lookup(db, refresh_token, "refresh", client.client_id)
+            if row:
+                return RefreshToken(token=refresh_token, client_id=row["client"], scopes=row["details"].split(),
+                                    expires_at=row["expires"], resource=self.resource, subject=row["subject"])
+            self.revoke_replayed(db, refresh_token, "used", client.client_id)
+        return None
+
+    async def exchange_refresh_token(self, client, refresh_token, scopes):
+        if not refresh_token.token.startswith("notes_") and self.legacy:
+            return await self.legacy.exchange_refresh_token(client, refresh_token, scopes)
+        with self.db() as db:
+            row = self.lookup(db, refresh_token.token, "refresh", client.client_id)
+            if row and set(scopes) <= set(row["details"].split()):
+                db.execute("UPDATE tokens SET kind='used' WHERE hash=?", (digest(refresh_token.token),))
+                return self.issue(db, row, scopes)
+            self.revoke_replayed(db, refresh_token.token, "used", client.client_id)
+        raise TokenError("invalid_grant", "Refresh unavailable")
+
+    async def load_access_token(self, token):
+        if not token.startswith("notes_") and self.legacy:
+            return await self.legacy.load_access_token(token)
+        with self.db(write=False) as db:
+            row = self.lookup(db, token, "access")
+        if row:
+            return AccessToken(token=token, client_id=row["client"], scopes=row["details"].split(),
+                               expires_at=row["expires"], resource=self.resource, subject=row["subject"],
+                               claims={"sub": row["subject"], self.claim_key: row["agent"]})
+        return None
+
+    async def revoke_token(self, token):
+        if not token.token.startswith("notes_") and self.legacy:
+            return await self.legacy.revoke_token(token)
+        with self.db() as db:
+            db.execute("DELETE FROM grants WHERE id IN (SELECT grant_id FROM tokens WHERE hash=?)",
+                       (digest(token.token),))
+
+    def manage(self, args):
+        if args.action == "set-password" and args.owner not in self.subjects:
+            raise SystemExit("Unknown configured owner")
+        if args.action == "set-password":
+            if getattr(args, "password_stdin", False):
+                password = sys.stdin.readline().rstrip("\n")
+            else:
+                password = getpass.getpass("New password (16+ characters): ")
+                if password != getpass.getpass("Repeat password: "):
+                    raise SystemExit("Passwords must match")
+            if len(password) < 16:
+                raise SystemExit("Passwords must match and contain at least 16 characters")
+            salt = secrets.token_bytes(16)
+            verifier = password_hash(password, salt)
+        with self.db(write=args.action != "grants") as db:
+            if args.action == "grants":
+                for row in db.execute("SELECT id,subject,agent,created FROM grants ORDER BY created"):
+                    print(*row)
+            elif args.action == "revoke":
+                if not db.execute("DELETE FROM grants WHERE id=?", (args.value,)).rowcount:
+                    raise SystemExit("Unknown grant")
+            elif args.action == "set-password":
+                db.execute("INSERT OR REPLACE INTO owners VALUES (?,?,?)", (args.owner, salt, verifier))
+                db.execute("DELETE FROM grants WHERE subject=?", (args.owner,))
+
+
+if __name__ == "__main__":
+    import server
+
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("grants")
+    commands.add_parser("revoke").add_argument("value")
+    change_password = commands.add_parser("set-password")
+    change_password.add_argument("owner")
+    change_password.add_argument("--password-stdin", action="store_true")
+    if not hasattr(server.auth, "manage"):
+        parser.exit(1, "The gateway is configured for external OIDC.\n")
+    server.auth.manage(parser.parse_args())
