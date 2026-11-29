@@ -35,7 +35,12 @@ HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
            "X-Content-Type-Options": "nosniff"}
 MAX_CLIENT_NAME_CHARS = 64
 MAX_STACKED_MARKS = 2
+CLOCK_SKEW_SECONDS = 60
 NOT_PROVIDED = "not provided"
+DROPPED_CATEGORIES = {"Cf", "Cn", "Co", "Cs"}
+BLANK_CHARACTERS = frozenset(map(chr, (
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164, *range(0xFE00, 0xFE10), 0xFFA0,
+    *range(0xE0100, 0xE01F0))))
 AGE_UNITS = (("day", 86400), ("hour", 3600), ("minute", 60), ("second", 1))
 
 
@@ -76,19 +81,19 @@ def plain_client_name(value):
     kept, stacked = [], 0
     for char in unicodedata.normalize("NFC", value):
         category = unicodedata.category(char)
-        if category == "Cf":
+        if category in DROPPED_CATEGORIES or char in BLANK_CHARACTERS:
             continue
         stacked = stacked + 1 if category in {"Mn", "Me"} else 0
         if stacked <= MAX_STACKED_MARKS:
             kept.append(" " if category in {"Cc", "Zl", "Zp"} else char)
-    name = " ".join("".join(kept).split())
+    name = " ".join("".join(kept).split()).replace('"', "'")
     if len(name) > MAX_CLIENT_NAME_CHARS:
         return name[:MAX_CLIENT_NAME_CHARS - 1].rstrip() + "…"
     return name
 
 
 def registered(issued, now):
-    if type(issued) is not int:
+    if type(issued) is not int or not 0 <= issued <= now + CLOCK_SKEW_SECONDS:
         return NOT_PROVIDED
     return f"{timestamp(issued)}, {age(max(0, now - issued))}"
 
@@ -96,7 +101,7 @@ def registered(issued, now):
 def client_identity(record, now):
     details = json.loads(record) if record else {}
     name = plain_client_name(details.get("client_name"))
-    shown = f"<code>{escape(name)}</code>" if name else NOT_PROVIDED
+    shown = f'<code>"<bdi>{escape(name)}</bdi>"</code>' if name else NOT_PROVIDED
     return (f"Self-reported client name (not verified): {shown}<br>"
             f"Client registered: {registered(details.get('client_id_issued_at'), now)}")
 

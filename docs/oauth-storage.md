@@ -31,7 +31,7 @@ The public gateway in this diagram is reached through your HTTPS proxy. The owne
 
 ### Before you approve
 
-Approve only a request you started yourself just now. Besides the kind of agent, the approval page shows the name the client gave when it registered, and when it registered, in UTC and as an age. Anyone who registers a client chooses its name, so the page labels it self-reported and the gateway does not verify it. A newly added connector normally registers moments before its page opens, while a reconnect can reuse an earlier registration. Choose **Cancel** if you did not start the request, if it names a different agent, or if a connector you just added shows an older registration or a name you do not expect. The page cannot show which ChatGPT or Claude account started the request. **Connections** shows the same name and registration time for each connection.
+Approve only a request you started yourself just now. Besides the kind of agent, the approval page shows the name the client gave when it registered, in quotes, and when it registered, in UTC and as an age. Anyone who registers a client chooses its name, so the page labels it self-reported and the gateway does not verify it. A request started from someone else's ChatGPT or Claude account shows the same name and a fresh registration time, so these lines cannot prove a request is yours. Choose **Cancel** if you did not start the request, if it names a different agent, or if the name or registration time is not what you expect. The page cannot show which ChatGPT or Claude account started the request. **Connections** shows the same name and registration time for each connection.
 
 ### Token lifetime and revocation
 

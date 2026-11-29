@@ -48,7 +48,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Security
 
-- The Connect approval page shows the name the client registered with, labelled self-reported, escaped, cleared of control and text-direction characters and cut to 64 characters, and when the client registered, so a request the owner did not start is easier to spot. **Connections** shows the same for each connection.
+- The Connect approval page shows the name the client registered with, quoted and labelled self-reported, and when the client registered, in UTC and as an age. The name is escaped, cleared of control, text-direction and invisible characters and cut to 64 characters. A missing or implausible value shows "not provided". **Connections** shows the same for each connection.
 - A `/token` request draws on its own client's budget only with a token or code issued to that client, so junk requests no longer delay a connected client.
 - Five wrong passwords end a sign-in page. After three failures the gateway waits 1 to 60 seconds before the next password check.
 - A browser that has signed in before keeps its own failure count and sign-in budget through a signed known-device cookie.

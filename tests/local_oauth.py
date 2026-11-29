@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import tempfile
 import threading
+import time
 import unicodedata
 from argparse import Namespace
 from contextlib import closing
@@ -248,6 +249,11 @@ async def exercise(directory):
 
     async def check_client_identity(uri):
         unknown = "<p>Self-reported client name (not verified): not provided<br>Client registered: not provided</p>"
+        blank = {chr(code) for code in (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164,
+                                        *range(0xFE00, 0xFE10), 0xFFA0, *range(0xE0100, 0xE01F0))}
+
+        def quoted(shown):
+            return f'<code>"<bdi>{shown}</bdi>"</code>'
 
         async def approval_page(client, before_open=lambda: None):
             start = await browser.get("/authorize", params={
@@ -257,31 +263,47 @@ async def exercise(directory):
             page = await owner_browser.get(start.headers["location"])
             assert page.status_code == 200, page.text
             assert "<button name=action value=approve>Connect</button>" in page.text
-            assert not [char for char in page.text if unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"}], page.text
+            assert not [char for char in page.text if char in blank or unicodedata.category(char) in {
+                "Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"}], ascii(page.text)
             return page
 
         markup = "<b>Verified by the gateway</b><script>alert(1)</script>"
         escaped_markup = "&lt;b&gt;Verified by the gateway&lt;/b&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+        gateway_line = "Client registered: 2026-11-29 12:00:00 UTC, 5 seconds ago"
+        filler, stroke, ellipsis = "\N{HANGUL FILLER}", "\N{COMBINING LONG STROKE OVERLAY}", "\N{HORIZONTAL ELLIPSIS}"
         named = {
             "Claude": "Claude",
             markup: escaped_markup,
-            "Claude\" title='x' onclick=\"y": "Claude&quot; title=&#x27;x&#x27; onclick=&quot;y",
-            "ChatGPT\r\n\nVerified by the gateway \tApprove": "ChatGPT Verified by the gateway Approve",
-            "Claude ‮yfirev‬⁦‏​\x00\x1b[0m": "Claude yfirev [0m",
-            "A" * 5000: "A" * 63 + "…",
-            "Z" + "̶​" * 40 + "ed": "Z̶̶ed",
-            "Café": "Café",
+            "Claude\" title='x' onclick=\"y": "Claude&#x27; title=&#x27;x&#x27; onclick=&#x27;y",
+            "not provided": "not provided",
+            gateway_line: gateway_line,
+            "ChatGPT\r\n\nVerified by the gateway\N{LINE SEPARATOR}\tApprove": "ChatGPT Verified by the gateway Approve",
+            ("Claude \N{RIGHT-TO-LEFT OVERRIDE}yfirev\N{POP DIRECTIONAL FORMATTING}\N{LEFT-TO-RIGHT ISOLATE}"
+             "\N{RIGHT-TO-LEFT MARK}\N{ZERO WIDTH SPACE}\x00\x1b[0m"): "Claude yfirev [0m",
+            "A" * 5000: "A" * 63 + ellipsis,
+            "\N{FORKING}" * 100: "\N{NONFORKING}\N{COMBINING LONG SOLIDUS OVERLAY}" * 31 + "\N{NONFORKING}" + ellipsis,
+            "Z" + (stroke + "\N{ZERO WIDTH SPACE}") * 40 + "ed": "Z" + stroke * 2 + "ed",
+            "Z" + (filler + stroke) * 40 + "ed": "Z" + stroke * 2 + "ed",
+            "Claude" + filler * 40 + "evil": "Claudeevil",
+            ("Cl\U00002065\U000e0002aude\N{VARIATION SELECTOR-16}\N{VARIATION SELECTOR-17}\N{COMBINING GRAPHEME JOINER}"
+             "\N{BRAILLE PATTERN BLANK}\N{KHMER VOWEL INHERENT AQ}\N{MONGOLIAN FREE VARIATION SELECTOR ONE}"): "Claude",
+            "Cafe\N{COMBINING ACUTE ACCENT}": "Caf\N{LATIN SMALL LETTER E WITH ACUTE}",
         }
         for name, shown in named.items():
             client = (await register(uri, client_name=name)).json()["client_id"]
             page = await approval_page(client)
-            assert re.search(re.escape("<p>" + identity_text(client, f"<code>{shown}</code>")) + r"\d+ seconds? ago</p>",
-                             page.text), page.text
+            assert re.search(re.escape("<p>" + identity_text(client, quoted(shown))) + r"\d+ seconds? ago</p>",
+                             page.text), ascii(page.text)
             assert page.text.count("<code>") == 1 and "<b>" not in page.text and "<script" not in page.text, page.text
-        for name in ("", "‮\n\t ​", None):
+            assert "(not verified): not provided" not in page.text, page.text
+        invisible = ("", "\N{RIGHT-TO-LEFT OVERRIDE}\n\t \N{ZERO WIDTH SPACE}", None, filler * 5, "\U000e0080" * 30,
+                     "\N{BRAILLE PATTERN BLANK}" * 10,
+                     "\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}\N{HALFWIDTH HANGUL FILLER}",
+                     "".join(sorted(blank)) + "\U0000f8ff")
+        for name in invisible:
             client = (await register(uri, client_name=name)).json()["client_id"]
             page = await approval_page(client)
-            assert identity_text(client, "not provided") in page.text and "<code>" not in page.text, page.text
+            assert identity_text(client, "not provided") in page.text and "<code>" not in page.text, ascii(page.text)
 
         undated = (await register(uri, client_name="Claude")).json()["client_id"]
         with auth.db() as db:
@@ -300,11 +322,20 @@ async def exercise(directory):
 
         hostile = (await register(uri, client_name=markup)).json()["client_id"]
         auth.backoff = SignInBackoff()
-        await connect(hostile, uri, shown_name=f"<code>{escaped_markup}</code>")
+        await connect(hostile, uri, shown_name=quoted(escaped_markup))
         assert (await dashboard_sign_in(owner_browser, password)).status_code == 303
         panel = await owner_browser.get("/")
-        assert identity_text(hostile, f"<code>{escaped_markup}</code>") in panel.text, panel.text
+        assert identity_text(hostile, quoted(escaped_markup)) in panel.text, panel.text
         assert "<b>" not in panel.text and "<script" not in panel.text
+        for issued in (-10**12, 253402300800, 10**20, int(time.time()) + 3600):
+            with auth.db() as db:
+                record = json.loads(db.execute("SELECT record FROM clients WHERE id=?", (hostile,)).fetchone()[0])
+                record["client_id_issued_at"] = issued
+                db.execute("UPDATE clients SET record=? WHERE id=?", (json.dumps(record), hostile))
+            line = f"{quoted(escaped_markup)}<br>Client registered: not provided</p>"
+            assert line in (await approval_page(hostile)).text, issued
+            panel = await owner_browser.get("/")
+            assert panel.status_code == 200 and line in panel.text, (issued, panel.text)
         set_password()
 
     def hidden(page, name):
