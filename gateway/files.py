@@ -348,10 +348,11 @@ def scan(query=None, offset=0, limit=100):
 
 
 def move(path, destination, expected):
-    with parent(path) as (source_fd, name), parent(destination, create=True) as (dest_fd, dest):
+    with parent(path) as (source_fd, name):
         check(source_fd, name, expected)
-        move_exclusive(source_fd, name, dest_fd, dest)
-        _, moved = snapshot(dest_fd, dest)
+        with parent(destination, create=True) as (dest_fd, dest):
+            move_exclusive(source_fd, name, dest_fd, dest)
+            _, moved = snapshot(dest_fd, dest)
     return {"path": destination, "revision": moved}
 
 
