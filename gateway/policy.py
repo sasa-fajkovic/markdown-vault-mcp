@@ -12,6 +12,7 @@ from pathlib import Path
 DATABASE_PATH = Path("/state/policy.sqlite")
 OPERATIONS = ("list", "search", "read", "create", "edit", "move", "delete", "restore")
 RULE_OPERATIONS = (*OPERATIONS, "instructions")
+APPROVAL_SECONDS = 600
 AUTH_MODE = os.getenv("MCP_AUTH_MODE") or ("oidc" if os.getenv("OIDC_ID") else "local")
 subject = os.getenv("OIDC_SUBJECT")
 local_owner = os.getenv("VAULT_OWNER")
@@ -61,11 +62,15 @@ def database():
         yield db
 
 
-def mode_for(db, person, client, operation):
+def rule_for(db, person, client, operation):
     row = db.execute("""SELECT mode FROM rules WHERE person=? AND client IN (?, '*')
                      AND operation=? ORDER BY (client=?) DESC LIMIT 1""",
                      (person, client, operation, client)).fetchone()
-    return row["mode"] if row else "deny"
+    return row["mode"] if row else None
+
+
+def mode_for(db, person, client, operation):
+    return rule_for(db, person, client, operation) or "deny"
 
 
 def authorize(person, client, operation, arguments, *, instructions=False):
@@ -86,7 +91,12 @@ def authorize(person, client, operation, arguments, *, instructions=False):
             db.execute("DELETE FROM requests WHERE expires < ?", (now,))
             return
         if mode != "ask":
-            raise PermissionError("Denied by your rule for this operation")
+            governing = (operation, "instructions") if instructions else (operation,)
+            rules = [rule_for(db, person, client, name) for name in governing]
+            if "deny" in rules or None not in rules:
+                raise PermissionError("Denied by your rule for this operation")
+            ungranted = governing[rules.index(None)]
+            raise PermissionError(f"The owner has not granted the {ungranted} operation to this agent")
         db.execute("DELETE FROM requests WHERE expires < ?", (now,))
         row = db.execute("""SELECT id,status FROM requests WHERE
                          person=? AND client=? AND operation=? AND fingerprint=?""",
@@ -105,7 +115,8 @@ def authorize(person, client, operation, arguments, *, instructions=False):
                     summary["content_bytes"] = len(content)
                     summary["content_sha256"] = hashlib.sha256(content).hexdigest()
                 db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
-                           (ticket, person, client, operation, json.dumps(summary), signature, "pending", now + 600))
+                           (ticket, person, client, operation, json.dumps(summary), signature, "pending",
+                            now + APPROVAL_SECONDS))
             message = f"Owner approval required for {ticket}. Retry the identical call after approval."
     raise PermissionError(message)
 
@@ -119,6 +130,8 @@ def main():
         purge = commands.add_parser(command)
         purge.add_argument("--older-than-days", type=int, required=True)
         purge.add_argument("--apply", action="store_true")
+        if command == "purge-edits":
+            purge.add_argument("--allow-recent", action="store_true")
     rule = commands.add_parser("set")
     rule.add_argument("client")
     rule.add_argument("operation", choices=RULE_OPERATIONS)
@@ -130,9 +143,11 @@ def main():
         if args.cmd == "purge-trash" and args.older_than_days < 1:
             parser.error("Trash retention must be at least one day")
         import files
-        purge_archives = files.purge_trash if args.cmd == "purge-trash" else files.purge_edits
         try:
-            count = purge_archives(args.older_than_days, args.apply)
+            if args.cmd == "purge-trash":
+                count = files.purge_trash(args.older_than_days, args.apply)
+            else:
+                count = files.purge_edits(args.older_than_days, args.apply, args.allow_recent)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps({"purged" if args.apply else "eligible": count}))
@@ -148,8 +163,10 @@ def main():
                               AND json_extract(arguments, '$.instructions')=1""", (OWNER, args.client, args.client))
         elif args.cmd in ("approve", "decline"):
             status = "approved" if args.cmd == "approve" else "declined"
-            if not db.execute("UPDATE requests SET status=? WHERE id=? AND status='pending' AND expires>=?",
-                              (status, args.id, int(time.time()))).rowcount:
+            now = int(time.time())
+            if not db.execute("""UPDATE requests SET status=?, expires=?
+                              WHERE id=? AND status='pending' AND expires>=?""",
+                              (status, now + APPROVAL_SECONDS, args.id, now)).rowcount:
                 parser.error("No live pending request with this ID")
         else:
             query = "SELECT * FROM clients" if args.cmd == "clients" else (

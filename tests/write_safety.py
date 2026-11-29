@@ -1,8 +1,11 @@
+import base64
+import errno
 import hashlib
 import io
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -24,8 +27,7 @@ import policy
 import vaults
 
 
-HOUSEHOLD = hasattr(policy, "USERS")
-OWNER = policy.USERS[0] if HOUSEHOLD else policy.OWNER
+OWNER = policy.OWNER
 CLIENT = "chatgpt"
 
 
@@ -39,9 +41,19 @@ def rejected(error, text, call, *args):
 
 
 def rule(operation, mode):
-    arguments = [OWNER, CLIENT] if HOUSEHOLD else [CLIENT]
-    with patch.object(sys, "argv", ["policy.py", "set", *arguments, operation, mode]):
+    with patch.object(sys, "argv", ["policy.py", "set", CLIENT, operation, mode]):
         policy.main()
+
+
+def decide(action, request):
+    with patch.object(sys, "argv", ["policy.py", action, request]):
+        policy.main()
+
+
+def pending_request(operation):
+    with policy.database() as db:
+        row, = db.execute("SELECT id FROM requests WHERE operation=? AND status='pending'", (operation,)).fetchall()
+    return row["id"]
 
 
 def archived(root):
@@ -75,19 +87,22 @@ def check_instructions(root):
     guidance = "Projects/AGENTS.md"
     ordinary = "Projects/Meeting.md"
     original = server.create_file(ordinary, "### Example\nOrdinary content.\n")["revision"]
+    with patch.object(server, "identity", return_value=(OWNER, "claude")):
+        rejected(PermissionError, "The owner has not granted the read operation to this agent", server.read_file, ordinary)
     (root / guidance).write_text("### Conventions\nUse dates.\n")
     version = server.read_file(guidance)["revision"]
     sections = server.list_sections(guidance)["sections"]
-    rejected(PermissionError, "Denied", server.create_file, "AGENTS.md", "New rules.")
-    rejected(PermissionError, "Denied", server.edit_file, guidance, version, "Replacement rules.")
-    rejected(PermissionError, "Denied", server.replace_section, guidance, sections[0]["section_id"], version, "")
-    rejected(PermissionError, "Denied", server.merge_conflict, guidance, ["one", "two"], "Merged rules.")
-    rejected(PermissionError, "Denied", server.move_file, ordinary, guidance, original)
-    rejected(PermissionError, "Denied", server.move_file, guidance, "Projects/Other.md", version)
-    rejected(PermissionError, "Denied", server.delete_file, guidance, version)
+    ungranted = "The owner has not granted the instructions operation to this agent"
+    rejected(PermissionError, ungranted, server.create_file, "AGENTS.md", "New rules.")
+    rejected(PermissionError, ungranted, server.edit_file, guidance, version, "Replacement rules.")
+    rejected(PermissionError, ungranted, server.replace_section, guidance, sections[0]["section_id"], version, "")
+    rejected(PermissionError, ungranted, server.merge_conflict, guidance, ["one", "two"], "Merged rules.")
+    rejected(PermissionError, ungranted, server.move_file, ordinary, guidance, original)
+    rejected(PermissionError, ungranted, server.move_file, guidance, "Projects/Other.md", version)
+    rejected(PermissionError, ungranted, server.delete_file, guidance, version)
     retired = "3" * 32
     receipt(root, retired, "Retired/AGENTS.md")
-    rejected(PermissionError, "Denied", server.restore_file, retired)
+    rejected(PermissionError, ungranted, server.restore_file, retired)
 
     rule("edit", "ask")
     rule("instructions", "ask")
@@ -108,10 +123,45 @@ def check_instructions(root):
     rule("instructions", "deny")
     with policy.database() as db:
         assert not db.execute("SELECT id FROM requests").fetchall()
+    rejected(PermissionError, "Denied by your rule for this operation", server.edit_file, guidance, version, private_body)
+    with policy.database() as db:
+        db.execute("DELETE FROM rules WHERE operation='edit'")
+    rejected(PermissionError, "Denied by your rule for this operation", server.edit_file, guidance, version, private_body)
     rule("edit", "allow")
     rule("instructions", "allow")
     assert server.restore_file(retired)["status"] == "restored"
     assert server.restore_file(retired)["status"] == "already_restored"
+
+
+def check_approval_window(root):
+    rule("edit", "ask")
+    path = "Approval.md"
+    version = server.create_file(path, "Draft.\n")["revision"]
+    asked = time.time()
+    rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Approved.\n")
+    first = pending_request("edit")
+    with patch.object(policy.time, "time", return_value=asked + 540):
+        decide("approve", first)
+    with patch.object(policy.time, "time", return_value=asked + 1100):
+        server.edit_file(path, version, "Approved.\n")
+        rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Approved.\n")
+    assert (root / path).read_text() == "Approved.\n"
+    second = pending_request("edit")
+    assert second != first
+    decide("approve", second)
+    with patch.object(policy.time, "time", return_value=time.time() + policy.APPROVAL_SECONDS + 1):
+        rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Approved.\n")
+    with policy.database() as db:
+        assert not db.execute("SELECT id FROM requests WHERE id IN (?,?)", (first, second)).fetchall()
+    assert pending_request("edit") not in (first, second)
+    rule("edit", "ask")
+    asked = time.time()
+    rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Declined.\n")
+    with patch.object(policy.time, "time", return_value=asked + 540):
+        decide("decline", pending_request("edit"))
+    with patch.object(policy.time, "time", return_value=asked + 1100):
+        rejected(PermissionError, "The owner declined this request", server.edit_file, path, version, "Declined.\n")
+    rule("edit", "allow")
 
 
 def check_archives(root):
@@ -157,12 +207,331 @@ def check_archives(root):
         aged = time.time() - files.EDIT_ARCHIVE_MIN_AGE - 60
         os.utime(oldest, (aged, aged))
         with patch.object(files, "EDIT_ARCHIVE_MAX_BYTES", sum(item.stat().st_size for item in bundles[1:])):
-            rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
+            rejected(ValueError, "python policy.py purge-edits --older-than-days DAYS --allow-recent",
+                     server.edit_file, path, current, "next")
         assert archived(root) == entries and (root / path).read_bytes() == b""
         server.edit_file(path, current, "next")
     del entries[aged_revision]
     entries[current] = (path, b"")
     assert archived(root) == entries
+
+
+def check_unchanged_edits(root):
+    path = "Unchanged.md"
+    original = "# Unchanged\n\n## Keep\nSame bytes.\n"
+    version = server.create_file(path, original)["revision"]
+    before = (root / path).stat()
+    unchanged = {"path": path, "revision": version}
+    assert server.edit_file(path, version, original) == unchanged
+    assert server.edit_file(path, version, base64.b64encode(original.encode()).decode(), "base64") == unchanged
+    section = server.list_sections(path)["sections"][1]
+    body = server.read_section(path, section["section_id"], version)["content"]
+    assert server.replace_section(path, section["section_id"], version, body) == unchanged
+    after = (root / path).stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+    assert not (root / files.EDIT_ARCHIVE).exists()
+    rejected(ValueError, "file changed", server.edit_file, path, "v2-" + "0" * 64, original)
+    changed = server.edit_file(path, version, original + "More.\n")["revision"]
+    assert changed != version and archived(root) == {version: (path, original.encode())}
+
+
+def check_archive_format(root):
+    path = "Large.md"
+    previous = "Repeated planning line.\n" * 40000
+    version = server.create_file(path, previous)["revision"]
+    server.edit_file(path, version, "Short.\n")
+    bundle_path, = (root / files.EDIT_ARCHIVE).glob("*.zip")
+    with zipfile.ZipFile(bundle_path) as bundle:
+        assert bundle.namelist() == ["metadata.json", "content"]
+        assert {item.compress_type for item in bundle.infolist()} == {zipfile.ZIP_DEFLATED}
+        assert json.loads(bundle.read("metadata.json")) == {"path": path, "revision": version}
+        assert bundle.read("content") == previous.encode()
+    assert bundle_path.stat().st_size < len(previous) // 100
+    legacy = "Legacy.md"
+    stored = b"Archived by an earlier gateway.\n"
+    revision = server.create_file(legacy, stored.decode())["revision"]
+    legacy_path = root / files.EDIT_ARCHIVE / (hashlib.sha256((legacy + "\0" + revision).encode()).hexdigest() + ".zip")
+    with zipfile.ZipFile(legacy_path, "w") as bundle:
+        bundle.writestr("metadata.json", json.dumps({"path": legacy, "revision": revision}))
+        bundle.writestr("content", stored)
+    server.edit_file(legacy, revision, "Rewritten.\n")
+    with zipfile.ZipFile(legacy_path) as bundle:
+        assert {item.compress_type for item in bundle.infolist()} == {zipfile.ZIP_STORED}
+    assert archived(root) == {version: (path, previous.encode()), revision: (legacy, stored)}
+
+
+def check_directory_sync(root):
+    synced = []
+    sync = os.fsync
+
+    def record(fd):
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            synced.append((info.st_ino, set(os.listdir(fd))))
+        sync(fd)
+
+    def durable(folder, name, present=True):
+        identity = (root / folder).stat().st_ino
+        return any(inode == identity and (name in names) == present
+                   and not any(entry.startswith(".brain-write-") for entry in names) for inode, names in synced)
+
+    with patch.object(files.os, "fsync", side_effect=record):
+        created = server.create_file("Durable/New/Note.md", "first\n")
+    assert durable("", "Durable") and durable("Durable", "New") and durable("Durable/New", "Note.md")
+    synced.clear()
+    with patch.object(files.os, "fsync", side_effect=record):
+        edited = server.edit_file("Durable/New/Note.md", created["revision"], "second\n")
+    assert durable("Durable/New", "Note.md")
+    synced.clear()
+    with patch.object(files.os, "fsync", side_effect=record):
+        server.move_file("Durable/New/Note.md", "Durable/Other/Moved.md", edited["revision"])
+    assert durable("Durable/Other", "Moved.md") and durable("Durable/New", "Note.md", present=False)
+
+    def failing(folder):
+        identity = (root / folder).stat().st_ino
+
+        def fail(fd):
+            info = os.fstat(fd)
+            if stat.S_ISDIR(info.st_mode) and info.st_ino == identity:
+                raise OSError(errno.EIO, "fixture directory sync failure")
+            sync(fd)
+        return fail
+
+    server.create_file("Failing/Target/Seed.md", "seed\n")
+    with patch.object(files.os, "fsync", side_effect=failing("Failing")):
+        rejected(OSError, "fixture directory sync failure", server.create_file, "Failing/Created.md", "created\n")
+    assert (root / "Failing/Created.md").read_text() == "created\n"
+    created = server.read_file("Failing/Created.md")["revision"]
+    with patch.object(files.os, "fsync", side_effect=failing("Failing")):
+        rejected(OSError, "fixture directory sync failure", server.edit_file, "Failing/Created.md", created, "edited\n")
+    assert (root / "Failing/Created.md").read_text() == "edited\n"
+    edited = server.read_file("Failing/Created.md")["revision"]
+    with patch.object(files.os, "fsync", side_effect=failing("Failing/Target")):
+        rejected(OSError, "fixture directory sync failure", server.move_file, "Failing/Created.md",
+                 "Failing/Target/Moved.md", edited)
+    assert (root / "Failing/Target/Moved.md").read_text() == "edited\n" and not (root / "Failing/Created.md").exists()
+    assert not [item for item in root.rglob(".brain-write-*")]
+
+
+def check_outlines(root):
+    marked = "Marked.md"
+    server.create_file(marked, "\ufeff# Title\r\n\r\n## Part\r\nBody.\r\n")
+    outline = server.list_sections(marked)
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+        (1, "Title", 1, 4), (3, "Part", 2, 4)]
+    assert server.read_section(marked, 1, outline["revision"])["content"] == "# Title\r\n\r\n## Part\r\nBody.\r\n"
+    server.replace_section(marked, 3, outline["revision"], "## Part\r\nChanged.\r\n")
+    assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nChanged.\r\n".encode()
+    copied = server.read_file(marked)
+    server.replace_section(marked, 1, copied["revision"], copied["content"].replace("Changed.", "Again."))
+    assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nAgain.\r\n".encode()
+    assert [item["heading"] for item in server.list_sections(marked)["sections"]] == ["Title", "Part"]
+    wrapped = "Wrapped.md"
+    server.create_file(wrapped, "Line one\n  Line two\n===\nBody.\n")
+    assert [item["heading"] for item in server.list_sections(wrapped)["sections"]] == ["Line one Line two"]
+    setext = "Setext.md"
+    server.create_file(setext, "---\ntitle: x\n---\n# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n\nPart\n----\nAlso kept.\n"
+                               "\n```\n# fenced\nNot a title\n===\n```\n")
+    outline = server.list_sections(setext)
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+        (4, "Intro", 1, 7), (8, "Underlined", 1, 21), (13, "Part", 2, 21)]
+    server.replace_section(setext, 4, outline["revision"], "# Intro\n\nRevised.\n\n")
+    assert (root / setext).read_text() == ("---\ntitle: x\n---\n# Intro\n\nRevised.\n\nUnderlined\n==========\n\nKept.\n\n"
+                                           "Part\n----\nAlso kept.\n\n```\n# fenced\nNot a title\n===\n```\n")
+
+
+def headings(path):
+    return [(item["heading"], item["level"]) for item in server.list_sections(path)["sections"]]
+
+
+def check_section_boundaries(root):
+    setext = "Setext.md"
+    revision = server.create_file(setext, "# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n")["revision"]
+    server.replace_section(setext, 1, revision, "# Intro\n\nRevised.\n")
+    assert (root / setext).read_text() == "# Intro\n\nRevised.\n\nUnderlined\n==========\n\nKept.\n"
+    assert headings(setext) == [("Intro", 1), ("Underlined", 1)]
+    daily = "Daily.md"
+    revision = server.create_file(daily, "# Daily\n\n## Tasks\n- [ ] one\n- [ ] two\n\nSummary of the day\n---\n"
+                                         "## Notes\nWrite more.\n")["revision"]
+    server.replace_section(daily, 3, revision, "## Tasks\n- [x] one\n- [x] two\n")
+    assert (root / daily).read_text() == ("# Daily\n\n## Tasks\n- [x] one\n- [x] two\n\nSummary of the day\n---\n"
+                                          "## Notes\nWrite more.\n")
+    assert headings(daily) == [("Daily", 1), ("Tasks", 2), ("Summary of the day", 2), ("Notes", 2)]
+    pruned = "Pruned.md"
+    revision = server.create_file(pruned, "## One\npara one\n## Two\nbody\n\nThree\n-----")["revision"]
+    server.replace_section(pruned, 3, revision, "")
+    assert (root / pruned).read_text() == "## One\npara one\n\nThree\n-----"
+    assert headings(pruned) == [("One", 2), ("Three", 2)]
+    windows = "Windows.md"
+    revision = server.create_file(windows, "# A\r\nx\r\n## B\r\nbody\r\n\r\nC\r\n=\r\n")["revision"]
+    server.replace_section(windows, 3, revision, "## B\r\nnew")
+    assert (root / windows).read_bytes() == b"# A\r\nx\r\n## B\r\nnew\r\n\r\nC\r\n=\r\n"
+    adjacent = "Adjacent.md"
+    revision = server.create_file(adjacent, "# A\nx\n## B\nSub\n---\nmore\n")["revision"]
+    assert server.replace_section(adjacent, 3, revision, "## B\n") == {"path": adjacent, "revision": revision}
+    guarded = "Guarded.md"
+    original = "Opening line.\n# B\n```\ncode\n```\n\nC\n=\n"
+    revision = server.create_file(guarded, original)["revision"]
+    outside = "would change headings outside the selected section, even with blank lines around it"
+    rejected(ValueError, outside, server.replace_section, guarded, 2, revision, "# B\n```\nunclosed\n")
+    assert (root / guarded).read_text() == original and headings(guarded) == [("B", 1), ("C", 1)]
+    server.replace_section(guarded, 2, revision, "---\nNo heading.\n")
+    assert (root / guarded).read_text() == "Opening line.\n\n---\nNo heading.\n\nC\n=\n"
+    assert headings(guarded) == [("C", 1)]
+    underlined = "Underlined.md"
+    revision = server.create_file(underlined, "# A\nbody without blank\n## B\ny\n# C\n")["revision"]
+    server.replace_section(underlined, 3, revision, "B as setext\n-----------\ny\n")
+    assert (root / underlined).read_text() == "# A\nbody without blank\n\nB as setext\n-----------\ny\n# C\n"
+    assert headings(underlined) == [("A", 1), ("B as setext", 2), ("C", 1)]
+    boxed = "Boxed.md"
+    revision = server.create_file(boxed, "# A\nx\n## B\ny\n# C\nz\n")["revision"]
+    server.replace_section(boxed, 3, revision, "## B\n<div>\nboxed\n</div>\n")
+    assert (root / boxed).read_text() == "# A\nx\n## B\n<div>\nboxed\n</div>\n\n# C\nz\n"
+    assert headings(boxed) == [("A", 1), ("B", 2), ("C", 1)]
+    listed = "Listed.md"
+    original = "# A\nintro\n\n  # B\ntext\n"
+    revision = server.create_file(listed, original)["revision"]
+    rejected(ValueError, "end any list before an indented heading", server.replace_section, listed, 1, revision,
+             "# A\n- item\n")
+    assert (root / listed).read_text() == original
+    server.replace_section(listed, 1, revision, "# A\n- item\n\nDone.\n")
+    assert (root / listed).read_text() == "# A\n- item\n\nDone.\n  # B\ntext\n"
+    assert headings(listed) == [("A", 1), ("B", 1)]
+
+
+def check_tables(root):
+    path = "Tables.md"
+    server.create_file(path, "# Data\n\n| a | b |\n|---|---|\n| 1 | 2 |\n---\nAfter the rule.\n\n| c | d |\n|---|---|\n"
+                             "| 3 | 4 |\n## Totals\nSum.\n\nOption a | option b\n---\nChosen.\n")
+    assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["sections"]] == [
+        (1, "Data", 1), (12, "Totals", 2), (15, "Option a | option b", 2)]
+    for path, text, expected in (
+            ("Piped.md", "# A\n## Q1 | Q2\n|---|---|\n| 1 | 2 |\n# B\n",
+             [(1, "A", 1, 4), (2, "Q1 | Q2", 2, 4), (5, "B", 1, 5)]),
+            ("Trailing.md", "## Totals |\n|---|\n| 3 |\n# B\n", [(1, "Totals |", 2, 3), (4, "B", 1, 4)])):
+        server.create_file(path, text)
+        assert [(item["section_id"], item["heading"], item["level"], item["end_line"])
+                for item in server.list_sections(path)["sections"]] == expected, path
+
+
+def check_stale_revisions(root):
+    rule("delete", "allow")
+    calls = []
+
+    def observer(endpoint, *, payload=None, **params):
+        calls.append(endpoint)
+        if endpoint == "/delete-base":
+            return {"ready": True, "revision": "remote-base"}
+        if endpoint == "/status":
+            return {"remote_deleted": False}
+        raise OSError("fixture sync server unavailable")
+
+    path = "Stale.md"
+    stale = server.create_file(path, "first\n")["revision"]
+    current = server.edit_file(path, stale, "second\n")["revision"]
+    rejected(ValueError, "file changed", server.move_file, path, "Moved.md", stale)
+    assert (root / path).read_text() == "second\n" and not (root / "Moved.md").exists()
+    with patch.object(server.conflicts, "request", side_effect=observer):
+        rejected(ValueError, "file changed", server.delete_file, path, stale)
+        assert calls == [] and (root / path).read_text() == "second\n"
+        rejected(OSError, "fixture sync server unavailable", server.delete_file, path, current)
+        assert calls == ["/delete-base", "/delete"] and (root / path).read_text() == "second\n"
+        (root / path).write_text("third\n")
+        calls.clear()
+        rejected(ValueError, "file changed", server.delete_file, path, current)
+        assert calls == ["/status"] and (root / path).read_text() == "third\n"
+    revision = server.read_file(path)["revision"]
+    recovered = archived(root)
+    write = files.write_bytes
+
+    def racing(fd, name, *args, **kwargs):
+        if name == path:
+            (root / path).write_text("changed meanwhile\n")
+        return write(fd, name, *args, **kwargs)
+
+    with patch.object(files, "write_bytes", side_effect=racing):
+        rejected(ValueError, "file changed", server.edit_file, path, revision, "fourth\n")
+    assert (root / path).read_text() == "changed meanwhile\n" and archived(root) == recovered
+
+
+def check_instruction_race(root):
+    note = "Topic/Note.md"
+    server.create_file(note, "# Note\nBody.\n")
+    rules = root / "AGENTS.md"
+    rules.write_text("Root rules.\n")
+    identity = rules.stat().st_ino
+    fstat = os.fstat
+    raced = []
+
+    def racing(fd):
+        info = fstat(fd)
+        if info.st_ino == identity and not raced:
+            raced.append(fd)
+            rules.write_text("Root rules, revised meanwhile.\n")
+        return info
+
+    for call in (server.read_file, server.get_folder_instructions):
+        raced.clear()
+        with patch.object(files.os, "fstat", side_effect=racing):
+            rejected(ValueError, "The file changed. Read the latest revision first.", call, note)
+        assert raced
+    assert server.get_folder_instructions(note)[0]["content"] == "Root rules, revised meanwhile.\n"
+
+
+def check_unreadable_entries(root):
+    assert os.geteuid(), "Run this check as the unprivileged gateway user"
+    note = "Shared/Topic/Note.md"
+    server.create_file(note, "# Note\nneedle in a readable note\n")
+    (root / "AGENTS.md").write_text("Root rules.\n")
+    rules = root / "Shared/AGENTS.md"
+    variants = {
+        "non-UTF-8": lambda: rules.write_bytes(b"\xff\xfe rules"),
+        "oversized": lambda: rules.write_bytes(b"x" * (files.LIMIT + 1)),
+        "symlink": lambda: rules.symlink_to(root / "AGENTS.md"),
+        "directory": lambda: rules.mkdir(),
+        "unreadable": lambda: (rules.write_text("Hidden rules.\n"), rules.chmod(0)),
+    }
+    for variant, create in variants.items():
+        create()
+        expected = [{"path": "AGENTS.md", "content": "Root rules.\n"},
+                    {"path": "Shared/AGENTS.md", "content": None, "revision": None}]
+        for found in (server.read_file(note)["folder_instructions"], server.get_folder_instructions(note),
+                      server.read_section(note, 1, server.list_sections(note)["revision"])["folder_instructions"]):
+            assert [{key: entry[key] for key in item} for entry, item in zip(found, expected)] == expected, variant
+            assert len(found) == 2 and "Could not read" in found[1]["error"], variant
+        if rules.is_dir() and not rules.is_symlink():
+            rules.rmdir()
+        else:
+            rules.unlink()
+    locked = root / "Shared/Locked.md"
+    locked.write_text("needle in a locked note\n")
+    (root / "Shared/Back\\slash.md").write_text("needle in an unaddressable name\n")
+    (root / "Shared/Control\x01.md").write_text("needle in an unaddressable name\n")
+    (root / "Shared/Odd\\folder").mkdir()
+    (root / "Shared/Odd\\folder/Inside.md").write_text("needle in an unaddressable folder\n")
+    private = root / "Shared/Private"
+    private.mkdir()
+    (private / "Inside.md").write_text("needle inside a locked folder\n")
+    locked.chmod(0)
+    private.chmod(0)
+    assert server.search("needle") == [note]
+    assert server.search("no such text") == []
+    assert server.search("slash") == []
+    unaddressable = ("slash", "\x01", "Odd")
+    listed = server.list_files()
+    assert note in listed and "Shared/Locked.md" in listed and not any(odd in path for odd in unaddressable for path in listed)
+    children = server.list_files(folder="Shared")
+    assert children == ["Shared/Locked.md", "Shared/Private/", "Shared/Topic/"]
+    tree = {item["path"]: item for item in server.list_files(folder="Shared", recursive=True)}
+    assert note in tree and "Shared/Private/Inside.md" not in tree
+    assert not any(odd in path for odd in unaddressable for path in tree)
+    assert tree["Shared/Private"] == {"path": "Shared/Private", "type": "folder", "error": "Could not read this folder."}
+    assert tree["Shared/Topic"] == {"path": "Shared/Topic", "type": "folder"}
+    shallow = server.list_files(folder="Shared", recursive=False)
+    assert [item for item in shallow if item["path"] == "Shared/Private"] == [tree["Shared/Private"]]
+    assert not any(odd in item["path"] for odd in unaddressable for item in shallow)
+    private.chmod(0o700)
+    locked.chmod(0o600)
 
 
 def check_trash(root):
@@ -182,9 +551,8 @@ def check_trash(root):
 
 
 def run_edit_purge(days, *flags):
-    scope = ["--vault", OWNER] if HOUSEHOLD else []
     output = io.StringIO()
-    with patch.object(sys, "argv", ["policy.py", "purge-edits", *scope, "--older-than-days", str(days), *flags]):
+    with patch.object(sys, "argv", ["policy.py", "purge-edits", "--older-than-days", str(days), *flags]):
         with redirect_stdout(output):
             policy.main()
     return json.loads(output.getvalue())
@@ -217,7 +585,8 @@ def check_edit_purge(root):
         errors = io.StringIO()
         with redirect_stderr(errors):
             rejected(SystemExit, "2", run_edit_purge, 6, "--apply")
-        assert "at least 7 whole days" in errors.getvalue()
+            rejected(SystemExit, "2", run_edit_purge, -1, "--allow-recent", "--apply")
+        assert "at least 7 whole days" in errors.getvalue() and "--allow-recent" in errors.getvalue()
         assert archived(root) == initial
         renamed = root / "SavedArchives"
         directory.rename(renamed)
@@ -240,8 +609,15 @@ def check_edit_purge(root):
         foreign.unlink()
         assert run_edit_purge(7, "--apply") == {"purged": 1}
         assert run_edit_purge(7, "--apply") == {"purged": 0}
-    assert not old.exists()
-    assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+        assert not old.exists()
+        assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+        assert run_edit_purge(6, "--allow-recent") == {"eligible": 1}
+        assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+        assert run_edit_purge(6, "--allow-recent", "--apply") == {"purged": 1}
+        assert {path for path, _ in archived(root).values()} == {"Recent.md"}
+        assert run_edit_purge(0, "--allow-recent") == {"eligible": 1}
+        assert run_edit_purge(0, "--allow-recent", "--apply") == {"purged": 1}
+    assert archived(root) == {}
     assert outside.read_bytes() == b"keep this" and unrelated.read_bytes() == b"keep this too"
 
 
@@ -308,13 +684,19 @@ def main():
         ):
             check_migration(state)
             check_instructions(vault)
+            check_approval_window(vault)
             check_archives(vault)
             check_trash(vault)
-            purge_vault = root / "purge-vault"
-            purge_vault.mkdir()
-            with patch.object(vaults, "root", return_value=purge_vault):
-                check_edit_purge(purge_vault)
-    print("Instruction policy, approval migration, exact edit archives, edit retention and both archive purges passed.")
+            for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
+                          check_section_boundaries, check_tables, check_stale_revisions, check_instruction_race,
+                          check_unreadable_entries, check_edit_purge):
+                isolated = root / check.__name__
+                isolated.mkdir()
+                with patch.object(vaults, "root", return_value=isolated):
+                    check(isolated)
+    print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
+          "directory sync and its failures, section outlines and boundaries, tables, stale revisions, instruction "
+          "races, unreadable entries, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
