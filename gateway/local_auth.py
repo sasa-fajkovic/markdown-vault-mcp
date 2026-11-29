@@ -32,7 +32,7 @@ from oauth_limits import (
     MAX_SIGN_IN_FAILURES, REGISTRATION_TTL_SECONDS, SignInBackoff, address_header, audit, client_address,
     proxy_holds_grant,
 )
-from owner_portal import HEADERS, OwnerPortal, digest
+from owner_portal import HEADERS, OwnerPortal, client_identity, digest
 
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
@@ -301,7 +301,10 @@ class LocalAuth(OAuthProvider):
                                (digest(browser), key))
                 elif not hmac.compare_digest(row["browser"], digest(browser)):
                     return HTMLResponse("Open the original browser session.", 403, HEADERS)
+                client = db.execute("SELECT record FROM clients WHERE id=?", (row["client"],)).fetchone()
                 html = (f"<title>Connect Notes &amp; Docs</title><h1>Connect {escape(agent)} to Notes &amp; Docs</h1>"
+                        "<p>Approve only a request you started yourself just now.</p>"
+                        f"<p>{client_identity(client and client['record'], now)}</p>"
                         "<p>This connector will have the tool permissions configured for your account.</p>"
                         "<form method=post><label>Owner <input name=owner autocomplete=username></label> "
                         "<label>Password <input name=password type=password autocomplete=current-password></label>"
