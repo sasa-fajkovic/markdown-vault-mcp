@@ -304,6 +304,52 @@ def check_outlines(root):
                                            "Part\n----\nAlso kept.\n\n```\n# fenced\nNot a title\n===\n```\n")
 
 
+def check_unreadable_entries(root):
+    assert os.geteuid(), "Run this check as the unprivileged gateway user"
+    note = "Shared/Topic/Note.md"
+    server.create_file(note, "# Note\nneedle in a readable note\n")
+    (root / "AGENTS.md").write_text("Root rules.\n")
+    rules = root / "Shared/AGENTS.md"
+    variants = {
+        "non-UTF-8": lambda: rules.write_bytes(b"\xff\xfe rules"),
+        "oversized": lambda: rules.write_bytes(b"x" * (files.LIMIT + 1)),
+        "symlink": lambda: rules.symlink_to(root / "AGENTS.md"),
+        "directory": lambda: rules.mkdir(),
+        "unreadable": lambda: (rules.write_text("Hidden rules.\n"), rules.chmod(0)),
+    }
+    for variant, create in variants.items():
+        create()
+        expected = [{"path": "AGENTS.md", "content": "Root rules.\n"},
+                    {"path": "Shared/AGENTS.md", "content": None, "revision": None}]
+        for found in (server.read_file(note)["folder_instructions"], server.get_folder_instructions(note),
+                      server.read_section(note, 1, server.list_sections(note)["revision"])["folder_instructions"]):
+            assert [{key: entry[key] for key in item} for entry, item in zip(found, expected)] == expected, variant
+            assert len(found) == 2 and "Could not read" in found[1]["error"], variant
+        if rules.is_dir() and not rules.is_symlink():
+            rules.rmdir()
+        else:
+            rules.unlink()
+    locked = root / "Shared/Locked.md"
+    locked.write_text("needle in a locked note\n")
+    (root / "Shared/Back\\slash.md").write_text("needle in an unaddressable name\n")
+    (root / "Shared/Control\x01.md").write_text("needle in an unaddressable name\n")
+    private = root / "Shared/Private"
+    private.mkdir()
+    (private / "Inside.md").write_text("needle inside a locked folder\n")
+    locked.chmod(0)
+    private.chmod(0)
+    assert server.search("needle") == [note]
+    assert server.search("no such text") == []
+    assert server.search("slash") == []
+    listed = server.list_files()
+    assert note in listed and "Shared/Locked.md" in listed and not any("slash" in path or "\x01" in path for path in listed)
+    tree = [item["path"] for item in server.list_files(folder="Shared", recursive=True)]
+    assert note in tree and "Shared/Private" in tree and "Shared/Private/Inside.md" not in tree
+    assert [item["path"] for item in server.list_files(folder="Shared", recursive=False)].count("Shared/Private") == 1
+    private.chmod(0o700)
+    locked.chmod(0o600)
+
+
 def check_trash(root):
     expired = "7" * 32
     unconfirmed = "8" * 32
@@ -458,13 +504,13 @@ def main():
             check_archives(vault)
             check_trash(vault)
             for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
-                          check_edit_purge):
+                          check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync, section outlines, edit retention and both archive purges passed.")
+          "directory sync, section outlines, unreadable entries, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":

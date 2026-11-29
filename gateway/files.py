@@ -119,13 +119,13 @@ def folder_tree(folder, recursive, offset, limit):
                         readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
                     if stat.S_ISREG(readme.st_mode):
                         item["readme_path"] = path + "/README.md"
-                except FileNotFoundError:
+                except OSError:
                     pass
             yield item
             if recursive and kind == "folder":
                 try:
                     pending.extend((current + [name], child_kind) for name, child_kind in children(current))
-                except FileNotFoundError:
+                except OSError:
                     continue
 
     return list(islice(walk(), offset, offset + limit))
@@ -135,19 +135,23 @@ def folder_instructions(path):
     parts = path_parts(path.removesuffix("/")) if path else []
     rules = []
     for depth in range(len(parts) + 1):
+        source = "/".join([*parts[:depth], "AGENTS.md"])
         try:
             with directory(parts[:depth]) as fd:
                 try:
                     data, version = snapshot(fd, "AGENTS.md")
+                    rules.append({"path": source, "content": data.decode(), "revision": version})
                 except FileNotFoundError:
                     continue
+                except (OSError, ValueError):
+                    rules.append({"path": source, "content": None, "revision": None,
+                                  "error": "Could not read these folder instructions as a regular UTF-8 file of at most 4 MiB."})
         except FileNotFoundError:
             break
         except NotADirectoryError:
             if depth == len(parts) and not path.endswith("/"):
                 break
             raise
-        rules.append({"path": "/".join([*parts[:depth], "AGENTS.md"]), "content": data.decode(), "revision": version})
     return rules
 
 
@@ -342,19 +346,17 @@ def scan(query=None, offset=0, limit=100):
                 continue
             path = file.relative_to(vaults.root()).as_posix()
             try:
+                path_parts(path)
                 if not stat.S_ISREG(file.lstat().st_mode):
                     continue
                 if query and query.casefold() not in path.casefold():
                     if file.suffix.lower() != ".md":
                         continue
                     with parent(path) as (fd, entry):
-                        try:
-                            data = read_bytes(fd, entry)
-                        except ValueError:
-                            continue
+                        data = read_bytes(fd, entry)
                     if query.casefold() not in data.decode(errors="replace").casefold():
                         continue
-            except (FileNotFoundError, NotADirectoryError):
+            except (OSError, ValueError):
                 continue
             hits.append(path)
     return sorted(hits)[offset:offset + limit]
