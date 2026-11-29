@@ -407,6 +407,8 @@ def check_unreadable_entries(root):
     locked.write_text("needle in a locked note\n")
     (root / "Shared/Back\\slash.md").write_text("needle in an unaddressable name\n")
     (root / "Shared/Control\x01.md").write_text("needle in an unaddressable name\n")
+    (root / "Shared/Odd\\folder").mkdir()
+    (root / "Shared/Odd\\folder/Inside.md").write_text("needle in an unaddressable folder\n")
     private = root / "Shared/Private"
     private.mkdir()
     (private / "Inside.md").write_text("needle inside a locked folder\n")
@@ -415,11 +417,19 @@ def check_unreadable_entries(root):
     assert server.search("needle") == [note]
     assert server.search("no such text") == []
     assert server.search("slash") == []
+    unaddressable = ("slash", "\x01", "Odd")
     listed = server.list_files()
-    assert note in listed and "Shared/Locked.md" in listed and not any("slash" in path or "\x01" in path for path in listed)
-    tree = [item["path"] for item in server.list_files(folder="Shared", recursive=True)]
-    assert note in tree and "Shared/Private" in tree and "Shared/Private/Inside.md" not in tree
-    assert [item["path"] for item in server.list_files(folder="Shared", recursive=False)].count("Shared/Private") == 1
+    assert note in listed and "Shared/Locked.md" in listed and not any(odd in path for odd in unaddressable for path in listed)
+    children = server.list_files(folder="Shared")
+    assert children == ["Shared/Locked.md", "Shared/Private/", "Shared/Topic/"]
+    tree = {item["path"]: item for item in server.list_files(folder="Shared", recursive=True)}
+    assert note in tree and "Shared/Private/Inside.md" not in tree
+    assert not any(odd in path for odd in unaddressable for path in tree)
+    assert tree["Shared/Private"] == {"path": "Shared/Private", "type": "folder", "error": "Could not read this folder."}
+    assert tree["Shared/Topic"] == {"path": "Shared/Topic", "type": "folder"}
+    shallow = server.list_files(folder="Shared", recursive=False)
+    assert [item for item in shallow if item["path"] == "Shared/Private"] == [tree["Shared/Private"]]
+    assert not any(odd in item["path"] for odd in unaddressable for item in shallow)
     private.chmod(0o700)
     locked.chmod(0o600)
 

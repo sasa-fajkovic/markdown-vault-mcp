@@ -82,13 +82,21 @@ def parent(path, create=False):
         yield fd, parts[-1]
 
 
+def addressable(name):
+    try:
+        path_parts(name)
+    except ValueError:
+        return False
+    return True
+
+
 def list_folder(folder, offset, limit):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
     with directory(parts) as fd, os.scandir(fd) as children:
         for child in children:
-            if child.name.startswith("."):
+            if not addressable(child.name):
                 continue
             if child.is_dir(follow_symlinks=False):
                 entries.append(prefix + child.name + "/")
@@ -104,7 +112,7 @@ def folder_tree(folder, recursive, offset, limit):
         with directory(parts) as fd, os.scandir(fd) as entries:
             result = []
             for entry in entries:
-                if entry.name.startswith("."):
+                if not addressable(entry.name):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     result.append((entry.name, "folder"))
@@ -118,20 +126,21 @@ def folder_tree(folder, recursive, offset, limit):
             current, kind = pending.pop()
             path = "/".join(current)
             item = {"path": path, "type": kind}
+            nested = []
             if kind == "folder":
                 try:
+                    if recursive:
+                        nested = children(current)
                     with directory(current) as fd:
                         readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
                     if stat.S_ISREG(readme.st_mode):
                         item["readme_path"] = path + "/README.md"
-                except OSError:
+                except FileNotFoundError:
                     pass
-            yield item
-            if recursive and kind == "folder":
-                try:
-                    pending.extend((current + [name], child_kind) for name, child_kind in children(current))
                 except OSError:
-                    continue
+                    item["error"] = "Could not read this folder."
+            yield item
+            pending.extend((current + [name], child_kind) for name, child_kind in nested)
 
     return list(islice(walk(), offset, offset + limit))
 
@@ -346,14 +355,13 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
 def scan(query=None, offset=0, limit=100):
     hits = []
     for folder, dirs, names in os.walk(vaults.root(), followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink())
+        dirs[:] = sorted(d for d in dirs if addressable(d) and not (Path(folder) / d).is_symlink())
         for name in sorted(names):
             file = Path(folder) / name
-            if name.startswith("."):
+            if not addressable(name):
                 continue
             path = file.relative_to(vaults.root()).as_posix()
             try:
-                path_parts(path)
                 if not stat.S_ISREG(file.lstat().st_mode):
                     continue
                 if query and query.casefold() not in path.casefold():
