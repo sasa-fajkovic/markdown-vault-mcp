@@ -234,4 +234,6 @@ The observer and provisioner use the pinned LiveSync CLI bundle to work with enc
 
 ## License
 
+Copyright (C) 2026 Sasa Fajkovic <fajkovic.sasa@gmail.com>
+
 Markdown Vault MCP is licensed under the [GNU Affero General Public License, version 3.0](LICENSE) (AGPL-3.0-only).
