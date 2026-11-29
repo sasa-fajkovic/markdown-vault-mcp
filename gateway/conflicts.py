@@ -70,6 +70,14 @@ def empty_folder(parts):
         return False
 
 
+def matching(folder, part):
+    try:
+        with files.directory(folder) as fd, os.scandir(fd) as entries:
+            return [folder + [entry.name] for entry in entries if folded(entry.name) == folded(part)]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
 def taken(existing):
     return ValueError(f"{existing} already exists with a name that differs only by letter case or Unicode form, "
                       "and synced copies cannot keep both apart. Use that exact name or choose a different one.")
@@ -83,20 +91,18 @@ def claim_name(path, state=None, source=None):
                          "then move it to the final name.")
     origin = files.path_parts(source) if source is not None else []
     stray = []
+    variants = []
     for depth, part in enumerate(parts):
-        folder = parts[:depth]
-        try:
-            with files.directory(folder) as fd, os.scandir(fd) as entries:
-                names = [entry.name for entry in entries if folded(entry.name) == folded(part)]
-        except (FileNotFoundError, NotADirectoryError):
-            names = []
-        exists = part in names
+        found = matching(parts[:depth], part)
+        exists = parts[:depth + 1] in found
         if exists and depth == len(parts) - 1:
             return
+        found += [item for variant in variants for item in matching(variant, part)]
         clashes = []
-        for name in names:
-            if name != part:
-                (stray if empty_folder(folder + [name]) else clashes).append(folder + [name])
+        for item in found:
+            if item != parts[:depth + 1]:
+                (stray if empty_folder(item) else clashes).append(item)
+        variants = clashes
         if exists:
             if clashes and folded("/".join(origin[:depth + 1])) != folded("/".join(parts[:depth + 1])):
                 both = " and ".join("/".join(item) for item in [parts[:depth + 1], *clashes])

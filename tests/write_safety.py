@@ -223,6 +223,7 @@ def check_name_retries(root):
 def check_folder_names(root):
     renamed = "changes only letter case or Unicode form does not sync reliably"
     both = "both exist with names that differ only by letter case or Unicode form"
+    taken = "already exists with a name that differs only by letter case or Unicode form"
     trailing = "drop a trailing dot or space"
     stale = server.create_file("Folders/Stale.md", "Stale\n")["revision"]
     first = server.create_file("Folders/Sub/A.md", "A\n")["revision"]
@@ -240,6 +241,8 @@ def check_folder_names(root):
         (root / "Folders" / folder / name).write_text(name)
     receipt(root, "4" * 32, "Folders/Sib/c.md")
     assert server.restore_file("4" * 32)["status"] == "restored"
+    rejected(ValueError, "Folders/sib/b.md " + taken, server.move_file, "Folders/Sib/c.md", "Folders/Sib/b.md",
+             server.read_file("Folders/Sib/c.md")["revision"])
     rejected(ValueError, "Folders/Sib and Folders/sib " + both, server.create_file, "Folders/Sib/new.md", "New\n")
     rejected(ValueError, "Folders/sib and Folders/Sib " + both, server.create_file, "Folders/sib/new.md", "New\n")
     rejected(ValueError, "Folders/Sib and Folders/sib " + both, server.move_file, "Folders/Stale.md", "Folders/Sib/Stale.md", stale)
