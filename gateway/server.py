@@ -350,7 +350,7 @@ def replace_section(path: str, section_id: int, revision: str, content: str) -> 
 def create_log_entry(folder: str, entry_id: str, content: str) -> dict:
     permission("create", locals(), *((folder,) if folder else ()))
     with write_lock:
-        return log_entries.create(folder, str(UUID(entry_id)), content, conflicts.guard)
+        return log_entries.create(folder, str(UUID(entry_id)), content, conflicts.guard, conflicts.claim_name)
 
 
 @mcp.tool(annotations=writes(destructive=False, idempotent=False), description="Create a descriptively named file in the relevant project or topic subfolder, creating missing folders as needed. Consult get_folder_instructions for the intended path. Keep supporting files with their project or topic and link them relative to the note. "
@@ -360,7 +360,7 @@ def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
     permission("create", locals(), path)
     files.check_placement(path)
     with write_lock:
-        conflicts.guard(path)
+        conflicts.claim_name(path, conflicts.guard(path))
         return files.save(path, content, encoding)
 
 
@@ -379,7 +379,7 @@ def move_file(path: str, destination: str, revision: str) -> dict:
     files.check_placement(destination)
     with write_lock:
         conflicts.guard(path)
-        conflicts.guard(destination)
+        conflicts.claim_name(destination, conflicts.guard(destination), path)
         return files.move(path, destination, revision)
 
 
@@ -395,7 +395,7 @@ def delete_file(path: str, revision: str) -> dict:
 def restore_file(restore_id: str) -> dict:
     with write_lock:
         path = permission("restore", {"restore_id": restore_id}, restore=True)
-        return files.restore(restore_id, conflicts.guard, path)
+        return files.restore(restore_id, conflicts.guard, path, lambda target: conflicts.claim_name(target, source=target))
 
 
 if __name__ == "__main__":

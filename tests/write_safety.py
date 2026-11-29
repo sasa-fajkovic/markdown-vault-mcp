@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -550,6 +551,104 @@ def check_trash(root):
     rejected(ValueError, "Archived bytes are unavailable", server.restore_file, expired)
 
 
+def check_name_collisions(root):
+    taken = "already exists with a name that differs only by letter case or Unicode form"
+    renamed = "changes only letter case or Unicode form does not sync reliably"
+    server.create_file("Projects/Straße.md", "Street\n")
+    rejected(ValueError, "Projects/Straße.md " + taken, server.create_file, "Projects/Strasse.md", "Other\n")
+    plan = server.create_file("Projects/Plan.md", "Plan\n")["revision"]
+    rejected(ValueError, "Projects/Plan.md " + taken, server.create_file, "Projects/plan.md", "Other\n")
+    rejected(ValueError, "Projects " + taken, server.create_file, "projects/Other.md", "Other\n")
+    rejected(ValueError, "Projects " + taken, server.create_log_entry, "PROJECTS", str(uuid.uuid4()), "Visit\n")
+    cafe = server.create_file("Projects/Caf\u00e9.md", "Composed\n")["revision"]
+    rejected(ValueError, "Projects/Caf\u00e9.md " + taken, server.create_file, "Projects/Cafe\u0301.md", "Decomposed\n")
+    rejected(ValueError, renamed, server.move_file, "Projects/Caf\u00e9.md", "Projects/Cafe\u0301.md", cafe)
+    rejected(ValueError, renamed, server.move_file, "Projects/Plan.md", "Projects/PLAN.md", plan)
+    rejected(ValueError, renamed, server.move_file, "Projects/Plan.md", "projects/Plan.md", plan)
+    rejected(ValueError, "Projects " + taken, server.move_file, "Projects/Plan.md", "projects/Other.md", plan)
+    assert not (root / "projects").exists() and not (root / "PROJECTS").exists()
+    interim = server.move_file("Projects/Plan.md", "Projects/Plan draft.md", plan)
+    final = server.move_file(interim["path"], "Projects/PLAN.md", interim["revision"])
+    assert (root / final["path"]).read_text() == "Plan\n"
+    receipt(root, "5" * 32, "Projects/Plan.md")
+    rejected(ValueError, "Projects/PLAN.md " + taken, server.restore_file, "5" * 32)
+    assert sorted(p.name for p in (root / "Projects").iterdir() if p.suffix == ".md") == sorted(
+        ["AGENTS.md", "Caf\u00e9.md", "Meeting.md", "PLAN.md", "Stra\u00dfe.md"])
+
+
+def check_name_retries(root):
+    ticket = "6" * 32
+    receipt(root, ticket, "Restored/Plan.md")
+    assert server.restore_file(ticket)["status"] == "restored"
+    interim = server.move_file("Restored/Plan.md", "Restored/Plan draft.md", server.read_file("Restored/Plan.md")["revision"])
+    server.move_file(interim["path"], "Restored/PLAN.md", interim["revision"])
+    assert server.restore_file(ticket)["status"] == "already_restored"
+    entry = str(uuid.uuid4())
+    server.create_log_entry("Logs", entry, "# Visit\n")
+    os.rename(root / "Logs", root / "LOGS")
+    assert server.create_log_entry("Logs", entry, "# Visit\n")["status"] == "already_recorded"
+
+
+def check_folder_names(root):
+    renamed = "changes only letter case or Unicode form does not sync reliably"
+    both = "exist with names that differ only by letter case or Unicode form, so edits"
+    taken = "already exists with a name that differs only by letter case or Unicode form"
+    trailing = "drop a trailing dot or space"
+    stale = server.create_file("Folders/Stale.md", "Stale\n")["revision"]
+    first = server.create_file("Folders/Sub/A.md", "A\n")["revision"]
+    rejected(ValueError, renamed, server.move_file, "Folders/Sub/A.md", "Folders/SUB/A.md", first)
+    interim = server.move_file("Folders/Sub/A.md", "Folders/Tmp/A.md", first)
+    assert (root / "Folders/Sub").is_dir()
+    server.move_file(interim["path"], "Folders/SUB/A.md", interim["revision"])
+    assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["SUB", "Tmp"]
+    rejected(ValueError, "file changed", server.move_file, "Folders/Stale.md", "Folders/Newdir/Stale.md", "v2-stale")
+    assert not (root / "Folders/Newdir").exists()
+    server.create_file("Folders/NEWDIR/y.md", "y\n")
+
+    for folder, name in (("Sib", "a.md"), ("sib", "b.md")):
+        (root / "Folders" / folder).mkdir()
+        (root / "Folders" / folder / name).write_text(name)
+    receipt(root, "4" * 32, "Folders/Sib/c.md")
+    assert server.restore_file("4" * 32)["status"] == "restored"
+    rejected(ValueError, "Folders/sib/b.md " + taken, server.move_file, "Folders/Sib/c.md", "Folders/Sib/b.md",
+             server.read_file("Folders/Sib/c.md")["revision"])
+    rejected(ValueError, "Folders/Sib and Folders/sib " + both, server.create_file, "Folders/Sib/new.md", "New\n")
+    rejected(ValueError, "Folders/sib and Folders/Sib " + both, server.create_file, "Folders/sib/new.md", "New\n")
+    rejected(ValueError, "Folders/Sib and Folders/sib " + both, server.move_file, "Folders/Stale.md", "Folders/Sib/Stale.md", stale)
+    server.move_file("Folders/Sib/a.md", "Folders/Sib/a2.md", server.read_file("Folders/Sib/a.md")["revision"])
+    server.move_file("Folders/sib/b.md", "Folders/Sib/b2.md", server.read_file("Folders/sib/b.md")["revision"])
+    server.create_file("Folders/Sib/new.md", "New\n")
+    assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["NEWDIR", "SUB", "Sib", "Tmp"]
+    (root / "Folders/Kind").mkdir()
+    (root / "Folders/kind").write_text("kind\n")
+    rejected(ValueError, "Folders/Kind and Folders/kind " + both, server.create_file, "Folders/Kind/new.md", "New\n")
+
+    for name in ("Folders/Plan.md.", "Folders/Plan.md ", "Folders/Notes /x.md", "Folders/Notes./x.md"):
+        rejected(ValueError, trailing, server.create_file, name, "x\n")
+    rejected(ValueError, trailing, server.move_file, "Folders/Stale.md", "Folders/Stale.md.", stale)
+    (root / "Folders/Legacy.").mkdir()
+    (root / "Folders/Old.md.").write_text("Old\n")
+    server.create_file("Folders/Legacy./x.md", "x\n")
+    server.move_file("Folders/Old.md.", "Folders/Old.md", server.read_file("Folders/Old.md.")["revision"])
+    receipt(root, "2" * 32, "Folders/Kept./Old.md ")
+    assert server.restore_file("2" * 32)["status"] == "restored"
+    rejected(ValueError, trailing, server.create_file, "Folders/Kept./New.md.", "x\n")
+    assert not (root / "Folders/Notes ").exists() and not (root / "Folders/Notes.").exists()
+
+
+def check_syncing_names(root):
+    syncing = "still has a live file at this name or a letter-case variant"
+    live = {"state": "no_known_conflict", "remote_document": True, "remote_deleted": False}
+    source = server.create_file("Remote/Source.md", "Source\n")["revision"]
+    with patch.object(server.conflicts, "guard", return_value=live):
+        rejected(ValueError, syncing, server.create_file, "Remote/PLAN.md", "x\n")
+        rejected(ValueError, syncing, server.move_file, "Remote/Source.md", "Remote/PLAN.md", source)
+        rejected(ValueError, syncing, server.create_log_entry, "Remote", str(uuid.uuid4()), "# Remote\n")
+        rejected(FileExistsError, "File exists", server.create_file, "Remote/Source.md", "x\n")
+    assert sorted(p.name for p in (root / "Remote").iterdir()) == ["Source.md"]
+    server.create_file("Remote/PLAN.md", "x\n")
+
+
 def run_edit_purge(days, *flags):
     output = io.StringIO()
     with patch.object(sys, "argv", ["policy.py", "purge-edits", "--older-than-days", str(days), *flags]):
@@ -687,6 +786,10 @@ def main():
             check_approval_window(vault)
             check_archives(vault)
             check_trash(vault)
+            check_name_collisions(vault)
+            check_name_retries(vault)
+            check_folder_names(vault)
+            check_syncing_names(vault)
             for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
                           check_section_boundaries, check_tables, check_stale_revisions, check_instruction_race,
                           check_unreadable_entries, check_edit_purge):
@@ -696,7 +799,7 @@ def main():
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
           "directory sync and its failures, section outlines and boundaries, tables, stale revisions, instruction "
-          "races, unreadable entries, edit retention and both archive purges passed.")
+          "races, unreadable entries, new-name checks, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":

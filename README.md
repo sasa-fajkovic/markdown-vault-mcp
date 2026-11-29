@@ -176,11 +176,15 @@ The gateway gives agents built-in instructions about paths, links, folder rules 
 
 `edit_file` replaces a complete file. For one heading, list the sections and use `replace_section` with the returned section ID and revision. A stale revision requires a reread. The observer checks CouchDB for known competing revisions before a write. An edit on an offline device can still arrive later. A conflict blocks ordinary changes to that path. Read the competing versions before merging.
 
+New names must stay distinct on every device. Creating, moving, restoring or logging to a file or folder name is refused when it differs from an existing one only by letter case or Unicode form. An empty variant folder does not block the name and is removed. A new name ending with a dot or space is refused because Windows drops it, but a deleted file can still be restored to its original path. A new name is also refused while the sync server still holds a live file under it or a letter-case variant. Retry once that change has synced. To change only the case of a name, move the file to a different name, wait until `sync_status` on the old path reports `remote_deleted`, then move it to the final name. Renaming a folder this way can leave a visible conflict on a case-insensitive device that the gateway cannot merge. Resolve it on that device.
+
+When two variant folders both hold files, neither accepts new files or log entries. A deleted file can still be restored to its original path in either folder, and a file from either folder can be moved to a new name in either one. A restore or move is refused when a variant folder already holds that name. Moving a file to the same name in the other folder is a case-only rename and is also refused. To merge the folders, move every file out of one of them to a distinct name, wait until `sync_status` reports the old paths deleted, then move the files to their final names.
+
 For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
 
 ## History, backup and recovery
 
-An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when free. Obsidian and direct filesystem deletions have their own behavior.
+An agent deletion archives the exact bytes in the server vault’s hidden `.brain-mcp-trash` directory and returns a restore ID. The gateway checks those bytes against the synced copy and submits the deletion against that specific CouchDB revision. A `confirmed` receipt means CouchDB recorded the deletion and the mirror has removed the path. `remote_confirmed_check_mirror` means CouchDB recorded the deletion while the mirror still showed a file. Check its current contents before taking further action. Offline devices receive changes when they reconnect. After a lost reply, retry the same path and revision. Receipts from older versions may return `legacy_unverified`. Call `restore_file` with that ID to recover the file at its original path when it is free and the naming rules above allow it. Obsidian and direct filesystem deletions have their own behavior.
 
 To preview removal of trash payloads confirmed more than 90 days ago, run `docker compose exec -T gateway python policy.py purge-trash --older-than-days 90`. Add `--apply` to remove eligible payloads. The command keeps receipt metadata and skips legacy, unconfirmed and interrupted restores. Purged bytes require history or backup recovery. Trash stays intact until the operator runs a purge.
 
@@ -209,6 +213,13 @@ docker compose exec -T gateway python - < tests/smoke.py
 ```
 
 The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
+
+To check conflict handling, the first command makes two temporary LiveSync CLI databases in the observer image write competing versions of a note under a unique `Examples/Conflict-…` folder and prints its path. The second checks that the gateway reports the conflict and refuses ordinary writes, reads both versions, merges them, and verifies a single surviving revision whose decrypted content and mirror file equal the merged text:
+
+```sh
+note=$(docker compose run --rm --no-deps -T -v /tmp -v "$PWD/tests/conflict_writers.cjs:/conflict.cjs:ro" --entrypoint node observer /conflict.cjs)
+docker compose exec -T gateway python - "$note" < tests/conflict_merge.py
+```
 
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
 

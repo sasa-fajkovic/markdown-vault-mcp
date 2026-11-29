@@ -401,12 +401,13 @@ def scan(query=None, offset=0, limit=100):
 
 
 def move(path, destination, expected):
-    with parent(path) as (source_fd, name), parent(destination, create=True) as (dest_fd, dest):
+    with parent(path) as (source_fd, name):
         check(source_fd, name, expected)
-        move_exclusive(source_fd, name, dest_fd, dest)
-        os.fsync(dest_fd)
-        os.fsync(source_fd)
-        _, moved = snapshot(dest_fd, dest)
+        with parent(destination, create=True) as (dest_fd, dest):
+            move_exclusive(source_fd, name, dest_fd, dest)
+            os.fsync(dest_fd)
+            os.fsync(source_fd)
+            _, moved = snapshot(dest_fd, dest)
     return {"path": destination, "revision": moved}
 
 
@@ -507,7 +508,7 @@ def restore_path(ticket):
             return json.loads(read_bytes(fd, ticket + ".json"))
 
 
-def restore(ticket, guard, expected_path=None):
+def restore(ticket, guard, expected_path, claim):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
         raise ValueError("Invalid restore ID")
     metadata = ticket + ".json"
@@ -560,6 +561,7 @@ def restore(ticket, guard, expected_path=None):
         else:
             if not stat.S_ISREG(stored.st_mode):
                 raise ValueError("Expected a regular file in the trash")
+            claim(path)
             with parent(path, create=True) as (dest_fd, name):
                 try:
                     os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
