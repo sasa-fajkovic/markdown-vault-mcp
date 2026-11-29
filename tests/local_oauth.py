@@ -292,7 +292,7 @@ async def exercise(directory):
                 assert (await owner_browser.post(login, headers=owner_address, data={**form, "password": password})).status_code == 303
         set_password()
 
-    async def check_token_budgets(client, other, pair, other_pair):
+    async def check_token_budgets(client, other, pair, other_pair, victim):
         now = [50_000]
         routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
         with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
@@ -310,6 +310,19 @@ async def exercise(directory):
             assert (await renew(other, other_pair)).status_code == 200
         limited = audit.events("oauth_rate_limited")
         assert len(limited) == 1 and 'route="/token"' in limited[0] and "rejected=1" in limited[0]
+        with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            now[0] += 600
+            thief = await renew(client, victim)
+            assert thief.status_code == 200, thief.text
+            thief = thief.json()
+            assert await auth.load_access_token(thief["access_token"])
+            flood = [(await browser.post("/token", data={"grant_type": "refresh_token", "client_id": client,
+                                                         "refresh_token": f"notes_junk{index}"})).status_code for index in range(4)]
+            assert flood[-1] == 429, flood
+            replayed = await renew(client, victim)
+            assert replayed.status_code in (400, 401) and replayed.json()["error"] == "invalid_grant", replayed.text
+            assert not await auth.load_access_token(thief["access_token"])
+            await tools(thief, 401)
 
     def check_schema_adoption():
         with tempfile.TemporaryDirectory() as old_state:
@@ -409,7 +422,7 @@ async def exercise(directory):
             await tools(new_pair,401)
             await check_portal(client, first_uri, other, second_uri)
             await check_sign_in_limits(client, first_uri)
-            budget_pairs = [await connect(client, first_uri), await connect(other, second_uri)]
+            budget_pairs = [await connect(client, first_uri), await connect(other, second_uri), await connect(client, first_uri)]
     await check_token_budgets(client, other, *budget_pairs)
 
     joined = "\n".join(audit.lines)
@@ -430,4 +443,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, audit lines, per-client token budgets, schema adoption and legacy cleanup.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, audit lines, per-client token budgets, replay under flood, schema adoption and legacy cleanup.")

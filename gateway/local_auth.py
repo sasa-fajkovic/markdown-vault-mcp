@@ -36,7 +36,7 @@ from owner_portal import HEADERS, OwnerPortal, digest
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
 SCOPES = ["openid", "offline_access"]
-GRANT_KINDS = {"authorization_code": "code", "refresh_token": "refresh"}
+GRANT_KINDS = {"authorization_code": ("code", "used-code"), "refresh_token": ("refresh", "used")}
 SCHEMA = (
     (
         "CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER)",
@@ -93,6 +93,7 @@ class LocalAuth(OAuthProvider):
             audit("legacy_cleanup_unavailable", logging.WARNING)
         self.address_header = address_header()
         self.backoff = SignInBackoff()
+        self.read_only = None
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "local-oauth.sqlite"
@@ -108,6 +109,12 @@ class LocalAuth(OAuthProvider):
                 for statement in statements:
                     db.execute(statement)
                 db.execute(f"PRAGMA user_version={number}")
+
+    def reader(self):
+        if self.read_only is None:
+            self.read_only = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5,
+                                             check_same_thread=False, isolation_level=None)
+        return self.read_only
 
     @contextmanager
     def db(self, *, write=True):
@@ -141,8 +148,10 @@ class LocalAuth(OAuthProvider):
     async def holds_grant(self, client_id, grant_type, secret):
         if grant_type == "refresh_token" and self.legacy and not secret.startswith("notes_"):
             return await proxy_holds_grant(self.legacy, client_id, grant_type, secret)
-        with self.db(write=False) as db:
-            return self.lookup(db, secret, GRANT_KINDS.get(grant_type), client_id) is not None
+        row = self.reader().execute("""SELECT g.subject FROM tokens t JOIN grants g ON g.id=t.grant_id
+            WHERE t.hash=? AND t.kind IN (?,?) AND t.expires>? AND g.client=?""",
+                                    (digest(secret), *GRANT_KINDS[grant_type], time.time(), client_id)).fetchone()
+        return bool(row) and row[0] in self.subjects
 
     def agent(self, client):
         redirects = client.redirect_uris or []

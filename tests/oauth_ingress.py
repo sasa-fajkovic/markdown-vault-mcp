@@ -5,6 +5,7 @@ import importlib
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -221,6 +222,7 @@ async def test_limits(server):
 
 
 async def test_client_budgets(server):
+    from fastmcp.server.auth.oauth_proxy.models import ClientCode
     from oauth_limits import ROUTES
 
     auth = server.auth
@@ -232,21 +234,31 @@ async def test_client_budgets(server):
     with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
         app = server.mcp.http_app(middleware=server.HTTP_MIDDLEWARE, stateless_http=True)
         async with AsyncClient(transport=ASGITransport(app), base_url=str(auth.base_url)) as client:
-            registered = (await client.post("/register", json={
-                "redirect_uris": [callback], "token_endpoint_auth_method": "none",
-                "grant_types": ["authorization_code", "refresh_token"]})).json()["client_id"]
+            async def register():
+                return (await client.post("/register", json={
+                    "redirect_uris": [callback], "token_endpoint_auth_method": "none",
+                    "grant_types": ["authorization_code", "refresh_token"]})).json()["client_id"]
+
+            def exchange(client_id, code):
+                return {"client_id": client_id, "grant_type": "authorization_code", "code": code,
+                        "code_verifier": "v" * 43, "redirect_uri": callback}
+
+            registered = await register()
             for _ in range(2):
                 assert (await client.post("/token", data={})).status_code == 401
             assert (await client.post("/token", data={})).status_code == 429
             stolen = auth.jwt_issuer.issue_refresh_token(client_id="another-client", scopes=["openid"], jti="other", expires_in=600)
-            for junk in ({"client_id": "unregistered", "grant_type": "authorization_code", "code": "junk"},
-                         {"client_id": registered, "grant_type": "refresh_token", "refresh_token": "junk"},
-                         {"client_id": registered, "grant_type": "refresh_token", "refresh_token": stolen}):
-                assert (await client.post("/token", data=junk)).status_code == 429
-            exchange = await client.post("/token", data={
-                "client_id": registered, "grant_type": "authorization_code", "code": "expired",
-                "code_verifier": "v" * 43, "redirect_uri": callback})
-            assert exchange.status_code in (400, 401) and exchange.json()["error"] == "invalid_grant", exchange.text
+            junk = [exchange("unregistered", "junk"), exchange(os.environ["OIDC_ID"], "junk"),
+                    {"client_id": registered, "grant_type": "refresh_token", "refresh_token": "junk"},
+                    {"client_id": registered, "grant_type": "refresh_token", "refresh_token": stolen},
+                    *[exchange(registered, f"junk-{index}") for index in range(120)]]
+            assert {(await client.post("/token", data=data)).status_code for data in junk} == {429}
+            code = "fixture-code"
+            await auth._code_store.put(key=code, value=ClientCode(
+                code=code, client_id=registered, redirect_uri=callback, code_challenge="c" * 43, code_challenge_method="S256",
+                scopes=["openid"], idp_tokens={}, expires_at=time.time() + 300, created_at=time.time()), ttl=300)
+            planted = await client.post("/token", data=exchange(registered, code))
+            assert planted.status_code in (400, 401) and planted.json()["error"] == "invalid_grant", planted.text
             refresh = auth.jwt_issuer.issue_refresh_token(client_id=registered, scopes=["openid"], jti="fixture", expires_in=600)
             renewal = {"client_id": registered, "grant_type": "refresh_token", "refresh_token": refresh}
             response = await client.post("/token", data=renewal)
@@ -256,8 +268,15 @@ async def test_client_budgets(server):
             for _ in range(2):
                 assert (await client.post("/token", data={})).status_code == 401
             assert (await client.post("/token", data={})).status_code == 429
+            attackers = []
+            for _ in range(10):
+                now[0] += 300
+                attackers.append(await register())
+            reached = [status for attacker in attackers for index in range(60)
+                       if (status := (await client.post("/token", data=exchange(attacker, f"junk-{index}"))).status_code) != 429]
+            assert len(reached) <= 2, reached
     limited = [line for line in audit.lines if line.startswith("event=oauth_rate_limited ")]
-    assert len(limited) == 2 and "rejected=1" in limited[0] and "rejected=5" in limited[1], limited
+    assert len(limited) >= 2 and "rejected=1" in limited[0], limited
     assert all('route="/token"' in line and "address=null" in line for line in limited)
 
 
@@ -346,7 +365,8 @@ async def main():
             await test_client_budgets(server)
             await test_address_budgets()
     print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, ingress limits, per-client token budgets, "
-          "per-address budgets with a shared ceiling, scoped address rejection, and bounded budget tables.")
+          "code-checked exchanges, per-address budgets with a shared ceiling, scoped address rejection, "
+          "and bounded budget tables.")
 
 
 if __name__ == "__main__":

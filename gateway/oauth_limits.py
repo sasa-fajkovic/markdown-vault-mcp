@@ -27,6 +27,7 @@ BODY_TIMEOUT_SECONDS = 10
 MAX_TRACKED_BUDGETS = 4096
 SHARED_CEILING_FACTOR = 4
 MAX_CLIENT_ID_CHARS = 255
+MAX_CODE_CHARS = 128
 MAX_ADDRESS_CHARS = 45
 REJECTION_LOG_SECONDS = 60
 MAX_SIGN_IN_FAILURES = 5
@@ -98,7 +99,11 @@ async def proxy_holds_grant(provider, client_id, grant_type, secret):
             return provider.jwt_issuer.verify_token(secret, expected_token_use="refresh").get("client_id") == client_id
         except JoseError:
             return False
-    return await provider.get_client(client_id) is not None
+    if len(secret) > MAX_CODE_CHARS:
+        return False
+    client = await provider.get_client(client_id)
+    code = client and await provider.load_authorization_code(client, secret)
+    return bool(code) and code.client_id == client_id
 
 
 class SignInBackoff:
