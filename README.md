@@ -58,6 +58,7 @@ These steps use the default gateway password. For an existing identity provider,
    | `DEVICE_URL` | Private HTTPS origin your devices will use to reach CouchDB, including the port. Use the address printed by Tailscale Serve. |
    | `COUCHDB_USER`, `COUCHDB_PASSWORD` | Database administrator login. Generate a new password locally, for example with `openssl rand -hex 32`. |
    | `VAULT_DIR`, `PAIRING_DIR` | Local directories for vault files and private pairing materials. Defaults live under the ignored `local/` directory. |
+   | `MCP_EXTRA_INSTRUCTIONS`, `MCP_REJECTED_FOLDER_NAMES` | Optional and empty by default. Your own text for the agent instructions, and folder names where agents may not create or move files. See [Tools](#tools). |
 
 3. Make the CouchDB listener available to your devices. On the Tailscale host that runs Docker, an example is `tailscale serve --bg --https=8444 http://127.0.0.1:15984`. Check the URL with `tailscale serve status` and restrict access to the intended devices in your tailnet policy. Configure your public reverse proxy to forward the entire gateway origin to `http://127.0.0.1:18080` on the Docker host. OAuth discovery, registration and callback routes all use that origin. Keep the CouchDB origin private. [Tailscale Serve documentation](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
@@ -151,6 +152,10 @@ On first use after upgrade, the gateway removes old approval bodies, rebuilds th
 | Inspect and resolve sync conflicts | `sync_status`, `list_conflicts`, `read_conflict_versions`, `merge_conflict` |
 
 Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+
+By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case, are then rejected.
+
+The gateway gives agents built-in instructions about paths, links, folder rules and conflicts. To add your own conventions, set `MCP_EXTRA_INSTRUCTIONS` in `.env` to plain text on one line, up to 2,000 characters. The gateway appends it to the built-in instructions. Run `docker compose up -d gateway` after changing either value.
 
 `edit_file` replaces a complete file. For one heading, list the sections and use `replace_section` with the returned section ID and revision. A stale revision requires a reread. The observer checks CouchDB for known competing revisions before a write. An edit on an offline device can still arrive later. A conflict blocks ordinary changes to that path. Read the competing versions before merging.
 

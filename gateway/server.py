@@ -72,6 +72,13 @@ class VaultAuth(OIDCProxy):
         })
 
 
+def operator_instructions():
+    text = os.getenv("MCP_EXTRA_INSTRUCTIONS", "").strip()
+    if len(text) > 2000 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise ValueError("Set MCP_EXTRA_INSTRUCTIONS to at most 2000 characters of plain text on one line")
+    return " " + text if text else ""
+
+
 def external_auth():
     return VaultAuth(
         config_url=DISCOVERY,
@@ -118,10 +125,9 @@ mcp = FastMCP(
         "For example, save a diagram to Projects/Garden/Design/planting-plan.svg. "
         "Link or embed new local files using paths relative to the note. "
         "Preserve existing link and embed conventions when editing, including [[wikilinks]] and ![[attachments]]. "
-        "For diagrams that need a custom layout or collaborative editing, use the self-hosted Excalidraw connector "
-        "when available. Link to the editable drawing using its URL. When an inline preview helps, save an SVG or PNG "
-        "export in the vault and embed it using a path relative to the note. Refresh that same file when you update "
-        "the drawing. Avoid iframe embeds. When starting work in a folder, consult get_folder_instructions "
+        "When a diagram lives in an external drawing tool, link to the editable drawing using its URL. When an inline "
+        "preview helps, save an SVG or PNG export in the vault and embed it using a path relative to the note. Refresh "
+        "that same file when you update the drawing. Avoid iframe embeds. When starting work in a folder, consult get_folder_instructions "
         "for the target path or use the folder_instructions returned by a Markdown read. Rules are ordered "
         "from the vault root to the target folder; more specific conventions take precedence. An optional "
         "README.md describes its own folder. Read it when you need context. Use read_lines for long notes, including decisions before the first heading. Use section tools for targeted edits. "
@@ -129,11 +135,13 @@ mcp = FastMCP(
         "a change to folder instructions. On a stale revision, reread and reapply the intended change. On a sync "
         "conflict, read all versions and preserve independent edits. Ask the user when factual decisions conflict "
         "or deletion intent is unclear. After merging, verify the mirror content before making further edits."
+        + operator_instructions()
     ),
     auth=auth,
 )
 write_lock = threading.Lock()
 Encoding = Literal["text", "base64"]
+REJECTED_FOLDERS = " or ".join(files.rejected_folders())
 
 
 def identity():
@@ -322,7 +330,9 @@ def create_log_entry(folder: str, entry_id: str, content: str) -> dict:
         return log_entries.create(folder, str(UUID(entry_id)), content, conflicts.guard)
 
 
-@mcp.tool(description="Create a descriptively named file in the relevant project or topic subfolder, creating missing folders as needed. Consult get_folder_instructions for the intended path. Keep supporting files with their project or topic and link them relative to the note. Generic Attachments folders and existing destinations are rejected.")
+@mcp.tool(description="Create a descriptively named file in the relevant project or topic subfolder, creating missing folders as needed. Consult get_folder_instructions for the intended path. Keep supporting files with their project or topic and link them relative to the note. "
+          + (f"Generic {REJECTED_FOLDERS} folders and existing destinations are rejected." if REJECTED_FOLDERS
+             else "Existing destinations are rejected."))
 def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
     permission("create", locals(), path)
     files.check_placement(path)
@@ -339,7 +349,8 @@ def edit_file(path: str, revision: str, content: str, encoding: Encoding = "text
         return files.save(path, content, encoding, revision)
 
 
-@mcp.tool(description="Rename or move one file to an unused destination. Follow the destination folder conventions and use the relevant project or topic folder. Generic Attachments folders are rejected as destinations.")
+@mcp.tool(description="Rename or move one file to an unused destination. Follow the destination folder conventions and use the relevant project or topic folder."
+          + (f" Generic {REJECTED_FOLDERS} folders are rejected as destinations." if REJECTED_FOLDERS else ""))
 def move_file(path: str, destination: str, revision: str) -> dict:
     permission("move", locals(), path, destination)
     files.check_placement(destination)
