@@ -40,7 +40,7 @@ def owner_app(auth, middleware):
 
 def start_owner_server(auth, middleware):
     path = Path(os.environ.get("MCP_OWNER_SOCKET", "/state/owner.sock"))
-    if path.exists():
+    if os.path.lexists(path):
         if not stat.S_ISSOCK(path.lstat().st_mode):
             raise ValueError("Owner socket path is already in use")
         path.unlink()
