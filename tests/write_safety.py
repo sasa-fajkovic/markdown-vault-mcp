@@ -222,7 +222,7 @@ def check_name_retries(root):
 
 def check_folder_names(root):
     renamed = "changes only letter case or Unicode form does not sync reliably"
-    both = "both exist with names that differ only by letter case or Unicode form"
+    both = "exist with names that differ only by letter case or Unicode form, so edits"
     taken = "already exists with a name that differs only by letter case or Unicode form"
     trailing = "drop a trailing dot or space"
     stale = server.create_file("Folders/Stale.md", "Stale\n")["revision"]
@@ -250,6 +250,9 @@ def check_folder_names(root):
     server.move_file("Folders/sib/b.md", "Folders/Sib/b2.md", server.read_file("Folders/sib/b.md")["revision"])
     server.create_file("Folders/Sib/new.md", "New\n")
     assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["NEWDIR", "SUB", "Sib", "Tmp"]
+    (root / "Folders/Kind").mkdir()
+    (root / "Folders/kind").write_text("kind\n")
+    rejected(ValueError, "Folders/Kind and Folders/kind " + both, server.create_file, "Folders/Kind/new.md", "New\n")
 
     for name in ("Folders/Plan.md.", "Folders/Plan.md ", "Folders/Notes /x.md", "Folders/Notes./x.md"):
         rejected(ValueError, trailing, server.create_file, name, "x\n")

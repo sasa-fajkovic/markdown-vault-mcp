@@ -105,10 +105,11 @@ def claim_name(path, state=None, source=None):
         variants = clashes
         if exists:
             if clashes and folded("/".join(origin[:depth + 1])) != folded("/".join(parts[:depth + 1])):
-                both = " and ".join("/".join(item) for item in [parts[:depth + 1], *clashes])
-                raise ValueError(f"{both} both exist with names that differ only by letter case or Unicode form, so edits "
-                                 "from some devices will not sync. Merge them before adding files: move the files out of "
-                                 "one, wait until sync_status reports their old paths deleted, then move them into the other.")
+                names = " and ".join("/".join(item) for item in [parts[:depth + 1], *clashes])
+                raise ValueError(f"{names} exist with names that differ only by letter case or Unicode form, so edits "
+                                 "from some devices will not sync. Keep only one of these names before adding files: move "
+                                 "each file at or inside the others to a distinct name, wait until sync_status reports the "
+                                 "old paths deleted, then move the files to their final place.")
             continue
         if part.endswith((".", " ")) and source != path:
             raise ValueError("Windows devices drop a trailing dot or space from file and folder names, so this name would "
