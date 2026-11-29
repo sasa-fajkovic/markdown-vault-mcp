@@ -58,7 +58,7 @@ class Note:
         first = 0
         if self.lines and self.lines[0].strip() == "---":
             first = next((i + 1 for i in range(1, len(self.lines)) if self.lines[i].rstrip() in ("---", "...")), 0)
-        tokens = MarkdownIt("commonmark").disable("inline").parse("".join(self.lines[first:]))
+        tokens = MarkdownIt("commonmark").enable("table").disable("inline").parse("".join(self.lines[first:]))
         self.sections = {}
         parents = []
         for index, token in enumerate(tokens):

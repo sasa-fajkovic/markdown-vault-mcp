@@ -304,6 +304,14 @@ def check_outlines(root):
                                            "Part\n----\nAlso kept.\n\n```\n# fenced\nNot a title\n===\n```\n")
 
 
+def check_tables(root):
+    path = "Tables.md"
+    server.create_file(path, "# Data\n\n| a | b |\n|---|---|\n| 1 | 2 |\n---\nAfter the rule.\n\n| c | d |\n|---|---|\n"
+                             "| 3 | 4 |\n## Totals\nSum.\n\nOption a | option b\n---\nChosen.\n")
+    assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["sections"]] == [
+        (1, "Data", 1), (12, "Totals", 2), (15, "Option a | option b", 2)]
+
+
 def check_unreadable_entries(root):
     assert os.geteuid(), "Run this check as the unprivileged gateway user"
     note = "Shared/Topic/Note.md"
@@ -504,13 +512,13 @@ def main():
             check_archives(vault)
             check_trash(vault)
             for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
-                          check_unreadable_entries, check_edit_purge):
+                          check_tables, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync, section outlines, unreadable entries, edit retention and both archive purges passed.")
+          "directory sync, section outlines, tables, unreadable entries, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
