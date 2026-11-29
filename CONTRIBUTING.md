@@ -14,7 +14,7 @@ Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) before o
 
 Dependabot does not propose these upgrades. Make each one by hand, in a single pull request:
 
-- **Python minor or major version.** Change the base image in `gateway/Dockerfile` and regenerate `gateway/requirements.txt` for the new interpreter with the [lock refresh procedure](docs/deployment.md#update-dependencies).
+- **Python minor or major version.** Change the base image in `gateway/Dockerfile` and regenerate `gateway/requirements.txt` for the new interpreter with the [lock refresh procedure](docs/deployment.md#update-dependencies). The procedure names Python 3.15; replace it with the new version, including the `--python` flag.
 - **LiveSync CLI.** Change the `x-sync` image in `compose.yaml` and the bundle SHA-256 in both `sync/observer.cjs` and `sync/provision.cjs`. Review their private API calls against the new bundle. CI fails when the image and the two hashes disagree.
 
 ## Keep private details out

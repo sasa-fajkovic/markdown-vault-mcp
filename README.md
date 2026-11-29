@@ -190,7 +190,7 @@ The check writes synthetic notes under a unique `Examples/Smoke-…` folder, use
 
 The observer and provisioner use the pinned LiveSync CLI bundle to work with encrypted revisions and setup profiles. Updating the LiveSync image requires checking the corresponding bundle hash and retesting pairing, replication and conflict handling together.
 
-[Dependabot](.github/dependabot.yml) checks the gateway’s Python packages and base image and the Compose images weekly. The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
+[Dependabot](.github/dependabot.yml) checks weekly for updates to the gateway’s Python packages, digest refreshes of its base image, the CouchDB image and the GitHub Actions used by CI. Python minor or major upgrades and LiveSync CLI upgrades are manual; see [Update dependencies](docs/deployment.md#update-dependencies). The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
 
 ## License
 

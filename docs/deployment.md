@@ -28,9 +28,9 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 
 ## Update dependencies
 
-Dependabot checks the gateway Python requirements, the gateway base image, the CouchDB image in the root Compose file and the GitHub Actions used by CI. Keep image tags and digests together.
+Dependabot checks the gateway Python requirements, digest refreshes of the gateway base image, the CouchDB image in the root Compose file and the GitHub Actions used by CI. Keep image tags and digests together.
 
-Two upgrades are manual, and Dependabot does not propose them. For a Python minor or major version, change the base image in `gateway/Dockerfile` and refresh the lock below in the same pull request. For LiveSync CLI, change the `x-sync` image in `compose.yaml` and the bundle SHA-256 in `sync/observer.cjs` and `sync/provision.cjs` together. Review the observer's and provisioner's private API calls against the new CLI, then rerun the disposable smoke check before upgrading. CI fails when the bundle in the pinned image does not match both hashes.
+Two upgrades are manual, and Dependabot does not propose them. For a Python minor or major version, change the base image in `gateway/Dockerfile` and refresh the lock below in the same pull request, replacing 3.15 with the new version in the instructions and the `--python` flag. For LiveSync CLI, change the `x-sync` image in `compose.yaml` and the bundle SHA-256 in `sync/observer.cjs` and `sync/provision.cjs` together. Review the observer's and provisioner's private API calls against the new CLI, then rerun the disposable smoke check before upgrading. CI fails when the bundle in the pinned image does not match both hashes.
 
 For a manual Python lock refresh, use uv on Linux with Python 3.15. Copy the current pins to a temporary input and edit the packages you are updating. If the new version requires a transitive dependency change, adjust its pin as well. These commands were verified with uv 0.13.10. [uv lock documentation](https://docs.astral.sh/uv/pip/compile/)
 

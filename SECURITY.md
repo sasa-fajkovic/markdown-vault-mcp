@@ -22,5 +22,6 @@ Only the latest commit on `main` is supported. Fixes land on `main`; there are n
 - the MCP gateway in `gateway/`
 - the LiveSync conflict observer and provisioner in `sync/`
 - the Compose deployment in `compose.yaml`, including its isolation and hardening settings
+- the vault history capture script in `history/capture.sh`
 
 Report vulnerabilities in CouchDB, Self-hosted LiveSync, FastMCP, Tailscale or Obsidian to those projects, unless the way this repository configures or calls them causes the problem. Your own reverse proxy, tunnel, DNS and host configuration are out of scope.
