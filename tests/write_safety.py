@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -201,12 +202,57 @@ def check_archives(root):
         aged = time.time() - files.EDIT_ARCHIVE_MIN_AGE - 60
         os.utime(oldest, (aged, aged))
         with patch.object(files, "EDIT_ARCHIVE_MAX_BYTES", sum(item.stat().st_size for item in bundles[1:])):
-            rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
+            rejected(ValueError, "python policy.py purge-edits --older-than-days DAYS --allow-recent",
+                     server.edit_file, path, current, "next")
         assert archived(root) == entries and (root / path).read_bytes() == b""
         server.edit_file(path, current, "next")
     del entries[aged_revision]
     entries[current] = (path, b"")
     assert archived(root) == entries
+
+
+def check_unchanged_edits(root):
+    path = "Unchanged.md"
+    original = "# Unchanged\n\n## Keep\nSame bytes.\n"
+    version = server.create_file(path, original)["revision"]
+    before = (root / path).stat()
+    unchanged = {"path": path, "revision": version}
+    assert server.edit_file(path, version, original) == unchanged
+    assert server.edit_file(path, version, base64.b64encode(original.encode()).decode(), "base64") == unchanged
+    section = server.list_sections(path)["sections"][1]
+    body = server.read_section(path, section["section_id"], version)["content"]
+    assert server.replace_section(path, section["section_id"], version, body) == unchanged
+    after = (root / path).stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+    assert not (root / files.EDIT_ARCHIVE).exists()
+    rejected(ValueError, "file changed", server.edit_file, path, "v2-" + "0" * 64, original)
+    changed = server.edit_file(path, version, original + "More.\n")["revision"]
+    assert changed != version and archived(root) == {version: (path, original.encode())}
+
+
+def check_archive_format(root):
+    path = "Large.md"
+    previous = "Repeated planning line.\n" * 40000
+    version = server.create_file(path, previous)["revision"]
+    server.edit_file(path, version, "Short.\n")
+    bundle_path, = (root / files.EDIT_ARCHIVE).glob("*.zip")
+    with zipfile.ZipFile(bundle_path) as bundle:
+        assert bundle.namelist() == ["metadata.json", "content"]
+        assert {item.compress_type for item in bundle.infolist()} == {zipfile.ZIP_DEFLATED}
+        assert json.loads(bundle.read("metadata.json")) == {"path": path, "revision": version}
+        assert bundle.read("content") == previous.encode()
+    assert bundle_path.stat().st_size < len(previous) // 100
+    legacy = "Legacy.md"
+    stored = b"Archived by an earlier gateway.\n"
+    revision = server.create_file(legacy, stored.decode())["revision"]
+    legacy_path = root / files.EDIT_ARCHIVE / (hashlib.sha256((legacy + "\0" + revision).encode()).hexdigest() + ".zip")
+    with zipfile.ZipFile(legacy_path, "w") as bundle:
+        bundle.writestr("metadata.json", json.dumps({"path": legacy, "revision": revision}))
+        bundle.writestr("content", stored)
+    server.edit_file(legacy, revision, "Rewritten.\n")
+    with zipfile.ZipFile(legacy_path) as bundle:
+        assert {item.compress_type for item in bundle.infolist()} == {zipfile.ZIP_STORED}
+    assert archived(root) == {version: (path, previous.encode()), revision: (legacy, stored)}
 
 
 def check_trash(root):
@@ -260,7 +306,8 @@ def check_edit_purge(root):
         errors = io.StringIO()
         with redirect_stderr(errors):
             rejected(SystemExit, "2", run_edit_purge, 6, "--apply")
-        assert "at least 7 whole days" in errors.getvalue()
+            rejected(SystemExit, "2", run_edit_purge, -1, "--allow-recent", "--apply")
+        assert "at least 7 whole days" in errors.getvalue() and "--allow-recent" in errors.getvalue()
         assert archived(root) == initial
         renamed = root / "SavedArchives"
         directory.rename(renamed)
@@ -283,8 +330,15 @@ def check_edit_purge(root):
         foreign.unlink()
         assert run_edit_purge(7, "--apply") == {"purged": 1}
         assert run_edit_purge(7, "--apply") == {"purged": 0}
-    assert not old.exists()
-    assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+        assert not old.exists()
+        assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+        assert run_edit_purge(6, "--allow-recent") == {"eligible": 1}
+        assert {path for path, _ in archived(root).values()} == {"Recent.md", "Boundary.md"}
+        assert run_edit_purge(6, "--allow-recent", "--apply") == {"purged": 1}
+        assert {path for path, _ in archived(root).values()} == {"Recent.md"}
+        assert run_edit_purge(0, "--allow-recent") == {"eligible": 1}
+        assert run_edit_purge(0, "--allow-recent", "--apply") == {"purged": 1}
+    assert archived(root) == {}
     assert outside.read_bytes() == b"keep this" and unrelated.read_bytes() == b"keep this too"
 
 
@@ -354,11 +408,13 @@ def main():
             check_approval_window(vault)
             check_archives(vault)
             check_trash(vault)
-            purge_vault = root / "purge-vault"
-            purge_vault.mkdir()
-            with patch.object(vaults, "root", return_value=purge_vault):
-                check_edit_purge(purge_vault)
-    print("Instruction policy, approval window and migration, exact edit archives, edit retention and both archive purges passed.")
+            for check in (check_unchanged_edits, check_archive_format, check_edit_purge):
+                isolated = root / check.__name__
+                isolated.mkdir()
+                with patch.object(vaults, "root", return_value=isolated):
+                    check(isolated)
+    print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
+          "edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":

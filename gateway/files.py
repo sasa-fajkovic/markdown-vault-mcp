@@ -207,6 +207,12 @@ def save(path, content, encoding, expected=None):
     if len(data) > LIMIT:
         raise ValueError("File exceeds 4 MiB")
     with parent(path, create=expected is None) as (fd, name):
+        if expected is not None:
+            current, version = snapshot(fd, name)
+            if version != expected:
+                raise ValueError("The file changed. Read the latest revision first.")
+            if current == data:
+                return {"path": path, "revision": version}
         saved = write_bytes(fd, name, data, expected, 0o660,
                             before_replace=lambda previous: archive_edit(path, expected, previous))
     return {"path": path, "revision": saved}
@@ -243,7 +249,7 @@ def archive_edit(path, expected, data):
                     return
                 entries.append((info.st_mtime_ns, entry, info.st_size))
         payload = io.BytesIO()
-        with zipfile.ZipFile(payload, "w") as bundle:
+        with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
             bundle.writestr("content", data)
         count = len(entries) + 1
@@ -258,16 +264,20 @@ def archive_edit(path, expected, data):
                 if count <= EDIT_ARCHIVE_MAX_FILES and size <= EDIT_ARCHIVE_MAX_BYTES:
                     break
         if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
-            raise ValueError("Edit recovery storage is full. Recent archives are retained. Try again after older archives become eligible or back them up and free space.")
+            raise ValueError(f"Edit recovery storage is full, and the gateway keeps archives younger than {EDIT_ARCHIVE_MIN_AGE // 86400} days. "
+                             f"The owner can back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
+                             "`docker compose exec -T gateway python policy.py purge-edits --older-than-days DAYS --allow-recent`, "
+                             "then rerun it with --apply.")
         for entry in evictions:
             os.unlink(entry, dir_fd=fd)
         write_bytes(fd, name, payload.getvalue())
         os.fsync(fd)
 
 
-def purge_edits(days, apply=False):
-    if type(days) is not int or days * 86400 < EDIT_ARCHIVE_MIN_AGE:
-        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days")
+def purge_edits(days, apply=False, allow_recent=False):
+    if type(days) is not int or days < 0 or (not allow_recent and days * 86400 < EDIT_ARCHIVE_MIN_AGE):
+        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days, "
+                         "or zero or more with --allow-recent")
     cutoff = time.time_ns() - days * 86400 * 1_000_000_000
     with directory([]) as root:
         try:
