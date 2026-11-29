@@ -23,6 +23,8 @@ flowchart TB
 
 **When an agent reads a note**, its server calls the public `/mcp` endpoint. The gateway checks the token, owner and tool permissions, reads the requested content from the vault, and sends the result back through the HTTPS proxy. The provider receives the content its agent reads. Your devices can be offline. LiveSync encrypts note content and obfuscates paths in CouchDB. The mirror and gateway have access to plaintext files on your server.
 
+Follow the [request-by-request network diagrams](docs/request-flows.md) for connector sign-in, note reads and edits, device sync, token renewal and revocation.
+
 ## Choose how to sign in
 
 | Setup | Where you approve a connector | Where you manage connections |

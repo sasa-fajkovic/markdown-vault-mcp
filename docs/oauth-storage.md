@@ -1,5 +1,7 @@
 # OAuth ingress and storage
 
+See the [network request diagrams](request-flows.md) to trace discovery, browser redirects and token exchange across the public tunnel and private owner route.
+
 ## Gateway password
 
 The default setup needs one owner account on the gateway. Set `MCP_AUTH_MODE=local` and `VAULT_OWNER` in `.env`. After starting Compose, run `docker compose exec gateway python local_auth.py set-password owner`, replacing `owner` with that username. Enter the password at the prompt. It is used in the browser’s sign-in form. MCP tool calls use OAuth bearer tokens. Putting HTTP Basic authentication in front of the whole gateway would also challenge the connector’s discovery and token requests.
