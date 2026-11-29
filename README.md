@@ -14,9 +14,11 @@ Obsidian + Self-hosted LiveSync
                             ChatGPT or Claude ────┘ HTTPS + OAuth
 ```
 
+The LiveSync plugin syncs each device’s vault with CouchDB. The mirror runs the LiveSync CLI on the server and syncs an ordinary folder with the same database. The gateway reads and writes that folder even when every Obsidian app is closed.
+
 The server running the mirror and gateway can read the notes. LiveSync encrypts document content and obfuscates paths in CouchDB. A connected agent receives the content it reads. Tailscale provides device connectivity. Hosted agents need a separate, publicly reachable HTTPS gateway.
 
-For an optional browser client, see [Run Obsidian in a browser](docs/deployment.md#run-obsidian-in-a-browser). For service boundaries, deployment checks and recovery, see [Rehearse a deployment](docs/deployment.md).
+For service boundaries, deployment checks and recovery, see [Rehearse a deployment](docs/deployment.md).
 
 ## Start a fresh vault
 

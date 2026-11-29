@@ -28,7 +28,7 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 
 ## Update dependencies
 
-Dependabot checks the gateway Python requirements and Dockerfile, and the image references in both root Compose files. Keep image tags and digests together. When updating LiveSync CLI, review the observer's bundle digest and private API calls against the new CLI, then rerun the disposable smoke check before upgrading.
+Dependabot checks the gateway Python requirements and Dockerfile, and the image references in the root Compose file. Keep image tags and digests together. When updating LiveSync CLI, review the observer's bundle digest and private API calls against the new CLI, then rerun the disposable smoke check before upgrading.
 
 For a manual Python lock refresh, use uv on Linux with Python 3.13. Copy the current pins to a temporary input and edit the packages you are updating. If the new version requires a transitive dependency change, adjust its pin as well. These commands were verified with uv 0.13.10. [uv lock documentation](https://docs.astral.sh/uv/pip/compile/)
 
@@ -125,25 +125,3 @@ Fresh provisioning generates new identities and encryption material. At cutover,
 ## Optional Obsidian clients and settings
 
 The stack works with ordinary files. Obsidian's desktop and mobile apps can pair with the same sync database. Self-hosted LiveSync can also synchronize selected hidden settings files. Review the contents of each file, initialize the source and each receiver deliberately, and test on a disposable pair first. Workspaces, plugin credentials and device connection profiles should remain device-local. App-wide settings live outside the vault. [Hidden File Sync guide](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/tips/hidden-file-sync.md) · [Obsidian storage](https://obsidian.md/help/data-storage)
-
-For browser access, the LinuxServer image streams a desktop Obsidian session. Give it its own persistent profile and separately paired vault directory. Protect its HTTPS and WebSocket endpoint with private network access or a dedicated authenticated browser route. The overlay disables Selkies file transfers, locks session sharing and remote commands off, and disables the image's bundled terminal launchers and sudo. Anyone signed in still controls the Obsidian session and its vault. The core Compose stack has no browser desktop dependency. [Obsidian downloads](https://obsidian.md/download) · [LinuxServer image and security](https://docs.linuxserver.io/images/docker-obsidian/#security)
-
-## Run Obsidian in a browser
-
-The optional [Compose overlay](../compose.web.yaml) streams a single user's Obsidian desktop. The base stack and native clients run independently of it. Use a separate browser profile and a fresh vault for each owner. All browsers signed in to one desktop share that user's session.
-
-1. From the repository root, create a private login password once. Save it in a password manager. The secret file must contain the password with no trailing newline. The default username is `notes`. Set `WEB_USER`, `WEB_PASSWORD_FILE` or `WEB_BIND_PORT` in `.env` to override the defaults.
-
-   ```sh
-   mkdir -p local
-   (umask 077 && set -C && python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_hex(32))' > local/web-password)
-   docker compose -f compose.yaml -f compose.web.yaml up -d obsidian-web
-   ```
-
-2. Route a private HTTPS origin to `http://127.0.0.1:13000` on the Docker host. The route must forward WebSocket upgrades. Open the origin and sign in. Expose only the OAuth-protected MCP origin to hosted agents. The browser and CouchDB can stay private. Routing software, DNS and certificates are operator choices.
-3. In the streamed desktop create a new vault inside `/config`, enable the Self-hosted LiveSync community plugin and import the same device pairing profile used by the native clients. Choose **Join this device**, then **LiveSync**. The private sync URL must be reachable from inside the container. If that device address only works on your VPN clients, configure a sync address reachable from the container before starting replication. On the browser's dedicated network, shared only with CouchDB, the internal CouchDB address is `http://couchdb:5984`. Keep the database name, credentials and encryption settings from the pairing profile.
-4. Create a disposable note in the browser, check it on a native client, then edit it there and check the return trip. Stop just the browser with `docker compose -f compose.yaml -f compose.web.yaml stop obsidian-web`. Its profile survives recreation in the named `web-profile` volume. Before replacing or discarding that profile, confirm any pending edits reached another replica.
-
-The image starts as root to set up its desktop user and edit system configuration. The overlay gives init a writable container filesystem and six capabilities for ownership, permissions, user switching and process control. It sets no-new-privileges. Obsidian itself runs as the image's unprivileged desktop user. The base file attaches CouchDB to the browser network, including during a base-only upgrade. On a Linux host using the optional desktop, set `COMPOSE_FILE=compose.yaml:compose.web.yaml` in the local `.env` so ordinary start, stop and upgrade commands also manage the desktop.
-
-The browser's persistent profile contains plaintext notes and private client settings. Keep its backups private. Obsidian is distributed under its own terms, and the container downloads independently of this repository. [Obsidian license](https://obsidian.md/license) · [Image documentation](https://docs.linuxserver.io/images/docker-obsidian/)
