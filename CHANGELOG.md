@@ -59,6 +59,7 @@ All notable changes to this project are documented in this file. The format is b
 - `list_sections`, `read_section` and `replace_section` on a Markdown file that is not UTF-8 say to read it as base64 instead of returning a raw decoding error.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
+- When the vault cannot take a lock, an exclusive rename or a hard link, the start-up message also says, on Unraid, to point `VAULT_DIR` at the pool or disk path instead of `/mnt/user/...`. On Unraid 7.4.1 a user share path failed the check even with its folder on a Btrfs pool. The README and the deployment guide describe where to keep the vault on Unraid.
 
 ### Security
 

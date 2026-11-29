@@ -1,12 +1,15 @@
 import asyncio
 import base64
+import errno
 import hashlib
 import json
 import logging
 import os
 import re
 import secrets
+import socket
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -730,9 +733,109 @@ async def exercise(directory):
         else:
             raise AssertionError("A legacy cleanup failure was hidden")
 
+    def check_owner_socket():
+        import private_owner
+
+        def servers():
+            return sum(thread.name == "private-owner" for thread in threading.enumerate())
+
+        def start(path, expected):
+            running = servers()
+            with patch.dict(os.environ, {"MCP_OWNER_SOCKET": str(path)} if path else {}):
+                try:
+                    private_owner.start_owner_server(private, server.oauth_middleware())
+                except expected as error:
+                    assert servers() == running, path
+                    return error
+            raise AssertionError(f"The owner server started at {path}")
+
+        def status(path, headers):
+            deadline = time.monotonic() + 10
+            while True:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(10)
+                    try:
+                        client.connect(str(path))
+                    except ConnectionRefusedError:
+                        assert time.monotonic() < deadline, "The owner socket never accepted a connection"
+                        time.sleep(0.05)
+                        continue
+                    fields = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+                    client.sendall(f"GET {private.cookie_path} HTTP/1.1\r\n{fields}Connection: close\r\n\r\n".encode())
+                    with client.makefile("rb") as reply:
+                        return int(reply.readline().split()[1])
+
+        def stale_socket(path):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+                stale.bind(str(path))
+            return os.lstat(path).st_ino
+
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            settings = {"MCP_OWNER_URL": "https://owner.example.test/notes-owner",
+                        "MCP_OWNER_TAILSCALE_LOGIN": "fixture@example.test", "MCP_OWNER_SUBJECT": owner}
+            with patch.dict(os.environ, settings):
+                private = LocalAuth(origin, scratch / "auth", auth.subjects, auth.callbacks, auth.claim_key)
+
+            state = os.lstat("/state")
+            assert stat.S_ISDIR(state.st_mode) and stat.S_IMODE(state.st_mode) == 0o700 and state.st_uid == os.getuid()
+            listener = Mock(**{"bind.side_effect": OSError(errno.EROFS, "fixture read-only state")})
+            sockets = Mock(AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM, socket=Mock(return_value=listener))
+            with patch.dict(os.environ), patch.object(private_owner, "socket", sockets):
+                os.environ.pop("MCP_OWNER_SOCKET", None)
+                assert start(None, OSError).errno == errno.EROFS
+            listener.bind.assert_called_once_with("/state/owner.sock")
+
+            elsewhere = scratch / "elsewhere"
+            elsewhere.mkdir()
+            kept_file = elsewhere / "kept.txt"
+            kept_file.write_text("kept\n")
+            kept_socket = elsewhere / "kept.sock"
+            kept_inode = stale_socket(kept_socket)
+            missing_target = elsewhere / "missing.sock"
+            occupied = scratch / "occupied"
+            occupied.mkdir()
+            (occupied / "file").write_text("kept\n")
+            (occupied / "folder").mkdir()
+            (occupied / "to-socket").symlink_to(kept_socket)
+            (occupied / "to-file").symlink_to(kept_file)
+            (occupied / "dangling").symlink_to(missing_target)
+            (occupied / "loop").symlink_to(occupied / "loop")
+            before = {path.name: (os.lstat(path).st_mode, os.lstat(path).st_ino) for path in occupied.iterdir()}
+            for name in ("file", "folder", "to-socket", "to-file", "dangling", "loop"):
+                assert str(start(occupied / name, ValueError)) == "Owner socket path is already in use", name
+            assert {path.name: (os.lstat(path).st_mode, os.lstat(path).st_ino) for path in occupied.iterdir()} == before
+            assert kept_file.read_text() == "kept\n" and (occupied / "file").read_text() == "kept\n"
+            assert os.lstat(kept_socket).st_ino == kept_inode and stat.S_ISSOCK(os.lstat(kept_socket).st_mode)
+            assert not os.path.lexists(missing_target) and not any((occupied / "folder").iterdir())
+
+            missing = scratch / "missing"
+            assert start(missing / "owner.sock", OSError).errno == errno.ENOENT and not os.path.lexists(missing)
+            unwritable = scratch / "unwritable"
+            unwritable.mkdir(mode=0o500)
+            assert start(unwritable / "owner.sock", OSError).errno == errno.EACCES
+            assert not any(unwritable.iterdir()) and stat.S_IMODE(unwritable.stat().st_mode) == 0o500
+
+            home = scratch / "state"
+            home.mkdir(mode=0o700)
+            path = home / "owner.sock"
+            stale_socket(path)
+            running = servers()
+            with patch.dict(os.environ, MCP_OWNER_SOCKET=str(path)):
+                private_owner.start_owner_server(private, server.oauth_middleware())
+            replaced = os.lstat(path)
+            assert servers() == running + 1 and stat.S_ISSOCK(replaced.st_mode)
+            assert stat.S_IMODE(replaced.st_mode) == 0o660 and stat.S_IMODE(home.stat().st_mode) == 0o700
+            assert sorted(home.iterdir()) == [path]
+            owner_headers = {"Host": "owner.example.test", "Tailscale-User-Login": "fixture@example.test"}
+            assert status(path, owner_headers) == 200
+            assert status(path, {"Host": "owner.example.test"}) == 403
+            assert status(path, {**owner_headers, "Tailscale-User-Login": "other-user"}) == 403
+
     check_schema_adoption()
     check_legacy_cleanup()
     check_reader_threads()
+    check_owner_socket()
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
         async with app.router.lifespan_context(app):
@@ -830,4 +933,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, client identity with hostile names, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, per-thread readers, schema adoption and legacy cleanup.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, client identity with hostile names, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, per-thread readers, schema adoption, legacy cleanup and the private owner socket.")

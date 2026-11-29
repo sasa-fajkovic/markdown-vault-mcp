@@ -571,15 +571,21 @@ def check_write_support_errors(root):
     def failing_link(code):
         return patch.object(files.os, "link", side_effect=OSError(code, os.strerror(code)))
 
+    def failing_lock(code):
+        return patch.object(files.fcntl, "flock", side_effect=OSError(code, os.strerror(code)))
+
     vault = root / "vault"
     vault.mkdir()
+    lock = f"The gateway cannot lock {vault}: "
     create = f"The gateway cannot create a file in {vault}: "
     rename = f"The gateway cannot rename a file without replacing another (renameat2 RENAME_NOREPLACE) in {vault}: "
     hard_link = f"The gateway cannot create a hard link in {vault}: "
     owner = "Make VAULT_DIR owned and writable by UID 16842"
     space = "Free disk space and inodes on the filesystem that holds VAULT_DIR"
-    filesystem = "Put VAULT_DIR on a filesystem that supports this, such as ext4, XFS or Btrfs"
+    filesystem = ("Put VAULT_DIR on a filesystem that supports this, such as ext4, XFS or Btrfs, and on Unraid point it at "
+                  "the pool or disk path (/mnt/<pool>/<share>/...), not the user share path (/mnt/user/<share>/...)")
     for failure, code, prefix, advice in (
+            (failing_lock, errno.ENOLCK, lock, filesystem), (failing_lock, errno.EOPNOTSUPP, lock, filesystem),
             (failing_create, errno.EROFS, create, "Mount VAULT_DIR read-write"),
             (failing_create, errno.ENOSPC, create, space), (failing_create, errno.EDQUOT, create, space),
             (failing_create, errno.EACCES, create, owner), (failing_create, errno.EPERM, create, owner),
