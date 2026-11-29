@@ -28,6 +28,11 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 
 
+class FileChanged(ValueError):
+    def __init__(self):
+        super().__init__("The file changed. Read the latest revision first.")
+
+
 def move_exclusive(source_fd, source, destination_fd, destination):
     if renameat2(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 1):
         error = ctypes.get_errno()
@@ -143,6 +148,8 @@ def folder_instructions(path):
                     rules.append({"path": source, "content": data.decode(), "revision": version})
                 except FileNotFoundError:
                     continue
+                except FileChanged:
+                    raise
                 except (OSError, ValueError):
                     rules.append({"path": source, "content": None, "revision": None,
                                   "error": "Could not read these folder instructions as a regular UTF-8 file of at most 4 MiB."})
@@ -172,7 +179,7 @@ def snapshot(fd, name):
             raise ValueError("File exceeds 4 MiB")
         after = os.fstat(stream.fileno())
         if (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
-            raise ValueError("The file changed. Read the latest revision first.")
+            raise FileChanged()
         return data, revision(after, data)
 
 
@@ -205,7 +212,7 @@ def find_log_entry(legacy_path):
 
 def check(fd, name, expected):
     if snapshot(fd, name)[1] != expected:
-        raise ValueError("The file changed. Read the latest revision first.")
+        raise FileChanged()
 
 
 def save(path, content, encoding, expected=None):
@@ -216,7 +223,7 @@ def save(path, content, encoding, expected=None):
         if expected is not None:
             current, version = snapshot(fd, name)
             if version != expected:
-                raise ValueError("The file changed. Read the latest revision first.")
+                raise FileChanged()
             if current == data:
                 return {"path": path, "revision": version}
         saved = write_bytes(fd, name, data, expected, 0o660,
@@ -324,7 +331,7 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
                 if before_replace is not None:
                     previous, current = snapshot(fd, name)
                     if current != expected:
-                        raise ValueError("The file changed. Read the latest revision first.")
+                        raise FileChanged()
                     before_replace(previous)
                 check(fd, name, expected)
                 os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
@@ -411,7 +418,7 @@ def trash(path, expected, observer):
             with parent(path) as (fd, name):
                 data, current = snapshot(fd, name)
                 if current != expected:
-                    raise ValueError("The file changed. Read the latest revision first.")
+                    raise FileChanged()
                 digest = hashlib.sha256(data).hexdigest()
                 deadline = time.monotonic() + 5
                 while True:
@@ -441,7 +448,7 @@ def trash(path, expected, observer):
             try:
                 with parent(path) as (fd, name):
                     if snapshot(fd, name)[1] != expected and not observer("/status", path=path).get("remote_deleted"):
-                        raise ValueError("The file changed. Read the latest revision first.")
+                        raise FileChanged()
             except FileNotFoundError:
                 pass
             remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]

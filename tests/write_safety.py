@@ -354,6 +354,30 @@ def check_tables(root):
         (1, "Data", 1), (12, "Totals", 2), (15, "Option a | option b", 2)]
 
 
+def check_instruction_race(root):
+    note = "Topic/Note.md"
+    server.create_file(note, "# Note\nBody.\n")
+    rules = root / "AGENTS.md"
+    rules.write_text("Root rules.\n")
+    identity = rules.stat().st_ino
+    fstat = os.fstat
+    raced = []
+
+    def racing(fd):
+        info = fstat(fd)
+        if info.st_ino == identity and not raced:
+            raced.append(fd)
+            rules.write_text("Root rules, revised meanwhile.\n")
+        return info
+
+    for call in (server.read_file, server.get_folder_instructions):
+        raced.clear()
+        with patch.object(files.os, "fstat", side_effect=racing):
+            rejected(ValueError, "The file changed. Read the latest revision first.", call, note)
+        assert raced
+    assert server.get_folder_instructions(note)[0]["content"] == "Root rules, revised meanwhile.\n"
+
+
 def check_unreadable_entries(root):
     assert os.geteuid(), "Run this check as the unprivileged gateway user"
     note = "Shared/Topic/Note.md"
@@ -554,14 +578,15 @@ def main():
             check_archives(vault)
             check_trash(vault)
             for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
-                          check_section_boundaries, check_tables, check_unreadable_entries, check_edit_purge):
+                          check_section_boundaries, check_tables, check_instruction_race, check_unreadable_entries,
+                          check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync, section outlines and boundaries, tables, unreadable entries, edit retention and both archive "
-          "purges passed.")
+          "directory sync, section outlines and boundaries, tables, instruction races, unreadable entries, edit "
+          "retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
