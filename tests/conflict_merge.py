@@ -58,6 +58,17 @@ def remote_matches(note, text):
     return server.conflicts.request("/delete-base", path=note, digest=digest)
 
 
+def edit_merged(note, text):
+    current = server.read_file(note)
+    check(current["content"] == MERGED, "The mirror kept the merged text until the next edit")
+    try:
+        return server.edit_file(note, current["revision"], text)
+    except ValueError as error:
+        if "file changed" not in str(error):
+            raise
+        return None
+
+
 def run(note):
     status = wait(lambda: server.sync_status(note), lambda s: s["state"] == "conflict",
                   "The two writers did not leave a conflict on the sync server")
@@ -86,11 +97,10 @@ def run(note):
     expect(RuntimeError, "no current conflict", server.read_conflict_versions, note)
     check(remote_matches(note, MERGED) == {"ready": True, "revision": merged["remote_revision"]},
           "Decrypted remote content equals the merged text")
-    current = wait(lambda: server.read_file(note), lambda r: r["content"] == MERGED,
-                   "The mirror did not apply the merged text")
+    wait(lambda: server.read_file(note), lambda r: r["content"] == MERGED, "The mirror did not apply the merged text")
 
     followup = MERGED + "\nEdited after the merge.\n"
-    server.edit_file(note, current["revision"], followup)
+    wait(lambda: edit_merged(note, followup), lambda r: True, "The edit after the merge was not accepted")
     status = wait(lambda: server.sync_status(note), lambda s: s["remote_revision"] != merged["remote_revision"],
                   "The edit after the merge did not replicate")
     check(status["state"] == "no_known_conflict" and status["branches"] == 1, "The next edit extends the merged revision")
