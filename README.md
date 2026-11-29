@@ -1,6 +1,6 @@
 # Markdown Vault MCP
 
-Give ChatGPT or Claude access to one self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor. Each deployment serves one owner. You choose which operations each agent can perform.
+Keep your 2nd brain in a self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor and give ChatGPT or Claude access through MCP. Each deployment serves one owner. You choose which operations each agent can perform.
 
 ```text
 Obsidian + Self-hosted LiveSync
