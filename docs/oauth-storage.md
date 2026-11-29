@@ -29,6 +29,10 @@ sequenceDiagram
 
 The public gateway in this diagram is reached through your HTTPS proxy. The owner page is part of the same gateway. By default it uses the public origin. With [private approvals](../README.md#restrict-approvals-to-tailscale), the redirect takes the browser to a separate Tailscale Serve listener. Only the owner’s allowed devices can reach it. The gateway checks the Tailscale login and owner password. Token exchange, refresh and tool calls still use the public origin. To review grants later, bookmark the owner dashboard root. Each new authorization uses its own request-specific sign-in URL.
 
+### Before you approve
+
+Approve only a request you started yourself just now. Besides the kind of agent, the approval page shows the name the client gave when it registered, in quotes, and when it registered, in UTC and as an age. Anyone who registers a client chooses its name, so the page labels it self-reported and the gateway does not verify it. A request started from someone else's ChatGPT or Claude account shows the same name and a fresh registration time, so these lines cannot prove a request is yours. Choose **Cancel** if you did not start the request, if it names a different agent, or if the name or registration time is not what you expect. The page cannot show which ChatGPT or Claude account started the request. **Connections** shows the same name and registration time for each connection.
+
 ### Token lifetime and revocation
 
 | Locally issued credential | Valid for | What happens next |

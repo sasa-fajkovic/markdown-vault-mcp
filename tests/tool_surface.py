@@ -163,6 +163,20 @@ def check_folder_names():
         files.check_placement("Projects/Cafe/plan.md")
 
 
+def check_auth_settings():
+    explicit = "Set OIDC_ISSUER for MCP_AUTH_MODE=oidc"
+    assert rejected(ValueError, explicit, load_server, OIDC_ISSUER=None) == explicit
+    assert rejected(ValueError, explicit, load_server, OIDC_ISSUER=None, MCP_AUTH_MODE=None) == (
+        explicit + ", inferred because OIDC_ID is set and MCP_AUTH_MODE is empty")
+    rejected(ValueError, "Set OIDC_ISSUER, OIDC_ID, OIDC_SECRET for MCP_AUTH_MODE=oidc", load_server,
+             OIDC_ISSUER=None, OIDC_ID=None, OIDC_SECRET=None)
+    spec = importlib.util.spec_from_file_location("policy_variant", policy.__file__)
+    for value in ("Local", "OIDC", "local ", "none"):
+        with patch.dict(os.environ, MCP_AUTH_MODE=value, VAULT_OWNER="fixture-subject"):
+            rejected(ValueError, f"Set MCP_AUTH_MODE to local, oidc or migration, not {value!r}",
+                     spec.loader.exec_module, importlib.util.module_from_spec(spec))
+
+
 def check_placement(vault):
     message = "Use a descriptive project or topic folder instead of a generic Attachments folder."
     for folder in ("Attachments", "ATTACHMENTS", "attachments", "aTTachments", " attachments "):
@@ -442,6 +456,7 @@ def main():
     check_cull()
     check_instruction_limits()
     check_folder_names()
+    check_auth_settings()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         vault = root / "vault"
@@ -471,8 +486,8 @@ def main():
             for operation in policy.OPERATIONS:
                 set_rule(operation, "allow")
             asyncio.run(check_audit(vault))
-    print("Tool annotations, operator instructions, opt-in folder rules, binary read errors, the OIDC cull fallback "
-          "and the tool call audit log passed.")
+    print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
+          "errors, the OIDC cull fallback and the tool call audit log passed.")
 
 
 if __name__ == "__main__":

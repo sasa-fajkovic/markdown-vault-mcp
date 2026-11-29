@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -8,8 +9,11 @@ import secrets
 import sqlite3
 import tempfile
 import threading
+import time
+import unicodedata
 from argparse import Namespace
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -98,11 +102,21 @@ async def exercise(directory):
         with patch("getpass.getpass", return_value=password):
             auth.manage(Namespace(action="set-password", owner=owner))
 
-    async def register(uri, method="none"):
+    async def register(uri, method="none", **metadata):
         return await browser.post("/register", json={"redirect_uris": [uri], "application_type": "web",
-                                  "token_endpoint_auth_method": method, "grant_types": ["authorization_code", "refresh_token"]})
+                                  "token_endpoint_auth_method": method, "grant_types": ["authorization_code", "refresh_token"],
+                                  **metadata})
 
-    async def connect(client, uri, action="approve", replay=False, headers=None, exchange=True):
+    def registration_time(client):
+        with auth.db(write=False) as db:
+            issued = json.loads(db.execute("SELECT record FROM clients WHERE id=?", (client,)).fetchone()[0])["client_id_issued_at"]
+        return datetime.fromtimestamp(issued, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    def identity_text(client, shown_name):
+        return (f"Self-reported client name (not verified): {shown_name}<br>"
+                f"Client registered: {registration_time(client)}, ")
+
+    async def connect(client, uri, action="approve", replay=False, headers=None, exchange=True, shown_name="not provided"):
         state = secrets.token_urlsafe(32)
         start = await browser.get("/authorize", params={
             "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
@@ -114,6 +128,9 @@ async def exercise(directory):
         assert page.status_code == 200, page.text
         assert page.headers["referrer-policy"] == "same-origin"
         assert "Path=" + auth.cookie_path in page.headers["set-cookie"]
+        assert "<p>Approve only a request you started yourself just now.</p>" in page.text
+        assert re.search(re.escape("<p>" + identity_text(client, shown_name)) + r"\d+ (second|minute|hour|day)s? ago</p>",
+                         page.text), page.text
         csrf = re.search("name=csrf value='([^']+)'", page.text)[1]
         form = {"action": action, "csrf": csrf}
         async with AsyncClient(transport=ASGITransport(private_app), headers=owner_browser.headers, base_url=origin) as other:
@@ -183,6 +200,8 @@ async def exercise(directory):
         panel = await sign_in(browser)
         csrf = hidden(panel, "csrf")
         assert panel.text.count("<article>") == 3 and panel.text.count("No request recorded yet") == 3
+        assert panel.text.count("<br>Self-reported client name (not verified): not provided<br>Client registered: ") == 3
+        assert identity_text(client, "not provided") in panel.text and identity_text(other, "not provided") in panel.text
         assert all(gid in panel.text for gid in ids) and "no-store" in panel.headers["cache-control"]
         await tools(pairs[2], 200)
         assert (await browser.get("/")).text.count("No request recorded yet") == 2
@@ -228,6 +247,97 @@ async def exercise(directory):
         set_password()
         assert "Sign in to manage connections" in (await browser.get("/")).text
         await tools(pairs[1],401)
+
+    async def check_client_identity(uri):
+        unknown = "<p>Self-reported client name (not verified): not provided<br>Client registered: not provided</p>"
+        blank = {chr(code) for code in (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164,
+                                        *range(0xFE00, 0xFE10), 0xFFA0, *range(0xE0100, 0xE01F0))}
+
+        def quoted(shown):
+            return f'<code>"<bdi>{shown}</bdi>"</code>'
+
+        async def approval_page(client, before_open=lambda: None):
+            start = await browser.get("/authorize", params={
+                "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
+                "resource": auth.resource, "state": "identity", "code_challenge": challenge, "code_challenge_method": "S256"})
+            before_open()
+            page = await owner_browser.get(start.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "<button name=action value=approve>Connect</button>" in page.text
+            assert not [char for char in page.text if char in blank or unicodedata.category(char) in {
+                "Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"}], ascii(page.text)
+            return page
+
+        markup = "<b>Verified by the gateway</b><script>alert(1)</script>"
+        escaped_markup = "&lt;b&gt;Verified by the gateway&lt;/b&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+        gateway_line = "Client registered: 2026-11-29 12:00:00 UTC, 5 seconds ago"
+        filler, stroke, ellipsis = "\N{HANGUL FILLER}", "\N{COMBINING LONG STROKE OVERLAY}", "\N{HORIZONTAL ELLIPSIS}"
+        named = {
+            "Claude": "Claude",
+            markup: escaped_markup,
+            "Claude\" title='x' onclick=\"y": "Claude&#x27; title=&#x27;x&#x27; onclick=&#x27;y",
+            "not provided": "not provided",
+            gateway_line: gateway_line,
+            "ChatGPT\r\n\nVerified by the gateway\N{LINE SEPARATOR}\tApprove": "ChatGPT Verified by the gateway Approve",
+            ("Claude \N{RIGHT-TO-LEFT OVERRIDE}yfirev\N{POP DIRECTIONAL FORMATTING}\N{LEFT-TO-RIGHT ISOLATE}"
+             "\N{RIGHT-TO-LEFT MARK}\N{ZERO WIDTH SPACE}\x00\x1b[0m"): "Claude yfirev [0m",
+            "A" * 5000: "A" * 63 + ellipsis,
+            "\N{FORKING}" * 100: "\N{NONFORKING}\N{COMBINING LONG SOLIDUS OVERLAY}" * 31 + "\N{NONFORKING}" + ellipsis,
+            "Z" + (stroke + "\N{ZERO WIDTH SPACE}") * 40 + "ed": "Z" + stroke * 2 + "ed",
+            "Z" + (filler + stroke) * 40 + "ed": "Z" + stroke * 2 + "ed",
+            "Claude" + filler * 40 + "evil": "Claudeevil",
+            ("Cl\U00002065\U000e0002aude\N{VARIATION SELECTOR-16}\N{VARIATION SELECTOR-17}\N{COMBINING GRAPHEME JOINER}"
+             "\N{BRAILLE PATTERN BLANK}\N{KHMER VOWEL INHERENT AQ}\N{MONGOLIAN FREE VARIATION SELECTOR ONE}"): "Claude",
+            "Cafe\N{COMBINING ACUTE ACCENT}": "Caf\N{LATIN SMALL LETTER E WITH ACUTE}",
+        }
+        for name, shown in named.items():
+            client = (await register(uri, client_name=name)).json()["client_id"]
+            page = await approval_page(client)
+            assert re.search(re.escape("<p>" + identity_text(client, quoted(shown))) + r"\d+ seconds? ago</p>",
+                             page.text), ascii(page.text)
+            assert page.text.count("<code>") == 1 and "<b>" not in page.text and "<script" not in page.text, page.text
+            assert "(not verified): not provided" not in page.text, page.text
+        invisible = ("", "\N{RIGHT-TO-LEFT OVERRIDE}\n\t \N{ZERO WIDTH SPACE}", None, filler * 5, "\U000e0080" * 30,
+                     "\N{BRAILLE PATTERN BLANK}" * 10,
+                     "\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}\N{HALFWIDTH HANGUL FILLER}",
+                     "".join(sorted(blank)) + "\U0000f8ff")
+        for name in invisible:
+            client = (await register(uri, client_name=name)).json()["client_id"]
+            page = await approval_page(client)
+            assert identity_text(client, "not provided") in page.text and "<code>" not in page.text, ascii(page.text)
+
+        undated = (await register(uri, client_name="Claude")).json()["client_id"]
+        with auth.db() as db:
+            record = json.loads(db.execute("SELECT record FROM clients WHERE id=?", (undated,)).fetchone()[0])
+            del record["client_id_issued_at"], record["client_name"]
+            db.execute("UPDATE clients SET record=? WHERE id=?", (json.dumps(record), undated))
+        assert unknown in (await approval_page(undated)).text
+
+        vanished = (await register(uri, client_name="Claude")).json()["client_id"]
+
+        def forget_client():
+            with auth.db() as db:
+                db.execute("DELETE FROM clients WHERE id=?", (vanished,))
+
+        assert unknown in (await approval_page(vanished, forget_client)).text
+
+        hostile = (await register(uri, client_name=markup)).json()["client_id"]
+        auth.backoff = SignInBackoff()
+        await connect(hostile, uri, shown_name=quoted(escaped_markup))
+        assert (await dashboard_sign_in(owner_browser, password)).status_code == 303
+        panel = await owner_browser.get("/")
+        assert identity_text(hostile, quoted(escaped_markup)) in panel.text, panel.text
+        assert "<b>" not in panel.text and "<script" not in panel.text
+        for issued in (-10**12, 253402300800, 10**20, int(time.time()) + 3600):
+            with auth.db() as db:
+                record = json.loads(db.execute("SELECT record FROM clients WHERE id=?", (hostile,)).fetchone()[0])
+                record["client_id_issued_at"] = issued
+                db.execute("UPDATE clients SET record=? WHERE id=?", (json.dumps(record), hostile))
+            line = f"{quoted(escaped_markup)}<br>Client registered: not provided</p>"
+            assert line in (await approval_page(hostile)).text, issued
+            panel = await owner_browser.get("/")
+            assert panel.status_code == 200 and line in panel.text, (issued, panel.text)
+        set_password()
 
     def hidden(page, name):
         return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
@@ -680,6 +790,7 @@ async def exercise(directory):
             auth.manage(Namespace(action="revoke",value=gid))
             await tools(new_pair,401)
             await check_portal(client, first_uri, other, second_uri)
+            await check_client_identity(first_uri)
             await check_sign_in_limits(client, first_uri)
             await check_known_device_under_attack()
             await check_guessing_rates(client, first_uri)
@@ -712,4 +823,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, per-thread readers, schema adoption and legacy cleanup.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, client identity with hostile names, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, per-thread readers, schema adoption and legacy cleanup.")

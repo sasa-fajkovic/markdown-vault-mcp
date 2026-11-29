@@ -22,11 +22,14 @@ All notable changes to this project are documented in this file. The format is b
 ### Changed
 
 - Dependabot also updates the GitHub Actions used by CI. It no longer proposes Python minor or major upgrades of the gateway base image, or LiveSync CLI image updates; these are made by hand.
+- The gateway image copies every Python module in `gateway/`, so a new module needs no change to the Dockerfile or `.dockerignore`.
+- The gateway base image is Debian trixie instead of bookworm, and CouchDB is pinned as `couchdb:3.5.3` with an unchanged digest, so Dependabot updates name the CouchDB version.
 - The Excalidraw sentence in the server instructions and the rejection of `Attachments` folders are no longer defaults. Set `MCP_EXTRA_INSTRUCTIONS` and `MCP_REJECTED_FOLDER_NAMES` to keep them.
 - Creating, moving, restoring or logging to a name that differs from an existing file or non-empty folder only by letter case or Unicode form is refused, as is a new name ending in a dot or space. A rename that changes only case goes through an intermediate name.
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
 - An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
 - Upgrade note: on the first archived agent edit after the upgraded gateway starts, edit archives whose file modification time is more than 30 days old are deleted, including those kept by an earlier version. Add `MCP_EDIT_RETENTION_DAYS=0` to `.env` before `docker compose up -d --build` to keep them.
+- Upgrade note: the gateway now stops at start-up, with a message naming the folder and the fix, when it cannot create, rename without replacing or hard-link a file in the vault, so a read-only vault that used to serve reads, or a filesystem without hard links where only restores used to fail, now keeps it from starting. Before `docker compose up -d --build`, check that the vault is mounted read-write, is writable by UID 16842, has free space and inodes, and is on a filesystem with hard links such as ext4, XFS or Btrfs.
 - Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. An edit that would exceed the cap is refused and removes nothing. The gateway no longer deletes the oldest week-old archives to make room.
 - Edits list the archive directory on the first archived edit after start, then hourly, or when an edit would reach the cap, instead of every time.
 - The `purge-edits` cutoff error names `--older-than-days` instead of "retention".
@@ -34,6 +37,7 @@ All notable changes to this project are documented in this file. The format is b
 - Observer requests have deadlines shorter than the gateway's wait.
 - An interrupted first provisioning run can be resumed.
 - `history/capture.sh` keeps a persistent `stage/` copy of the visible vault in the history directory and compares file contents.
+- The deployment guide lists the hidden gateway records in the vault and states that their names and formats change only with a migration.
 - The auth database carries a schema version, and a database from a newer gateway is refused.
 - The tool descriptions and the README describe underlined headings, unchanged edits, unreadable folder instructions, the distinct-name rule and the sign-in limits.
 
@@ -43,12 +47,14 @@ All notable changes to this project are documented in this file. The format is b
 - `replace_section` refuses a replacement that would change a heading outside the selected section.
 - One unreadable `AGENTS.md` no longer breaks reads below it. Its entry comes back with null content and an error.
 - Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
+- `MCP_AUTH_MODE` is checked before the owner settings, so a value such as `Local` is reported as an unknown mode, and OIDC and migration modes name a missing `OIDC_ISSUER`, `OIDC_ID` or `OIDC_SECRET` and say when `OIDC_ID` selected OIDC mode.
 - `read_file` on a file that is not UTF-8 says to read it as base64.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
 
 ### Security
 
+- The Connect approval page shows the name the client registered with, quoted and labelled self-reported, and when the client registered, in UTC and as an age. The name is escaped, cleared of control, text-direction and invisible characters and cut to 64 characters. A missing or implausible value shows "not provided". **Connections** shows the same for each connection.
 - A `/token` request draws on its own client's budget only with a token or code issued to that client, so junk requests no longer delay a connected client.
 - Five wrong passwords end a sign-in page. After three failures the gateway waits 1 to 60 seconds before the next password check.
 - A browser that has signed in before keeps its own failure count and sign-in budget through a signed known-device cookie.
