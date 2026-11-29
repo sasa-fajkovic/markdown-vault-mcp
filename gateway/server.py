@@ -114,7 +114,8 @@ def external_auth():
 mode = policy.AUTH_MODE
 missing_oidc = [key for key in ("OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET") if not os.getenv(key)]
 if mode != "local" and missing_oidc:
-    raise ValueError(f"Set {', '.join(missing_oidc)} for MCP_AUTH_MODE={mode}")
+    inferred = "" if os.getenv("MCP_AUTH_MODE") else ", inferred because OIDC_ID is set and MCP_AUTH_MODE is empty"
+    raise ValueError(f"Set {', '.join(missing_oidc)} for MCP_AUTH_MODE={mode}{inferred}")
 if mode != "local" and any(os.getenv(key) for key in ("MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT")):
     raise ValueError("Private gateway approval requires local authorization")
 external = external_auth() if mode in {"oidc", "migration"} else None

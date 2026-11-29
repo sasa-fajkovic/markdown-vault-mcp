@@ -1,6 +1,7 @@
 import base64
 import ctypes
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -8,12 +9,13 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import uuid
 import zipfile
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -519,39 +521,136 @@ def check_write_support(root):
     def listing():
         return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
 
-    link = os.link
-    linked_in = []
+    link, flock = os.link, fcntl.flock
+    probed = []
 
     def recorded_link(source, target, **options):
-        linked_in.append(os.fstat(options["src_dir_fd"]).st_ino)
+        probed.append(os.fstat(options["src_dir_fd"]).st_ino)
         link(source, target, **options)
+
+    def recorded_flock(fd, operation):
+        probed.append((os.fstat(fd).st_ino, operation))
+        flock(fd, operation)
 
     (root / "Note.md").write_text("kept\n")
     for hidden in ("", ".brain-mcp-trash", files.EDIT_ARCHIVE):
         if hidden:
             (root / hidden).mkdir()
         before = listing()
-        with patch.object(files.os, "link", side_effect=recorded_link):
+        with (patch.object(files.os, "link", side_effect=recorded_link),
+              patch.object(files.fcntl, "flock", side_effect=recorded_flock)):
             files.check_write_support()
-        assert listing() == before and linked_in.pop() == (root / hidden).stat().st_ino
+        inode = (root / hidden).stat().st_ino
+        assert listing() == before and probed == [(inode, fcntl.LOCK_EX), inode], probed
+        probed.clear()
 
-    def unsupported_rename(*args):
-        ctypes.set_errno(errno.EINVAL)
-        return -1
 
-    before = listing()
-    with patch.object(files, "renameat2", side_effect=unsupported_rename):
-        message = rejected(ValueError, "cannot rename without replacing (renameat2 RENAME_NOREPLACE) in the vault at "
-                           + str(root), files.check_write_support)
-    assert "Invalid argument" in message and "VAULT_DIR" in message and listing() == before
-    with patch.object(files.os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")):
-        message = rejected(ValueError, "cannot create hard links in the vault", files.check_write_support)
-    assert "Operation not permitted" in message and listing() == before
-    locked = root / "Locked vault"
-    locked.mkdir(mode=0o500)
-    with patch.object(vaults, "root", return_value=locked):
-        message = rejected(ValueError, "cannot create files in the vault", files.check_write_support)
-    assert "Permission denied" in message and "UID 16842" in message and not any(locked.iterdir())
+def probe_failure(vault, *patches):
+    with patch.object(vaults, "root", return_value=vault), ExitStack() as stack:
+        for change in patches:
+            stack.enter_context(change)
+        return rejected(ValueError, "The gateway cannot ", files.check_write_support)
+
+
+def check_write_support_errors(root):
+    real_open = os.open
+
+    def failing_create(code):
+        def create(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT:
+                raise OSError(code, os.strerror(code))
+            return real_open(path, flags, *args, **kwargs)
+        return patch.object(files.os, "open", side_effect=create)
+
+    def failing_rename(code):
+        def rename(*args):
+            ctypes.set_errno(code)
+            return -1
+        return patch.object(files, "renameat2", side_effect=rename)
+
+    def failing_link(code):
+        return patch.object(files.os, "link", side_effect=OSError(code, os.strerror(code)))
+
+    vault = root / "vault"
+    vault.mkdir()
+    create = f"The gateway cannot create a file in {vault}: "
+    rename = f"The gateway cannot rename a file without replacing another (renameat2 RENAME_NOREPLACE) in {vault}: "
+    hard_link = f"The gateway cannot create a hard link in {vault}: "
+    owner = "Make VAULT_DIR owned and writable by UID 16842"
+    space = "Free disk space and inodes on the filesystem that holds VAULT_DIR"
+    filesystem = "Put VAULT_DIR on a filesystem that supports this, such as ext4, XFS or Btrfs"
+    for failure, code, prefix, advice in (
+            (failing_create, errno.EROFS, create, "Mount VAULT_DIR read-write"),
+            (failing_create, errno.ENOSPC, create, space), (failing_create, errno.EDQUOT, create, space),
+            (failing_create, errno.EACCES, create, owner), (failing_create, errno.EPERM, create, owner),
+            (failing_rename, errno.EINVAL, rename, filesystem), (failing_rename, errno.ENOSYS, rename, filesystem),
+            (failing_rename, errno.EXDEV, rename, filesystem), (failing_rename, errno.ENOSPC, rename, space),
+            (failing_link, errno.EPERM, hard_link, filesystem), (failing_link, errno.EOPNOTSUPP, hard_link, filesystem),
+            (failing_link, errno.EMLINK, hard_link, filesystem), (failing_link, errno.EACCES, hard_link, owner)):
+        message = probe_failure(vault, failure(code))
+        assert message == f"{prefix}{os.strerror(code)}. {advice}, then run `docker compose up -d gateway`.", message
+        assert not any(vault.iterdir())
+
+    def removed_by_scan(source, target, **options):
+        os.unlink(source, dir_fd=options["src_dir_fd"])
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+    message = probe_failure(vault, patch.object(files.os, "link", side_effect=removed_by_scan))
+    assert message.startswith(hard_link + "Operation not permitted. " + filesystem) and not any(vault.iterdir()), message
+
+    missing = root / "missing"
+    assert probe_failure(missing) == (f"The gateway cannot open {missing}: No such file or directory. "
+                                      f"Mount VAULT_DIR at {missing}, then run `docker compose up -d gateway`.")
+    unreadable = root / "unreadable" / files.EDIT_ARCHIVE
+    unreadable.mkdir(parents=True)
+    unreadable.chmod(0o000)
+    try:
+        message = probe_failure(unreadable.parent)
+    finally:
+        unreadable.chmod(0o700)
+    assert message == (f"The gateway cannot open {unreadable}: Permission denied. Make VAULT_DIR/{files.EDIT_ARCHIVE} "
+                       "owned and writable by UID 16842, then run `docker compose up -d gateway`."), message
+    outside = root / "outside"
+    outside.mkdir()
+    symlinked = root / "symlinked" / files.EDIT_ARCHIVE
+    symlinked.parent.mkdir()
+    symlinked.symlink_to(outside)
+    message = probe_failure(symlinked.parent)
+    assert message.startswith(f"The gateway cannot open {symlinked}: ") and message.endswith(
+        f". Replace VAULT_DIR/{files.EDIT_ARCHIVE} with a real directory, not a symlink, then run "
+        "`docker compose up -d gateway`."), message
+    assert not any(outside.iterdir())
+
+
+def check_write_support_collisions(root):
+    for position in range(3):
+        vault = root / f"collision {position}"
+        vault.mkdir()
+        names = [uuid.UUID(int=position * 3 + offset + 1) for offset in range(3)]
+        taken = vault / (".brain-write-" + names[position].hex)
+        taken.write_bytes(b"not created by the probe")
+        message = probe_failure(vault, patch.object(files.uuid, "uuid4", side_effect=names))
+        assert ": File exists. " in message, message
+        assert taken.read_bytes() == b"not created by the probe" and list(vault.iterdir()) == [taken]
+
+
+def check_startup_probe(root):
+    missing = root / "Missing vault"
+    unwritable = root / "Unwritable vault"
+    unwritable.mkdir(mode=0o500)
+    (root / "auth").mkdir()
+    environment = {**os.environ, "MCP_AUTH_MODE": "local", "VAULT_OWNER": OWNER, "FASTMCP_HOME": str(root / "auth")}
+    launch = ("import runpy, sys, vaults; from pathlib import Path; vaults.root = lambda: Path(sys.argv[1]); "
+              "runpy.run_path('server.py', run_name='__main__')")
+    for vault, expected in (
+            (missing, f"ValueError: The gateway cannot open {missing}: No such file or directory. Mount VAULT_DIR"),
+            (unwritable, f"ValueError: The gateway cannot create a file in {unwritable}: Permission denied. Make")):
+        try:
+            result = subprocess.run([sys.executable, "-c", launch, str(vault)], cwd=Path(server.__file__).parent,
+                                    env=environment, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"server.py kept serving with an unusable vault at {vault}") from None
+        assert result.returncode == 1 and result.stderr.splitlines()[-1].startswith(expected), result.stderr[-800:]
 
 
 def check_outlines(root):
@@ -1034,6 +1133,7 @@ def main():
             check_syncing_names(vault)
             for check in (check_archive_retention, check_archive_scans, check_archive_cap, check_archived_lookup,
                           check_unchanged_edits, check_archive_format, check_directory_sync, check_write_support,
+                          check_write_support_errors, check_write_support_collisions, check_startup_probe,
                           check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
                           check_instruction_race, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__

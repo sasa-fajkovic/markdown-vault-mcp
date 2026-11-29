@@ -29,6 +29,15 @@ EDIT_ARCHIVE_SCAN_SECONDS = 3600
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 edit_archive_ledger = {"scope": None, "scanned": 0.0, "total": 0}
+WRITE_PROBE_STEPS = {
+    "open": "open",
+    "lock": "lock",
+    "create": "create a file in",
+    "rename": "rename a file without replacing another (renameat2 RENAME_NOREPLACE) in",
+    "link": "create a hard link in",
+}
+UNSUPPORTED_ERRORS = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK,
+                      errno.ENOLCK}
 
 
 class FileChanged(ValueError):
@@ -85,29 +94,52 @@ def edit_archive_limits():
                                  "gigabytes for all edit archives, 0 for no cap"))
 
 
+def write_support_advice(step, host_folder, code):
+    if code == errno.EROFS:
+        return "Mount VAULT_DIR read-write"
+    if code in (errno.ENOSPC, errno.EDQUOT):
+        return "Free disk space and inodes on the filesystem that holds VAULT_DIR"
+    if step == "open" and code == errno.ENOENT:
+        return f"Mount VAULT_DIR at {vaults.root()}"
+    if code in (errno.ENOTDIR, errno.ELOOP):
+        return f"Replace {host_folder} with a real directory, not a symlink"
+    if step in ("lock", "rename", "link") and (code in UNSUPPORTED_ERRORS or step == "link" and code == errno.EPERM):
+        return "Put VAULT_DIR on a filesystem that supports this, such as ext4, XFS or Btrfs"
+    if code in (errno.EACCES, errno.EPERM):
+        return f"Make {host_folder} owned and writable by UID 16842"
+    return f"Check {host_folder}"
+
+
 def check_write_support():
-    hidden = [name for name in (EDIT_ARCHIVE, ".brain-mcp-trash") if (vaults.root() / name).is_dir()]
+    hidden = [name for name in (EDIT_ARCHIVE, ".brain-mcp-trash") if (vaults.root() / name).is_dir()][:1]
+    folder = vaults.root().joinpath(*hidden)
     created, moved, linked = (".brain-write-" + uuid.uuid4().hex for _ in range(3))
-    with directory(hidden[:1]) as fd:
-        present = []
-        try:
-            operation = "create files"
-            os.close(os.open(created, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
-            present = [created]
-            operation = "rename without replacing (renameat2 RENAME_NOREPLACE)"
-            move_exclusive(fd, created, fd, moved)
-            present = [moved]
-            operation = "create hard links"
-            os.link(moved, linked, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            present.append(linked)
-        except OSError as error:
-            raise ValueError(f"The gateway cannot {operation} in the vault at {vaults.root()}: "
-                             f"{error.strerror or error}. Agent writes need this. Put VAULT_DIR on a filesystem "
-                             "that supports it and that UID 16842 can write, such as ext4, XFS or Btrfs on Linux, "
-                             "then run `docker compose up -d gateway`.") from None
-        finally:
-            for name in present:
-                os.unlink(name, dir_fd=fd)
+    step = "open"
+    try:
+        with directory(hidden) as fd:
+            present = []
+            try:
+                step = "lock"
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                step = "create"
+                os.close(os.open(created, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
+                present = [created]
+                step = "rename"
+                move_exclusive(fd, created, fd, moved)
+                present = [moved]
+                step = "link"
+                os.link(moved, linked, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                present.append(linked)
+            finally:
+                for name in present:
+                    try:
+                        os.unlink(name, dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+    except OSError as error:
+        advice = write_support_advice(step, "/".join(["VAULT_DIR", *hidden]), error.errno)
+        raise ValueError(f"The gateway cannot {WRITE_PROBE_STEPS[step]} {folder}: {error.strerror or error}. "
+                         f"{advice}, then run `docker compose up -d gateway`.") from None
 
 
 def check_placement(path):

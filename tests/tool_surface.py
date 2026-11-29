@@ -161,7 +161,10 @@ def check_folder_names():
 
 
 def check_auth_settings():
-    rejected(ValueError, "Set OIDC_ISSUER for MCP_AUTH_MODE=oidc", load_server, OIDC_ISSUER=None)
+    explicit = "Set OIDC_ISSUER for MCP_AUTH_MODE=oidc"
+    assert rejected(ValueError, explicit, load_server, OIDC_ISSUER=None) == explicit
+    assert rejected(ValueError, explicit, load_server, OIDC_ISSUER=None, MCP_AUTH_MODE=None) == (
+        explicit + ", inferred because OIDC_ID is set and MCP_AUTH_MODE is empty")
     rejected(ValueError, "Set OIDC_ISSUER, OIDC_ID, OIDC_SECRET for MCP_AUTH_MODE=oidc", load_server,
              OIDC_ISSUER=None, OIDC_ID=None, OIDC_SECRET=None)
     spec = importlib.util.spec_from_file_location("policy_variant", policy.__file__)

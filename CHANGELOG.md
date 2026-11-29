@@ -13,7 +13,6 @@ All notable changes to this project are documented in this file. The format is b
 - Headings underlined with `=` or `-` characters are sections, alongside `#` headings.
 - `sync_status` and the observer and gateway logs give a reason code when sync status is unknown, such as `couchdb_auth` or `database_missing`.
 - The observer answers `GET /health`, and Compose healthchecks cover the observer and the gateway.
-- At start-up the gateway checks that it can create files, rename without replacing and create hard links in the vault, and otherwise stops with a message naming the missing operation.
 - `OAUTH_CLIENT_IP_HEADER` names the proxy header that carries the client address, for request budgets per address.
 - `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
@@ -29,6 +28,7 @@ All notable changes to this project are documented in this file. The format is b
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
 - An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
 - Upgrade note: on the first archived agent edit after the upgraded gateway starts, edit archives whose file modification time is more than 30 days old are deleted, including those kept by an earlier version. Add `MCP_EDIT_RETENTION_DAYS=0` to `.env` before `docker compose up -d --build` to keep them.
+- Upgrade note: the gateway now stops at start-up, with a message naming the folder and the fix, when it cannot create, rename without replacing or hard-link a file in the vault, so a read-only vault that used to serve reads, or a filesystem without hard links where only restores used to fail, now keeps it from starting. Before `docker compose up -d --build`, check that the vault is mounted read-write, is writable by UID 16842, has free space and inodes, and is on a filesystem with hard links such as ext4, XFS or Btrfs.
 - Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. An edit that would exceed the cap is refused and removes nothing. The gateway no longer deletes the oldest week-old archives to make room.
 - Edits list the archive directory on the first archived edit after start, then hourly, or when an edit would reach the cap, instead of every time.
 - The `purge-edits` cutoff error names `--older-than-days` instead of "retention".
@@ -46,7 +46,7 @@ All notable changes to this project are documented in this file. The format is b
 - `replace_section` refuses a replacement that would change a heading outside the selected section.
 - One unreadable `AGENTS.md` no longer breaks reads below it. Its entry comes back with null content and an error.
 - Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
-- `MCP_AUTH_MODE` is checked before the owner settings, so a value such as `Local` is reported as an unknown mode, and OIDC and migration modes name a missing `OIDC_ISSUER`, `OIDC_ID` or `OIDC_SECRET`.
+- `MCP_AUTH_MODE` is checked before the owner settings, so a value such as `Local` is reported as an unknown mode, and OIDC and migration modes name a missing `OIDC_ISSUER`, `OIDC_ID` or `OIDC_SECRET` and say when `OIDC_ID` selected OIDC mode.
 - `read_file` on a file that is not UTF-8 says to read it as base64.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
