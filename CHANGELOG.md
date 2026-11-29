@@ -36,6 +36,7 @@ All notable changes to this project are documented in this file. The format is b
 - Observer requests have deadlines shorter than the gateway's wait.
 - An interrupted first provisioning run can be resumed.
 - `history/capture.sh` keeps a persistent `stage/` copy of the visible vault in the history directory and compares file contents.
+- The deployment guide lists the hidden gateway records in the vault and states that their names and formats change only with a migration.
 - The auth database carries a schema version, and a database from a newer gateway is refused.
 - The tool descriptions and the README describe underlined headings, unchanged edits, unreadable folder instructions, the distinct-name rule and the sign-in limits.
 
