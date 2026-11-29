@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_block.table import table
 
 import files
 
@@ -9,6 +10,8 @@ import files
 LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
 PAGE_CHARS = 12000
 BOM = "\ufeff"
+MARKDOWN = MarkdownIt("commonmark").disable("inline")
+MARKDOWN.block.ruler.after("heading", "table_after_heading", table, {"alt": ["paragraph", "reference"]})
 
 
 def line_page(text, start_line, start_column, limit):
@@ -53,7 +56,7 @@ def outline(lines):
     first = 0
     if lines and lines[0].strip() == "---":
         first = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip() in ("---", "...")), 0)
-    tokens = MarkdownIt("commonmark").enable("table").disable("inline").parse("".join(lines[first:]))
+    tokens = MARKDOWN.parse("".join(lines[first:]))
     sections = {}
     parents = []
     for index, token in enumerate(tokens):

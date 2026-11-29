@@ -384,6 +384,13 @@ def check_tables(root):
                              "| 3 | 4 |\n## Totals\nSum.\n\nOption a | option b\n---\nChosen.\n")
     assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["sections"]] == [
         (1, "Data", 1), (12, "Totals", 2), (15, "Option a | option b", 2)]
+    for path, text, expected in (
+            ("Piped.md", "# A\n## Q1 | Q2\n|---|---|\n| 1 | 2 |\n# B\n",
+             [(1, "A", 1, 4), (2, "Q1 | Q2", 2, 4), (5, "B", 1, 5)]),
+            ("Trailing.md", "## Totals |\n|---|\n| 3 |\n# B\n", [(1, "Totals |", 2, 3), (4, "B", 1, 4)])):
+        server.create_file(path, text)
+        assert [(item["section_id"], item["heading"], item["level"], item["end_line"])
+                for item in server.list_sections(path)["sections"]] == expected, path
 
 
 def check_instruction_race(root):
