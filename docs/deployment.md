@@ -45,7 +45,7 @@ Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, a
 
 ### Gateway merge checks
 
-Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve.
+Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin.
 
 ```sh
 (
@@ -55,8 +55,14 @@ Run these tests on Linux from the repository root before merging gateway changes
     docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
   done
+  docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+    -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
+    -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
+    "$gateway_image" python - < tests/local_oauth.py
 )
 ```
+
+The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file and compares the LiveSync bundle with the pinned hash.
 
 ## Recover the same installation
 
