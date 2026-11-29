@@ -27,6 +27,7 @@ BODY_TIMEOUT_SECONDS = 10
 MAX_TRACKED_BUDGETS = 4096
 SHARED_CEILING_FACTOR = 4
 MAX_CLIENT_ID_CHARS = 255
+MAX_ADDRESS_CHARS = 45
 REJECTION_LOG_SECONDS = 60
 MAX_SIGN_IN_FAILURES = 5
 FREE_SIGN_IN_FAILURES = 3
@@ -66,10 +67,14 @@ def address_header():
 
 
 def client_address(headers, header):
-    values = headers.getlist(header) if header else []
+    values = [value.strip() for value in headers.getlist(header)] if header else []
+    if len(values) != 1 or len(values[0]) > MAX_ADDRESS_CHARS:
+        return None
     try:
-        address = ipaddress.ip_address(values[0].strip()) if len(values) == 1 else None
+        address = ipaddress.ip_address(values[0])
     except ValueError:
+        return None
+    if getattr(address, "scope_id", None) is not None:
         return None
     return getattr(address, "ipv4_mapped", None) or address
 

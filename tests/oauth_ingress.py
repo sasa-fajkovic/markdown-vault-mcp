@@ -272,6 +272,8 @@ async def test_address_budgets():
         with patch.dict(os.environ, settings):
             return OAuthLimits(accepted, state_dir="/tmp", cull=lambda: None, **options)
 
+    audit = AuditLines()
+    logging.getLogger("notes.auth").addHandler(audit)
     with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
         limits = gate()
         async with AsyncClient(transport=ASGITransport(limits), base_url="https://gateway.example.test") as client:
@@ -288,6 +290,12 @@ async def test_address_budgets():
             assert [await register(*values) for values in ((), [address("not-an-address")],
                     [address("203.0.113.9, 198.51.100.1")], [address("192.0.2.1"), address("192.0.2.2")])] == [200, 200, 429, 429]
             assert await register(address("192.0.2.10")) == 429
+        limits = gate()
+        async with AsyncClient(transport=ASGITransport(limits), base_url="https://gateway.example.test") as client:
+            scoped = address("fe80::1%" + "x" * 16_000)
+            assert [await register(scoped) for _ in range(3)] == [200, 200, 429]
+            assert [await register(address("fe80::1%eth0")), await register(), await register(address("192.0.2.30"))] == [429, 429, 200]
+    assert audit.lines and max(len(line) for line in audit.lines) < 300 and "%" not in "".join(audit.lines)
 
     with (patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])),
           patch("oauth_limits.MAX_TRACKED_BUDGETS", 8), patch("oauth_limits.SHARED_CEILING_FACTOR", 1000)):
@@ -338,7 +346,7 @@ async def main():
             await test_client_budgets(server)
             await test_address_budgets()
     print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, ingress limits, per-client token budgets, "
-          "per-address budgets with a shared ceiling, and bounded budget tables.")
+          "per-address budgets with a shared ceiling, scoped address rejection, and bounded budget tables.")
 
 
 if __name__ == "__main__":
