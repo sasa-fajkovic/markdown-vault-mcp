@@ -248,8 +248,9 @@ def check_archive_retention(root):
         files.archive_edit(path, revision, f"Previous {path}\n".encode())
     assert len(archived(root)) == len(notes)
     now = time.time()
-    young, old, retried = (archive_path(root, *note) for note in notes[:3])
+    young, old, retried, nearly_expired = (archive_path(root, *note) for note in notes[:4])
     os.utime(young, (now - 86400,) * 2)
+    os.utime(nearly_expired, (now - 2 * 86400 + 600,) * 2)
     os.utime(old, (now - 3 * 86400,) * 2)
     os.utime(retried, (now - 3 * 86400,) * 2)
     files.archive_edit(*notes[2], b"Retried bytes are not stored again.\n")
@@ -261,7 +262,7 @@ def check_archive_retention(root):
     with (patch.object(files, "BYTES_PER_GB", 1),
           patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS="2", MCP_EDIT_ARCHIVE_MAX_GB=str(unexpired + 10_000))):
         files.archive_edit("Many/Fits.md", "v2-" + "f" * 64, b"Fits.\n")
-    assert young.exists() and retried.exists() and not old.exists() and not large.exists()
+    assert young.exists() and retried.exists() and nearly_expired.exists() and not old.exists() and not large.exists()
     entries = archived(root)
     assert len(entries) == len(notes)
     assert entries[notes[2][1]] == (notes[2][0], f"Previous {notes[2][0]}\n".encode())

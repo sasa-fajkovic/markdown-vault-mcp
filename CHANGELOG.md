@@ -25,7 +25,10 @@ All notable changes to this project are documented in this file. The format is b
 - Creating, moving, restoring or logging to a name that differs from an existing file or non-empty folder only by letter case or Unicode form is refused, as is a new name ending in a dot or space. A rename that changes only case goes through an intermediate name.
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
 - An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
-- Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. Archives older than 30 days are now removed automatically, at most once an hour on an agent edit, including those kept by an earlier version. Set `MCP_EDIT_RETENTION_DAYS=0` before upgrading to keep them. An edit that would exceed the size cap is still refused and removes nothing. Edits no longer list the archive directory each time, only hourly or when an edit would reach the cap.
+- Upgrade note: on the first archived agent edit after the upgraded gateway starts, edit archives whose file modification time is more than 30 days old are deleted, including those kept by an earlier version. Add `MCP_EDIT_RETENTION_DAYS=0` to `.env` before `docker compose up -d --build` to keep them.
+- Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. An edit that would exceed the cap is refused and removes nothing. The gateway no longer deletes the oldest week-old archives to make room.
+- Edits list the archive directory on the first archived edit after start, then hourly, or when an edit would reach the cap, instead of every time.
+- The `purge-edits` cutoff error names `--older-than-days` instead of "retention".
 - The ten-minute approval window starts when the owner decides, for approvals and declines alike.
 - Observer requests have deadlines shorter than the gateway's wait.
 - An interrupted first provisioning run can be resumed.
