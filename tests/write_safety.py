@@ -24,8 +24,7 @@ import policy
 import vaults
 
 
-HOUSEHOLD = hasattr(policy, "USERS")
-OWNER = policy.USERS[0] if HOUSEHOLD else policy.OWNER
+OWNER = policy.OWNER
 CLIENT = "chatgpt"
 
 
@@ -39,8 +38,7 @@ def rejected(error, text, call, *args):
 
 
 def rule(operation, mode):
-    arguments = [OWNER, CLIENT] if HOUSEHOLD else [CLIENT]
-    with patch.object(sys, "argv", ["policy.py", "set", *arguments, operation, mode]):
+    with patch.object(sys, "argv", ["policy.py", "set", CLIENT, operation, mode]):
         policy.main()
 
 
@@ -182,9 +180,8 @@ def check_trash(root):
 
 
 def run_edit_purge(days, *flags):
-    scope = ["--vault", OWNER] if HOUSEHOLD else []
     output = io.StringIO()
-    with patch.object(sys, "argv", ["policy.py", "purge-edits", *scope, "--older-than-days", str(days), *flags]):
+    with patch.object(sys, "argv", ["policy.py", "purge-edits", "--older-than-days", str(days), *flags]):
         with redirect_stdout(output):
             policy.main()
     return json.loads(output.getvalue())
