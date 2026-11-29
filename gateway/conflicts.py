@@ -75,11 +75,12 @@ def taken(existing):
                       "and synced copies cannot keep both apart. Use that exact name or choose a different one.")
 
 
-def claim_name(path, source=None):
+def claim_name(path, state=None, source=None):
     parts = files.path_parts(path)
     if source is not None and source != path and folded(source) == folded(path):
         raise ValueError("A rename that changes only letter case or Unicode form does not sync reliably. Move the file "
-                         "to a different name or folder, wait for sync, then move it to the final name.")
+                         "to a different name or folder, wait until sync_status on the old path reports remote_deleted, "
+                         "then move it to the final name.")
     origin = files.path_parts(source) if source is not None else []
     stray = []
     for depth, part in enumerate(parts):
@@ -108,6 +109,9 @@ def claim_name(path, source=None):
                              "sync onto a different file there. Choose a name without one.")
         if clashes:
             raise taken("/".join(clashes[0]))
+    if state and state.get("remote_document") and not state.get("remote_deleted"):
+        raise ValueError("The sync server still has a live file at this name or a letter-case variant of it, usually a "
+                         "rename or deletion that has not finished syncing. Retry shortly.")
     for item in stray:
         with files.directory(item[:-1]) as fd:
             try:

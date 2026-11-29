@@ -154,7 +154,7 @@ Paths are relative to the vault. Place attachments with the material they suppor
 
 `edit_file` replaces a complete file. For one heading, list the sections and use `replace_section` with the returned section ID and revision. A stale revision requires a reread. The observer checks CouchDB for known competing revisions before a write. An edit on an offline device can still arrive later. A conflict blocks ordinary changes to that path. Read the competing versions before merging.
 
-New names must stay distinct on every device. Creating, moving, restoring or logging to a file or folder name is refused when it differs from an existing one only by letter case or Unicode form, or ends with a dot or space, which Windows drops. Until two such folders are merged, each accepts only restores and moves from within either of them. An empty variant folder is removed instead. To change only the case of a name, move the file to a different name, wait for it to sync, then move it to the final name.
+New names must stay distinct on every device. Creating, moving, restoring or logging to a file or folder name is refused when it differs from an existing one only by letter case or Unicode form, or ends with a dot or space, which Windows drops. Until two such folders are merged, each accepts only restores and moves from within either of them. An empty variant folder is removed instead. A new name is also refused while the sync server still holds a live file under it or a letter-case variant. Retry once that change has synced. To change only the case of a name, move the file to a different name, wait until `sync_status` on the old path reports `remote_deleted`, then move it to the final name.
 
 ## History, backup and recovery
 

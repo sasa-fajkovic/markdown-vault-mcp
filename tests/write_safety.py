@@ -258,6 +258,19 @@ def check_folder_names(root):
     assert not (root / "Folders/Notes ").exists() and not (root / "Folders/Notes.").exists()
 
 
+def check_syncing_names(root):
+    syncing = "still has a live file at this name or a letter-case variant"
+    live = {"state": "no_known_conflict", "remote_document": True, "remote_deleted": False}
+    source = server.create_file("Remote/Source.md", "Source\n")["revision"]
+    with patch.object(server.conflicts, "guard", return_value=live):
+        rejected(ValueError, syncing, server.create_file, "Remote/PLAN.md", "x\n")
+        rejected(ValueError, syncing, server.move_file, "Remote/Source.md", "Remote/PLAN.md", source)
+        rejected(ValueError, syncing, server.create_log_entry, "Remote", str(uuid.uuid4()), "# Remote\n")
+        rejected(FileExistsError, "File exists", server.create_file, "Remote/Source.md", "x\n")
+    assert sorted(p.name for p in (root / "Remote").iterdir()) == ["Source.md"]
+    server.create_file("Remote/PLAN.md", "x\n")
+
+
 def run_edit_purge(days, *flags):
     scope = ["--vault", OWNER] if HOUSEHOLD else []
     output = io.StringIO()
@@ -390,6 +403,7 @@ def main():
             check_name_collisions(vault)
             check_name_retries(vault)
             check_folder_names(vault)
+            check_syncing_names(vault)
             purge_vault = root / "purge-vault"
             purge_vault.mkdir()
             with patch.object(vaults, "root", return_value=purge_vault):

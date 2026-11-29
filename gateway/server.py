@@ -327,8 +327,7 @@ def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
     permission("create", locals(), path)
     files.check_placement(path)
     with write_lock:
-        conflicts.guard(path)
-        conflicts.claim_name(path)
+        conflicts.claim_name(path, conflicts.guard(path))
         return files.save(path, content, encoding)
 
 
@@ -346,8 +345,7 @@ def move_file(path: str, destination: str, revision: str) -> dict:
     files.check_placement(destination)
     with write_lock:
         conflicts.guard(path)
-        conflicts.guard(destination)
-        conflicts.claim_name(destination, path)
+        conflicts.claim_name(destination, conflicts.guard(destination), path)
         return files.move(path, destination, revision)
 
 
