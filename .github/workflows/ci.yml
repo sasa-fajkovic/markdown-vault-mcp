@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gateway:
@@ -93,11 +93,11 @@ jobs:
             exit 1
           fi
           docker pull --quiet "$image"
-          if ! output=$(docker run --rm --network none --entrypoint sha256sum "$image" /app/dist/index.cjs); then
+          hash_bundle='process.stdout.write(require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync("/app/dist/index.cjs", "utf8")).digest("hex"))'
+          if ! actual=$(docker run --rm --network none --user 16842:16842 --entrypoint node "$image" -e "$hash_bundle"); then
             echo "::error file=compose.yaml::$image has no readable /app/dist/index.cjs, so the observer and provisioner cannot load the LiveSync bundle."
             exit 1
           fi
-          actual=${output%% *}
           echo "$image ships /app/dist/index.cjs with SHA-256 $actual"
           status=0
           for file in sync/observer.cjs sync/provision.cjs; do
