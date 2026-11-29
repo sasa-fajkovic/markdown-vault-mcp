@@ -41,6 +41,7 @@ SIGN_IN_MEMORY_SECONDS = 15 * 60
 SIGN_IN_ROUTES = {"/local-login", "/connections/login"}
 UNIDENTIFIED = "unidentified"
 GRANT_FIELDS = {"authorization_code": "code", "refresh_token": "refresh_token"}
+MCP_PATH = "/mcp"
 
 ROUTES = {
     "/register": ({"POST"}, 12, 300),
@@ -59,10 +60,15 @@ audit_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s
 audit_log.addHandler(audit_handler)
 audit_log.setLevel(logging.INFO)
 audit_log.propagate = False
+logging.getLogger("fastmcp.server.auth.middleware").setLevel(logging.WARNING)
+
+
+def event_line(event, fields):
+    return " ".join([f"event={event}", *(f"{name}={json.dumps(value)}" for name, value in fields.items())])
 
 
 def audit(event, level=logging.INFO, **fields):
-    audit_log.log(level, " ".join([f"event={event}", *(f"{name}={json.dumps(value)}" for name, value in fields.items())]))
+    audit_log.log(level, event_line(event, fields))
 
 
 def address_header():
@@ -217,14 +223,30 @@ class OAuthLimits:
             return None
         return client_id
 
-    async def limited(self, scope, receive, send, path, address, retry):
+    def rejected_since_last_line(self, path):
         now = time.monotonic()
         self.rejections[path] = self.rejections.get(path, 0) + 1
-        if path not in self.logged or now - self.logged[path] >= REJECTION_LOG_SECONDS:
-            self.logged[path] = now
+        if path in self.logged and now - self.logged[path] < REJECTION_LOG_SECONDS:
+            return None
+        self.logged[path] = now
+        return self.rejections.pop(path)
+
+    async def limited(self, scope, receive, send, path, address, retry):
+        rejected = self.rejected_since_last_line(path)
+        if rejected:
             audit("oauth_rate_limited", logging.WARNING, route=path, address=address and str(address),
-                  rejected=self.rejections.pop(path), retry_after=retry)
+                  rejected=rejected, retry_after=retry)
         return await reject(scope, receive, send, 429, "Too many OAuth requests", retry)
+
+    def watch_token(self, scope, send):
+        async def observed(message):
+            if message["type"] == "http.response.start" and message["status"] == 401:
+                rejected = self.rejected_since_last_line(MCP_PATH)
+                if rejected:
+                    address = client_address(Headers(scope=scope), self.address_header)
+                    audit("mcp_token_rejected", address=address and str(address), rejected=rejected)
+            await send(message)
+        return observed
 
     def has_space(self):
         if not (self.min_free_bytes or self.min_free_inodes):
@@ -252,6 +274,8 @@ class OAuthLimits:
         path = scope["path"]
         if self.hide_owner and path.rstrip("/") in {"", "/local-login", "/connections/login", "/connections/manage"}:
             return await reject(scope, receive, send, 404, "Not found")
+        if path == MCP_PATH and Headers(scope=scope).get("authorization", "")[:7].lower() == "bearer ":
+            return await self.app(scope, receive, self.watch_token(scope, send))
         methods, burst, refill_seconds = ROUTES.get(path, ((), 0, 0))
         if scope["method"] not in methods:
             return await self.app(scope, receive, send)

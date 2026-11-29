@@ -437,7 +437,7 @@ class LocalAuth(OAuthProvider):
         if row:
             return AccessToken(token=token, client_id=row["client"], scopes=row["details"].split(),
                                expires_at=row["expires"], resource=self.resource, subject=row["subject"],
-                               claims={"sub": row["subject"], self.claim_key: row["agent"]})
+                               claims={"sub": row["subject"], self.claim_key: row["agent"], "notes_grant": row["id"]})
         return None
 
     async def revoke_token(self, token):

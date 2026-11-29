@@ -86,9 +86,46 @@ The gateway writes one line per security event to standard error under the logge
 | `grant_created` | INFO | You approve a connection | `owner`, `agent`, `grant`, `address` |
 | `grant_revoked` | INFO, or WARNING for `replay` | A grant is removed | `owner`, `grant`, `reason` |
 | `oauth_rate_limited` | WARNING | A request budget runs out, at most once per route per minute | `route`, `address`, `rejected`, `retry_after` |
+| `mcp_token_rejected` | INFO | `/mcp` answers 401 to a request that carried a bearer token, such as an expired, revoked or forged one, at most once per minute | `address`, `rejected` |
 | `legacy_cleanup_unavailable` | WARNING | In migration mode, at startup, if FastMCP lacks the expected cleanup method | none |
 
-`owner` is `null` on a failed sign-in when the name typed is not a configured owner. `address` is `null` unless `OAUTH_CLIENT_IP_HEADER` is set and the request carried a valid address. `known_device` is `true` when the browser sent a valid known-device cookie. `grant` is the ID that **Connections** shortens and `local_auth.py grants` prints. `reason` is `dashboard`, `client_request` for a connector's revocation request, `replay` for reuse of a spent refresh token, `cli` or `password_reset`. `rejected` counts the requests refused on that route since its previous line. Revocations made with `local_auth.py revoke` or `set-password` are logged to the terminal running `docker compose exec`, not to the container log. In OIDC mode your identity provider logs sign-ins, and the gateway logs only `oauth_rate_limited`.
+`owner` is `null` on a failed sign-in when the name typed is not a configured owner. `address` is `null` unless `OAUTH_CLIENT_IP_HEADER` is set and the request carried a valid address. `known_device` is `true` when the browser sent a valid known-device cookie. `grant` is the ID that **Connections** shortens and `local_auth.py grants` prints. `reason` is `dashboard`, `client_request` for a connector's revocation request, `replay` for reuse of a spent refresh token, `cli` or `password_reset`. `rejected` counts the requests refused on that route since its previous line, including the one that triggered this line. A route gets a line only when a request is refused at least a minute after its previous line, so the last refusals of a burst are counted in the next line for that route, if one comes. Counts reset when the gateway restarts. A connector's first request to `/mcp` carries no token and gets a 401 by design, so those requests are not logged. FastMCP's own line for each refused token, `Auth error returned`, is turned off so that a flood of bad tokens cannot push older lines out of the log. It also reported requests refused for a missing scope with HTTP 403, which the gateway does not log. Revocations made with `local_auth.py revoke` or `set-password` are logged to the terminal running `docker compose exec`, not to the container log. In OIDC mode your identity provider logs sign-ins, and the gateway logs only `oauth_rate_limited` and `mcp_token_rejected`.
+
+### Audit log
+
+The gateway writes one line for every tool call an agent makes, under the logger name `notes.audit`, in the same format as the security log. Reads, refused calls, calls waiting for approval and calls that fail with an unexpected error each get one line too. A malformed request, without a tool name or with arguments that are not an object, is refused before any tool runs and gets no line. Read the lines with `docker compose logs gateway | grep notes.audit`. The timestamp is the container's local time, which is UTC unless you set `TZ`.
+
+```text
+2026-11-29 22:08:33,373 INFO notes.audit event=tool_call tool="edit_file" operation="edit" agent="claude" grant="39d682fcbeb1f258bd62d696513ec874" client="55834d92-fe99-4e32-850e-118989d615f9" path="Projects/Plan.md" revision="v2-7ec03d3487605d50aae9ec71a2339c3a9f2d4a29c2578d613bdc0e9c6bc876c0" content_chars=7 decision="allow" outcome="ok" result_revision="v2-98a8ba283f09be5bfaad4ec0d07167b4663e1525a8d51b1ccc5bebce64e0664e" elapsed_ms=1
+2026-11-29 22:08:33,507 INFO notes.audit event=tool_call tool="delete_file" operation="delete" agent="claude" grant="39d682fcbeb1f258bd62d696513ec874" client="55834d92-fe99-4e32-850e-118989d615f9" path="Projects/Plan.md" revision="v2-98a8ba283f09be5bfaad4ec0d07167b4663e1525a8d51b1ccc5bebce64e0664e" decision="deny" outcome="denied" error="PermissionError" elapsed_ms=18
+```
+
+A line leaves out the fields for arguments the call did not send. Every value is JSON-encoded, so a path with a quote or a line break stays inside one line. Each string is cut to 512 characters as written in the line, where an escaped character such as an emoji takes up to 12, and each list to 16 items or 1,024 characters. `truncated` names the fields that were cut, and a line stays under 11 KB. A value of an unexpected type, such as an object sent as a path, is logged as its type name only.
+
+| Field | Sent by the agent | Meaning |
+| --- | --- | --- |
+| `tool` | Yes | The tool name requested, including names that do not exist |
+| `operation` | No | The policy operation: `list`, `search`, `read`, `create`, `edit`, `move`, `delete` or `restore`. `null` when the call ended before the policy check, for example on invalid arguments |
+| `agent` | No | `claude` or `chatgpt`, from the connection's callback |
+| `grant` | No | The connection's grant ID, as **Connections** shortens it and `local_auth.py grants` prints it. `null` in OIDC mode |
+| `client` | No | The OAuth client ID the gateway assigned when the connector registered. It is not a credential |
+| `path`, `destination`, `folder`, `entry_id`, `section_id` | Yes | The arguments as sent. For `restore_file`, `path` is the original path of the archived file |
+| `restore_id` | Yes for `restore_file` | The restore ID sent, or the one `delete_file` returned |
+| `revision`, `revisions` | Yes | The revisions the agent supplied |
+| `query_chars`, `content_chars` | Length only | The length in characters of the search text or the content sent |
+| `decision` | No | `allow`, `deny`, `no_rule`, `ask_pending`, `ask_approved` or `ask_declined`. `null` when no rule was checked |
+| `request` | No | The approval request ID, for `ask_` decisions |
+| `outcome` | No | `ok`, `denied`, `approval_required`, `invalid_argument`, `not_found`, `conflict`, `stale_revision`, `refused` for any other rejected request, `cancelled`, or `error` for an unexpected failure |
+| `error` | No | The error class, such as `PermissionError`, `FileChanged` or `binascii.Error` for content that is not valid base64 |
+| `result_revision`, `status`, `sync_status` | No | The file revision and status the tool returned |
+| `remote_revision` | No | The sync server revision that `merge_conflict`, `delete_file` or `sync_status` returned |
+| `elapsed_ms` | No | Time spent on the call |
+
+The audit log never contains note content, file bytes, section text, search text or results, folder instructions, error messages, OAuth tokens, authorization codes, client secrets, cookies or passwords. It does contain note paths, folder names and revisions, which can reveal what you write about. A log entry's file name comes from its first line: `create_log_entry` does not log it, but a later call that names the file does. Protect the container logs, and any copy you ship or back up, as you protect the vault.
+
+If the gateway cannot build or write a line, it writes `event=tool_call_unrecorded` at ERROR with `tool` and `error`, straight to standard error if the audit logger itself fails, and the call's result is unchanged. FastMCP also logs most failed calls at ERROR with a traceback ending in the error message, just before the audit line, and invalid arguments at WARNING. Treat the audit line as the record of the call and the traceback as debugging output.
+
+The gateway keeps no copy of its own. Docker's log configuration sets retention: the Compose file keeps at most two files of 5 MB for each service, and removing or recreating the container discards them, as `docker compose up -d --build` does after an upgrade. Configure a logging driver if you need a longer history.
 
 ## External identity provider
 

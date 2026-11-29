@@ -50,6 +50,7 @@ class AuditLines(logging.Handler):
 
 
 async def exercise(directory):
+    import policy
     import server
     from local_auth import SCHEMA, LocalAuth
     from oauth_limits import (
@@ -340,6 +341,47 @@ async def exercise(directory):
 
     def hidden(page, name):
         return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
+
+    async def check_tool_audit(pair, client, uri):
+        calls = AuditLines()
+        logging.getLogger("notes.audit").addHandler(calls)
+        with auth.db(write=False) as db:
+            grant = auth.lookup(db, pair["access_token"], "access")["id"]
+        with patch.object(policy, "DATABASE_PATH", directory / "policy.sqlite"):
+            response = await browser.post("/mcp", headers={"Accept": "application/json, text/event-stream",
+                                                           "Authorization": "Bearer " + pair["access_token"]}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list_files", "arguments": {"folder": "Projects"}}})
+        logging.getLogger("notes.audit").removeHandler(calls)
+        assert response.status_code == 200 and '"isError":true' in response.text, response.text
+        line, = calls.lines
+        expected = (f'event=tool_call tool="list_files" operation="list" agent="{auth.callbacks[uri]}" grant="{grant}" '
+                    f'client="{client}" folder="Projects" decision="no_rule" outcome="denied" error="PermissionError" ')
+        assert line.startswith(expected) and re.fullmatch(r"elapsed_ms=\d+", line.removeprefix(expected)), line
+        assert pair["access_token"] not in line and pair["refresh_token"] not in line
+
+    async def check_token_rejections():
+        now = [900_000]
+        probe = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        accept = {"Accept": "application/json, text/event-stream"}
+        forged = {**accept, "Authorization": "Bearer notes_forged-probe"}
+        start = len(audit.events("mcp_token_rejected"))
+        per_request = AuditLines()
+        logging.getLogger("fastmcp.server.auth.middleware").addHandler(per_request)
+        with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            assert (await browser.post("/mcp", headers=accept, json=probe)).status_code == 401
+            assert len(audit.events("mcp_token_rejected")) == start
+            for _ in range(2):
+                assert (await browser.post("/mcp", headers=forged, json=probe)).status_code == 401
+            first, = audit.events("mcp_token_rejected")[start:]
+            assert re.fullmatch(r"event=mcp_token_rejected address=null rejected=[1-9]\d*", first), first
+            now[0] += 59
+            assert (await browser.post("/mcp", headers=forged, json=probe)).status_code == 401
+            now[0] += 1
+            assert (await browser.post("/mcp", headers=forged, json=probe)).status_code == 401
+            assert audit.events("mcp_token_rejected")[start:] == [first, "event=mcp_token_rejected address=null rejected=3"]
+        logging.getLogger("fastmcp.server.auth.middleware").removeHandler(per_request)
+        assert per_request.lines == [], per_request.lines
 
     def stranger(target=None, headers=None):
         return AsyncClient(transport=ASGITransport(target or private_app), base_url=owner_browser.base_url,
@@ -723,6 +765,8 @@ async def exercise(directory):
                      await connect(other, second_uri)]
             for pair in pairs:
                 await tools(pair, 200)
+            await check_tool_audit(pairs[2], other, second_uri)
+            await check_token_rejections()
             reopened = LocalAuth(origin, directory, auth.subjects, auth.callbacks, auth.claim_key)
             assert await reopened.load_access_token(pairs[0]["access_token"])
             assert (await renew(other, pairs[0])).json()["error"] == "invalid_grant"

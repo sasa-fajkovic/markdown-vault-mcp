@@ -14,6 +14,7 @@ All notable changes to this project are documented in this file. The format is b
 - `sync_status` and the observer and gateway logs give a reason code when sync status is unknown, such as `couchdb_auth` or `database_missing`.
 - The observer answers `GET /health`, and Compose healthchecks cover the observer and the gateway.
 - `OAUTH_CLIENT_IP_HEADER` names the proxy header that carries the client address, for request budgets per address.
+- The gateway logs one `notes.audit` line for every agent tool call, with the connection, tool, paths, revisions, policy decision and outcome but no note content, and logs rejected bearer tokens on `/mcp` at most once a minute instead of FastMCP's line for each one.
 - `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
 - `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
