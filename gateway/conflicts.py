@@ -62,20 +62,57 @@ def folded(name):
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
-def check_distinct_name(path, source=None):
+def empty_folder(parts):
+    try:
+        with files.directory(parts) as fd:
+            return not os.listdir(fd)
+    except OSError:
+        return False
+
+
+def taken(existing):
+    return ValueError(f"{existing} already exists with a name that differs only by letter case or Unicode form, "
+                      "and synced copies cannot keep both apart. Use that exact name or choose a different one.")
+
+
+def claim_name(path, source=None):
     parts = files.path_parts(path)
+    if source is not None and source != path and folded(source) == folded(path):
+        raise ValueError("A rename that changes only letter case or Unicode form does not sync reliably. Move the file "
+                         "to a different name or folder, wait for sync, then move it to the final name.")
+    origin = files.path_parts(source) if source is not None else []
+    stray = []
     for depth, part in enumerate(parts):
-        key = folded(part)
+        folder = parts[:depth]
         try:
-            with files.directory(parts[:depth]) as fd, os.scandir(fd) as entries:
-                clash = next((entry.name for entry in entries if entry.name != part and folded(entry.name) == key), None)
+            with files.directory(folder) as fd, os.scandir(fd) as entries:
+                names = [entry.name for entry in entries if folded(entry.name) == folded(part)]
         except (FileNotFoundError, NotADirectoryError):
+            names = []
+        exists = part in names
+        if exists and depth == len(parts) - 1:
             return
-        if clash is None:
+        clashes = []
+        for name in names:
+            if name != part:
+                (stray if empty_folder(folder + [name]) else clashes).append(folder + [name])
+        if exists:
+            if clashes and folded("/".join(origin[:depth + 1])) != folded("/".join(parts[:depth + 1])):
+                both = " and ".join("/".join(item) for item in [parts[:depth + 1], *clashes])
+                raise ValueError(f"{both} both exist with names that differ only by letter case or Unicode form, so edits "
+                                 "from some devices will not sync. Merge them before adding files: move the files out of "
+                                 "one, wait until sync_status reports their old paths deleted, then move them into the other.")
             continue
-        existing = "/".join([*parts[:depth], clash])
-        if existing == source:
-            raise ValueError("A rename that changes only letter case or Unicode form does not sync reliably. "
-                             "Move the file to an intermediate name, wait for sync, then move it to the final name.")
-        raise ValueError(f"{existing} already exists with a name that differs only by letter case or Unicode form, "
-                         "and synced copies cannot keep both apart. Use that exact name or choose a different one.")
+        if part.endswith((".", " ")):
+            raise ValueError("Windows devices drop a trailing dot or space from file and folder names, so this name would "
+                             "sync onto a different file there. Choose a name without one.")
+        if clashes:
+            raise taken("/".join(clashes[0]))
+    for item in stray:
+        with files.directory(item[:-1]) as fd:
+            try:
+                os.rmdir(item[-1], dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise taken("/".join(item)) from None

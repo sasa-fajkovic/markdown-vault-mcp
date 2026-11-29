@@ -81,7 +81,7 @@ def import_existing(fd):
     os.fsync(fd)
 
 
-def create(folder, event, content, guard):
+def create(folder, event, content, guard, claim):
     legacy_path = f"{folder}/{event}.md"
     files.check_placement(legacy_path)
     data = content.encode()
@@ -106,6 +106,8 @@ def create(folder, event, content, guard):
             existing = files.find_log_entry(legacy_path)
             path = f"{folder}/{existing or (files.log_entry_title(content) + ' - ' + event + '.md')}"
             guard(path)
+            if not existing:
+                claim(path)
             with files.parent(path, create=True) as (parent, name):
                 if existing:
                     if files.read_bytes(parent, name) != data:
@@ -132,6 +134,7 @@ def create(folder, event, content, guard):
         else:
             if staged != data:
                 raise ValueError(IN_USE)
+            claim(path)
             with files.parent(path, create=True) as (parent, name):
                 try:
                     files.move_exclusive(fd, pending, parent, name)

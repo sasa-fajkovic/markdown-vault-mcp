@@ -453,7 +453,7 @@ def restore_path(ticket):
             return json.loads(read_bytes(fd, ticket + ".json"))
 
 
-def restore(ticket, guard, expected_path=None):
+def restore(ticket, guard, expected_path, claim):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
         raise ValueError("Invalid restore ID")
     metadata = ticket + ".json"
@@ -506,6 +506,7 @@ def restore(ticket, guard, expected_path=None):
         else:
             if not stat.S_ISREG(stored.st_mode):
                 raise ValueError("Expected a regular file in the trash")
+            claim(path)
             with parent(path, create=True) as (dest_fd, name):
                 try:
                     os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
