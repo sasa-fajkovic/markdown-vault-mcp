@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import os
 import time
 import uuid
@@ -21,6 +22,32 @@ def expect(error_type, call, *args):
     except error_type:
         return
     raise AssertionError(f"{call.__name__} should raise {error_type.__name__}")
+
+
+def eventually(read, accept, message):
+    deadline = time.monotonic() + 60
+    while not accept(result := read()):
+        if time.monotonic() >= deadline:
+            raise AssertionError(message + " within 60 seconds")
+        time.sleep(1)
+    return result
+
+
+def check_deletion_bases(folder, request):
+    note = folder + "/Resaved.md"
+    digest = hashlib.sha256(b"same bytes\n").hexdigest()
+    first = server.create_file(note, "same bytes\n")["revision"]
+    base = eventually(lambda: request("/delete-base", path=note, digest=digest), lambda r: r["ready"],
+                      "The note did not replicate")["revision"]
+    changed = server.edit_file(note, first, "other bytes\n")["revision"]
+    eventually(lambda: request("/delete-base", path=note, digest=hashlib.sha256(b"other bytes\n").hexdigest()),
+               lambda r: r["ready"], "The edit did not replicate")
+    server.edit_file(note, changed, "same bytes\n")
+    later = eventually(lambda: request("/delete-base", path=note, digest=digest, base=base), lambda r: r["ready"],
+                       "A later revision with the same bytes was not accepted as a deletion base")
+    check(later["revision"] != base and later["base"] == base, "Refresh a deletion base to identical bytes")
+    check(request("/delete-base", path=note, digest=digest, base="1-" + "0" * 32) == {"ready": False},
+          "Refuse a deletion base outside the note history")
 
 
 def run(folder):
@@ -103,8 +130,15 @@ def run(folder):
             raise AssertionError("Expected reply to be lost")
     retried = server.delete_file(interrupted, version)
     check(retried["sync_status"] == "confirmed", "Recover committed delete after lost reply")
+    deleted_base = (vaults.root() / ".brain-mcp-trash" / (retried["restore_id"] + ".base")).read_text()
     server.restore_file(retried["restore_id"])
     check(server.read_file(interrupted)["content"] == "keep this", "Restore after interrupted delete")
+    kept = hashlib.sha256(b"keep this").hexdigest()
+    eventually(lambda: request("/delete-base", path=interrupted, digest=kept), lambda r: r["ready"],
+               "The restored note did not replicate")
+    check(request("/delete-base", path=interrupted, digest=kept, base=deleted_base) == {"ready": False},
+          "Refuse a deletion base that was already deleted")
+    check_deletion_bases(folder, request)
     entry_id = str(uuid.uuid4())
     entry = server.create_log_entry(folder, entry_id, "# Garden visit\n")
     check(server.create_log_entry(folder, entry_id, "# Garden visit\n")["path"] == entry["path"], "Retry log entry")
@@ -129,7 +163,7 @@ def main():
             with policy.database() as db:
                 for table in ("rules", "clients", "requests"):
                     db.execute(f"DELETE FROM {table} WHERE person=? AND client=?", (policy.OWNER, client))
-    print("Passed tool registration, default deny, note and attachment operations, retries and CouchDB replication.")
+    print("Passed tool registration, default deny, note and attachment operations, retries, deletion bases and CouchDB replication.")
     print("Synthetic files are in " + folder)
 
 

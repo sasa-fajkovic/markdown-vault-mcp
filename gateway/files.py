@@ -522,6 +522,17 @@ def delete_ticket(trash_fd, path, expected):
     return hmac.digest(key, path.encode() + b"\x00" + expected.encode(), "sha256").hex()[:32]
 
 
+def refreshed_base(archive, ticket, path, base_revision, observer):
+    digest = hashlib.sha256(read_bytes(archive, ticket)).hexdigest()
+    base = observer("/delete-base", path=path, digest=digest, base=base_revision)
+    if not base["ready"] or base.get("base") != base_revision or base["revision"] == base_revision:
+        return base_revision
+    name = ticket + ".base"
+    write_bytes(archive, name, base["revision"].encode(), snapshot(archive, name)[1])
+    os.fsync(archive)
+    return base["revision"]
+
+
 def trash(path, expected, observer):
     path_parts(path)
     (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
@@ -579,6 +590,8 @@ def trash(path, expected, observer):
                         raise FileChanged()
             except FileNotFoundError:
                 pass
+            if record is not None:
+                base_revision = refreshed_base(archive, ticket, path, base_revision, observer)
             remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
             write_bytes(archive, ticket + ".confirmed", remote.encode())
             os.fsync(archive)

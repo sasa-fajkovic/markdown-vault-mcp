@@ -29,6 +29,7 @@ All notable changes to this project are documented in this file. The format is b
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
 - An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
 - Upgrade note: on the first archived agent edit after the upgraded gateway starts, edit archives whose file modification time is more than 30 days old are deleted, including those kept by an earlier version. Add `MCP_EDIT_RETENTION_DAYS=0` to `.env` before `docker compose up -d --build` to keep them.
+- Upgrade note: run `docker compose restart observer` after `docker compose up -d --build`. Compose does not restart the observer when only `sync/observer.cjs` changes, so it keeps running the previous script until then.
 - Upgrade note: the gateway now stops at start-up, with a message naming the folder and the fix, when it cannot create, rename without replacing or hard-link a file in the vault, so a read-only vault that used to serve reads, or a filesystem without hard links where only restores used to fail, now keeps it from starting. Before `docker compose up -d --build`, check that the vault is mounted read-write, is writable by UID 16842, has free space and inodes, and is on a filesystem with hard links such as ext4, XFS or Btrfs.
 - Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. An edit that would exceed the cap is refused and removes nothing. The gateway no longer deletes the oldest week-old archives to make room.
 - Edits list the archive directory on the first archived edit after start, then hourly, or when an edit would reach the cap, instead of every time.
@@ -51,6 +52,7 @@ All notable changes to this project are documented in this file. The format is b
 - `read_file` on a file that is not UTF-8 says to read it as base64.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
+- A `delete_file` retry after an interrupted request no longer fails until the file is edited when another device has saved the same bytes again. The retry deletes the newer CouchDB revision only when its bytes still match the archived file and it was not saved after the earlier deletion reached CouchDB.
 
 ### Security
 

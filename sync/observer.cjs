@@ -84,7 +84,7 @@ async function openVault() {
     async function request(endpoint, options = {}) {
         const limit = deadline.getStore();
         const response = await fetch(root + "/" + endpoint, {
-            ...options, headers: { authorization, "content-type": "application/json" },
+            ...options, headers: { authorization, accept: "application/json", "content-type": "application/json" },
             redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(3500), ...(limit ? [limit] : [])]),
         }).catch(error => {
             throw limit?.aborted ? new Unavailable("deadline_exceeded", "The observer request deadline expired", error)
@@ -192,12 +192,37 @@ async function openVault() {
             throw new RecoveryError(409, "The branches changed. Read the current versions again.");
     }
 
-    async function deletionBase(path, digest) {
+    async function untouchedSince(id, current, base) {
+        const generation = Number(base.slice(0, base.indexOf("-")));
+        const hash = base.slice(base.indexOf("-") + 1);
+        const response = await request(encodeURIComponent(id) + "?open_revs=all&revs=true");
+        if (!response.ok) throw failed(response, "Cannot verify revision history");
+        const leaves = await response.json();
+        if (!Array.isArray(leaves)) throw new Unavailable("invalid_data", "Unexpected revision history");
+        const depth = doc => doc?._revisions?.start - generation;
+        const [branch, ...others] = leaves.map(leaf => leaf?.ok).filter(doc =>
+            Number.isSafeInteger(depth(doc)) && depth(doc) >= 0 && doc._revisions.ids?.[depth(doc)] === hash);
+        if (!branch || others.length || branch._rev !== current) return false;
+        if (depth(branch) === 1) return true;
+        const next = await request(encodeURIComponent(id) + "?rev=" +
+            encodeURIComponent((generation + 1) + "-" + branch._revisions.ids[depth(branch) - 1]));
+        if (next.status === 404) {
+            await next.body?.cancel();
+            return false;
+        }
+        if (!next.ok) throw failed(next, "Cannot verify revision history");
+        const child = await next.json();
+        return !child.deleted && !child._deleted;
+    }
+
+    async function deletionBase(path, digest, base) {
         if (!/^[a-f0-9]{64}$/.test(digest)) throw new RecoveryError(422, "Invalid file digest");
+        if (base !== null && !/^[1-9][0-9]*-[a-f0-9]{1,64}$/.test(base)) throw new RecoveryError(422, "Invalid base revision");
         const id = await documentId(path);
         const raw = await head(id);
         if (!raw || raw.deleted) return { ready: false };
         assertRevisions(revisions(raw), [raw._rev]);
+        if (base !== null && base !== raw._rev && !await untouchedSince(id, raw._rev, base)) return { ready: false };
         const codec = await codecs();
         const doc = await codec.decrypt(raw);
         if (doc.path !== path || !["plain", "newnote"].includes(doc.type))
@@ -215,7 +240,7 @@ async function openVault() {
         }
         const data = doc.type === "plain" ? Buffer.from(chunks.join(""), "utf8") : Buffer.from(api.decodeBinary(chunks));
         return data.length === doc.size && createHash("sha256").update(data).digest("hex") === digest
-            ? { ready: true, revision: raw._rev } : { ready: false };
+            ? { ready: true, revision: raw._rev, ...(base !== null && { base }) } : { ready: false };
     }
 
     async function applyDeletion(path, revision) {
@@ -418,7 +443,8 @@ async function serve() {
         "GET /status": url => vault.status(url.searchParams.get("path")),
         "GET /conflicts": url => vault.list(url.searchParams.get("bookmark")),
         "GET /versions": url => vault.readVersions(url.searchParams.get("path")),
-        "GET /delete-base": url => vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest")),
+        "GET /delete-base": url => vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest"),
+            url.searchParams.get("base")),
         "POST /merge": async (url, req) => {
             const { path, revisions, content } = await readJson(req, 6 * LIMIT + 32768);
             return vault.merge(path, revisions, content);
