@@ -15,7 +15,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode
 
 from joserfc.errors import JoseError
+from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
 from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException
+from starlette.formparsers import MultiPartException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 
@@ -163,6 +166,7 @@ class OAuthLimits:
         self.address_header = address_header()
         self.holds_grant = None if provider is None else getattr(
             provider, "holds_grant", partial(proxy_holds_grant, provider))
+        self.authenticator = None if provider is None else ClientAuthenticator(provider)
         self.known_device = getattr(provider, "known_device", None)
         self.shared, self.addresses, self.clients, self.devices = OrderedDict(), OrderedDict(), OrderedDict(), OrderedDict()
         self.rejections, self.logged = {}, {}
@@ -191,12 +195,27 @@ class OAuthLimits:
         device = path in SIGN_IN_ROUTES and self.known_device and self.known_device(Request(scope).cookies)
         return [(self.devices, (path, device), burst, refill_seconds)] if device else None
 
-    async def token_client(self, form):
+    async def token_client(self, scope, form, body):
         client_id, grant_type = (form.get(name, [""])[-1] for name in ("client_id", "grant_type"))
         secret = form.get(GRANT_FIELDS.get(grant_type), [""])[-1]
         if not (self.holds_grant and client_id and secret) or len(client_id) > MAX_CLIENT_ID_CHARS:
             return None
-        return client_id if await self.holds_grant(client_id, grant_type, secret) else None
+        if not await self.holds_grant(client_id, grant_type, secret):
+            return None
+
+        async def replay():
+            return {"type": "http.request", "body": body}
+
+        request = Request(scope, replay)
+        try:
+            parsed = await request.form()
+            fields = [parsed.get(name) for name in ("client_id", "grant_type", GRANT_FIELDS[grant_type])]
+            if fields != [client_id, grant_type, secret]:
+                return None
+            await self.authenticator.authenticate_request(request)
+        except (AuthenticationError, HTTPException, MultiPartException):
+            return None
+        return client_id
 
     async def limited(self, scope, receive, send, path, address, retry):
         now = time.monotonic()
@@ -296,7 +315,7 @@ class OAuthLimits:
             if path == "/revoke" and "client_secret" not in form:
                 body.extend(b"&client_secret=")
         if path == "/token":
-            client = await self.token_client(form)
+            client = await self.token_client(scope, form, bytes(body))
             charges = [(self.clients, client, burst, refill_seconds)] if client else self.anonymous(
                 path, address, burst, refill_seconds)
             retry = self.retry_after(charges)

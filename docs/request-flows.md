@@ -177,4 +177,4 @@ sequenceDiagram
     G-->>C: OAuth error invalid_grant
 ```
 
-A local access token lasts one hour. Successful renewal starts a fresh 30-day window for the new refresh token. A renewal with a valid refresh token draws on its client's own `/token` budget, so a flood of requests that carry no token issued to that client does not delay it. [Public endpoint limits](oauth-storage.md#public-endpoint-limits-and-storage) To resume after revocation the connector needs fresh owner approval. [Token lifetime and revocation](oauth-storage.md#token-lifetime-and-revocation)
+A local access token lasts one hour. Successful renewal starts a fresh 30-day window for the new refresh token. A renewal with a valid refresh token, and with the client's secret if it registered one, draws on its client's own `/token` budget, so a flood of requests that lack either does not delay it. [Public endpoint limits](oauth-storage.md#public-endpoint-limits-and-storage) To resume after revocation the connector needs fresh owner approval. [Token lifetime and revocation](oauth-storage.md#token-lifetime-and-revocation)

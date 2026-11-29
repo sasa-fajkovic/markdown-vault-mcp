@@ -330,7 +330,8 @@ async def test_address_budgets():
             for _ in range(2):
                 assert (await client.get("/authorize", headers={"CF-Connecting-IP": "10.0.0.1"})).status_code == 200
             assert (await client.get("/authorize", headers={"CF-Connecting-IP": "10.0.0.1"})).status_code == 429
-        trusted = gate(provider=SimpleNamespace(holds_grant=AsyncMock(return_value=True)))
+        public = SimpleNamespace(token_endpoint_auth_method="none", client_secret=None)
+        trusted = gate(provider=SimpleNamespace(holds_grant=AsyncMock(return_value=True), get_client=AsyncMock(return_value=public)))
         async with AsyncClient(transport=ASGITransport(trusted), base_url="https://gateway.example.test") as client:
             for index in range(50):
                 assert (await client.post("/token", data={"client_id": f"client-{index}", "grant_type": "refresh_token",

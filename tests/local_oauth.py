@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from httpx2 import ASGITransport, AsyncClient
 
@@ -100,7 +100,7 @@ async def exercise(directory):
         return await browser.post("/register", json={"redirect_uris": [uri], "application_type": "web",
                                   "token_endpoint_auth_method": method, "grant_types": ["authorization_code", "refresh_token"]})
 
-    async def connect(client, uri, action="approve", replay=False, headers=None):
+    async def connect(client, uri, action="approve", replay=False, headers=None, exchange=True):
         state = secrets.token_urlsafe(32)
         start = await browser.get("/authorize", params={
             "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
@@ -130,6 +130,8 @@ async def exercise(directory):
                 "redirect_uri": uri, "code_verifier": verifier, "resource": auth.resource, **credentials.get(client, {})}
         if headers:
             data.pop("client_id")
+        if not exchange:
+            return data
         assert (await browser.post("/token", headers=headers, data={**data, "resource": "https://elsewhere.invalid/mcp"})).status_code == 400
         rejected = await browser.post("/token", headers=headers, data={**data, "code_verifier": "x"*43})
         assert rejected.status_code in (400, 401) and rejected.json()["error"] == "invalid_grant"
@@ -441,6 +443,62 @@ async def exercise(directory):
             assert not await auth.load_access_token(thief["access_token"])
             await tools(thief, 401)
 
+    async def check_client_authentication(public, confidential, pair, code, basic, basic_pair, basic_headers):
+        now = [70_000]
+        routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
+        wrong_basic = {"Authorization": "Basic " + base64.b64encode(f"{basic}:wrong".encode()).decode()}
+
+        async def refresh(client, token, headers=None, **fields):
+            return await browser.post("/token", headers=headers, data={
+                "grant_type": "refresh_token", "client_id": client, "refresh_token": token, "resource": auth.resource, **fields})
+
+        async def drain():
+            now[0] += 10
+            for _ in range(3):
+                await browser.post("/token", data={"grant_type": "refresh_token"})
+
+        with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            rotated = await renew(confidential, pair)
+            assert rotated.status_code == 200, rotated.text
+            spent, live = pair["refresh_token"], rotated.json()
+            attacker, renewals = [], []
+            for tick in range(120):
+                attacker.append((await refresh(confidential, spent)).status_code)
+                if tick % 20 == 19:
+                    renewed = await renew(confidential, live)
+                    renewals.append(renewed.status_code)
+                    live = renewed.json() if renewed.status_code == 200 else live
+                now[0] += 0.5
+            assert renewals == [200] * 6 and set(attacker) == {401, 429}, (renewals, attacker)
+
+            await drain()
+            smuggled = urlencode({"client_id": confidential, "grant_type": "refresh_token", "refresh_token": spent,
+                                  "resource": auth.resource}) + "&split=;client_id=" + public
+            copies = [await refresh(confidential, spent), await refresh(confidential, spent, client_secret="wrong"),
+                      await refresh(confidential, live["refresh_token"]),
+                      await browser.post("/token", data={name: value for name, value in code.items() if name != "client_secret"}),
+                      await browser.post("/token", data={**code, "client_secret": "wrong"}),
+                      await refresh(basic, basic_pair["refresh_token"]),
+                      await refresh(basic, basic_pair["refresh_token"], wrong_basic),
+                      await browser.post("/token", content=smuggled, headers={"Content-Type": "application/x-www-form-urlencoded"})]
+            assert [copy.status_code for copy in copies] == [429] * 8, [(copy.status_code, copy.text) for copy in copies]
+            redeemed = await browser.post("/token", data=code)
+            assert redeemed.status_code == 200, redeemed.text
+            basic_live = await browser.post("/token", headers=basic_headers, data={
+                "grant_type": "refresh_token", "refresh_token": basic_pair["refresh_token"], "resource": auth.resource})
+            assert basic_live.status_code == 200, basic_live.text
+
+            await drain()
+            replayed = await refresh(confidential, spent, **credentials[confidential])
+            assert replayed.status_code in (400, 401) and replayed.json()["error"] == "invalid_grant", replayed.text
+            assert not await auth.load_access_token(live["access_token"])
+            await tools(live, 401)
+            replayed = await browser.post("/token", headers=basic_headers, data={
+                "grant_type": "refresh_token", "refresh_token": basic_pair["refresh_token"], "resource": auth.resource})
+            assert replayed.status_code in (400, 401) and replayed.json()["error"] == "invalid_grant", replayed.text
+            await tools(basic_live.json(), 401)
+            assert await auth.load_access_token(redeemed.json()["access_token"])
+
     def check_schema_adoption():
         with tempfile.TemporaryDirectory() as old_state:
             with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db, db:
@@ -545,7 +603,11 @@ async def exercise(directory):
             await check_parallel_page_cap()
             auth.backoff = SignInBackoff()
             budget_pairs = [await connect(client, first_uri), await connect(other, second_uri), await connect(client, first_uri)]
+            authenticated = [client, confidential["client_id"], await connect(confidential["client_id"], first_uri),
+                             await connect(confidential["client_id"], first_uri, exchange=False),
+                             basic["client_id"], await connect(basic["client_id"], first_uri, headers=basic_headers), basic_headers]
     await check_token_budgets(client, other, *budget_pairs)
+    await check_client_authentication(*authenticated)
     await check_known_device_route_budget(client, first_uri)
 
     joined = "\n".join(audit.lines)
@@ -567,4 +629,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, schema adoption and legacy cleanup.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, client authentication for token budgets, schema adoption and legacy cleanup.")
