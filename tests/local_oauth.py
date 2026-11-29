@@ -192,11 +192,21 @@ async def exercise(directory):
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
         async with app.router.lifespan_context(app):
-            issuer = (await browser.get("/.well-known/oauth-authorization-server")).json()["issuer"]
+            discovery = (await browser.get("/.well-known/oauth-authorization-server")).json()
+            assert discovery["authorization_response_iss_parameter_supported"] is True
+            issuer = discovery["issuer"]
             assert issuer.rstrip("/") == origin
-            assert (await browser.get("/.well-known/oauth-protected-resource/mcp")).json()["resource"] == auth.resource
+            protected = (await browser.get("/.well-known/oauth-protected-resource/mcp")).json()
+            assert protected["resource"] == auth.resource and protected["authorization_servers"] == [issuer]
             assert (await register("https://unconfigured.invalid/callback")).status_code == 400
             client, other = [(await register(uri)).json()["client_id"] for uri in [first_uri, second_uri]]
+            rejected = await browser.get("/authorize", params={
+                "client_id": client, "redirect_uri": first_uri, "response_type": "code", "scope": "unavailable",
+                "state": "check", "code_challenge": challenge, "code_challenge_method": "S256"})
+            location = urlsplit(rejected.headers["location"])
+            error = parse_qs(location.query)
+            assert rejected.is_redirect and location._replace(query="").geturl() == first_uri
+            assert error["iss"] == [issuer] and error["error"] == ["invalid_scope"] and error["state"] == ["check"]
             confidential = (await register(first_uri, "client_secret_post")).json()
             credentials[confidential["client_id"]] = {"client_secret": confidential["client_secret"]}
             protected_pair = await connect(confidential["client_id"], first_uri)

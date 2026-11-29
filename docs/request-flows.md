@@ -30,6 +30,8 @@ sequenceDiagram
     end
 ```
 
+In local authorization mode the gateway advertises RFC 9207 issuer identification. It returns the same issuer on approval, cancellation and authorization errors redirected to the client. This lets a new ChatGPT connector register its stable callback URL. A clean installation has fresh client registrations. If ChatGPT reuses an old client ID, recreate its registration and approve the new connection.
+
 Every later arrow to the **public gateway** in this guide travels through the same HTTPS edge, tunnel and local HTTP listener. Responses return the same way. The registered callback belongs to ChatGPT or Claude. Registering a client gives it an identifier. It still needs the owner's authorization and a token before it can use a tool.
 
 ## Approve a connector with the gateway password

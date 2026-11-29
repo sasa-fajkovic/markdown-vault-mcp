@@ -18,9 +18,11 @@ from mcp.server.auth.provider import (
     AuthorizationCode, AuthorizationParams, AuthorizeError, RefreshToken, RegistrationError,
     TokenError, construct_redirect_uri,
 )
+from mcp.server.auth.routes import MetadataHandler, build_metadata, cors_middleware
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
@@ -145,8 +147,31 @@ class LocalAuth(OAuthProvider):
         if self.legacy:
             self.legacy.set_mcp_path(mcp_path)
 
+    def identify_callback_issuer(self, app):
+        async def wrapped(scope, receive, send):
+            async def send_with_issuer(message):
+                if message["type"] == "http.response.start" and 300 <= message["status"] < 400:
+                    headers = MutableHeaders(scope=message)
+                    location = headers.get("location", "")
+                    if location.partition("?")[0] in self.callbacks:
+                        headers["location"] = construct_redirect_uri(location, iss=str(self.issuer_url))
+                await send(message)
+            await app(scope, receive, send_with_issuer)
+        return wrapped
+
     def get_routes(self, mcp_path=None):
         protocol = super().get_routes(mcp_path)
+        for index, route in enumerate(protocol):
+            if route.path == "/.well-known/oauth-authorization-server":
+                metadata = build_metadata(self.base_url, self.service_documentation_url,
+                                          self.client_registration_options, self.revocation_options)
+                metadata.issuer = self.issuer_url
+                metadata.authorization_response_iss_parameter_supported = True
+                methods = ["GET", "OPTIONS"]
+                protocol[index] = Route(route.path, cors_middleware(MetadataHandler(metadata).handle, methods),
+                                        methods=methods)
+            elif route.path == "/authorize":
+                route.app = self.identify_callback_issuer(route.app)
         return protocol if self.owner_origin else [*protocol, *self.owner_routes()]
 
     def owner_routes(self):
