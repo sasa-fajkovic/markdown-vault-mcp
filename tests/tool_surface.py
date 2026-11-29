@@ -660,6 +660,7 @@ async def check_error_codes(vault):
                 (codes / "Folder").mkdir()
                 (codes / "Folder/inner.md").write_text("inner\n")
                 os.symlink("Plan.md", codes / "Link.md")
+                os.mkfifo(codes / "Pipe.md")
                 plan = {"path": "Codes/Plan.md"}
                 revision = (await send("read_file", plan))["structuredContent"]["revision"]
                 edit = {**plan, "revision": revision, "content": "changed\n"}
@@ -714,6 +715,8 @@ async def check_error_codes(vault):
                               "refused", "IsADirectoryError")
                 await refused("not_a_file", "read_file", {"path": "Codes/Link.md"}, "This path or a folder in it is a "
                               "symbolic link, which the gateway does not follow.", "refused", "OSError")
+                await refused("not_a_file", "read_file", {"path": "Codes/Pipe.md"}, "This path is not a regular file.",
+                              "refused", "ValueError")
                 await refused("already_exists", "create_file", {**plan, "content": "x"},
                               "A file or folder already exists at the target path.", "conflict", "FileExistsError")
                 await refused("rejected_folder", "create_file", {"path": "Codes/Inbox/Note.md", "content": "x"},
@@ -740,6 +743,7 @@ async def check_error_codes(vault):
                 with patch.object(files, "LIMIT", 8):
                     await refused("too_large", "create_file", {"path": "Codes/Big.md", "content": "x" * 9},
                                   "File exceeds 4 MiB", "refused", "ValueError")
+                    await refused("too_large", "read_file", plan, "File exceeds 4 MiB", "refused", "ValueError")
                 await refused("section_boundary", "replace_section", {**plan, "section_id": 1, "revision": revision,
                                                                       "content": "# Plan\n```\n"},
                               "This replacement would change headings outside the selected section, even with blank lines "
