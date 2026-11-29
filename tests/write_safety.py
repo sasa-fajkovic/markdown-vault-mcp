@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -122,6 +123,9 @@ def check_instructions(root):
     rule("instructions", "deny")
     with policy.database() as db:
         assert not db.execute("SELECT id FROM requests").fetchall()
+    rejected(PermissionError, "Denied by your rule for this operation", server.edit_file, guidance, version, private_body)
+    with policy.database() as db:
+        db.execute("DELETE FROM rules WHERE operation='edit'")
     rejected(PermissionError, "Denied by your rule for this operation", server.edit_file, guidance, version, private_body)
     rule("edit", "allow")
     rule("instructions", "allow")
@@ -283,6 +287,31 @@ def check_directory_sync(root):
         server.move_file("Durable/New/Note.md", "Durable/Other/Moved.md", edited["revision"])
     assert durable("Durable/Other", "Moved.md") and durable("Durable/New", "Note.md", present=False)
 
+    def failing(folder):
+        identity = (root / folder).stat().st_ino
+
+        def fail(fd):
+            info = os.fstat(fd)
+            if stat.S_ISDIR(info.st_mode) and info.st_ino == identity:
+                raise OSError(errno.EIO, "fixture directory sync failure")
+            sync(fd)
+        return fail
+
+    server.create_file("Failing/Target/Seed.md", "seed\n")
+    with patch.object(files.os, "fsync", side_effect=failing("Failing")):
+        rejected(OSError, "fixture directory sync failure", server.create_file, "Failing/Created.md", "created\n")
+    assert (root / "Failing/Created.md").read_text() == "created\n"
+    created = server.read_file("Failing/Created.md")["revision"]
+    with patch.object(files.os, "fsync", side_effect=failing("Failing")):
+        rejected(OSError, "fixture directory sync failure", server.edit_file, "Failing/Created.md", created, "edited\n")
+    assert (root / "Failing/Created.md").read_text() == "edited\n"
+    edited = server.read_file("Failing/Created.md")["revision"]
+    with patch.object(files.os, "fsync", side_effect=failing("Failing/Target")):
+        rejected(OSError, "fixture directory sync failure", server.move_file, "Failing/Created.md",
+                 "Failing/Target/Moved.md", edited)
+    assert (root / "Failing/Target/Moved.md").read_text() == "edited\n" and not (root / "Failing/Created.md").exists()
+    assert not [item for item in root.rglob(".brain-write-*")]
+
 
 def check_outlines(root):
     marked = "Marked.md"
@@ -297,6 +326,9 @@ def check_outlines(root):
     server.replace_section(marked, 1, copied["revision"], copied["content"].replace("Changed.", "Again."))
     assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nAgain.\r\n".encode()
     assert [item["heading"] for item in server.list_sections(marked)["sections"]] == ["Title", "Part"]
+    wrapped = "Wrapped.md"
+    server.create_file(wrapped, "Line one\n  Line two\n===\nBody.\n")
+    assert [item["heading"] for item in server.list_sections(wrapped)["sections"]] == ["Line one Line two"]
     setext = "Setext.md"
     server.create_file(setext, "---\ntitle: x\n---\n# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n\nPart\n----\nAlso kept.\n"
                                "\n```\n# fenced\nNot a title\n===\n```\n")
@@ -595,8 +627,8 @@ def main():
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync, section outlines and boundaries, tables, instruction races, unreadable entries, edit "
-          "retention and both archive purges passed.")
+          "directory sync and its failures, section outlines and boundaries, tables, instruction races, unreadable "
+          "entries, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
