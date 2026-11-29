@@ -1,6 +1,8 @@
 import http.client
 import json
+import os
 import socket
+import unicodedata
 from urllib.parse import urlencode
 
 import files
@@ -54,3 +56,26 @@ def guard(path):
     if state == "unknown":
         raise RuntimeError("LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
     return result
+
+
+def folded(name):
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def check_distinct_name(path, source=None):
+    parts = files.path_parts(path)
+    for depth, part in enumerate(parts):
+        key = folded(part)
+        try:
+            with files.directory(parts[:depth]) as fd, os.scandir(fd) as entries:
+                clash = next((entry.name for entry in entries if entry.name != part and folded(entry.name) == key), None)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        if clash is None:
+            continue
+        existing = "/".join([*parts[:depth], clash])
+        if existing == source:
+            raise ValueError("A rename that changes only letter case or Unicode form does not sync reliably. "
+                             "Move the file to an intermediate name, wait for sync, then move it to the final name.")
+        raise ValueError(f"{existing} already exists with a name that differs only by letter case or Unicode form, "
+                         "and synced copies cannot keep both apart. Use that exact name or choose a different one.")

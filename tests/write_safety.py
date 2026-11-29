@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -181,6 +182,26 @@ def check_trash(root):
     rejected(ValueError, "Archived bytes are unavailable", server.restore_file, expired)
 
 
+def check_name_collisions(root):
+    taken = "already exists with a name that differs only by letter case or Unicode form"
+    renamed = "changes only letter case or Unicode form does not sync reliably"
+    plan = server.create_file("Projects/Plan.md", "Plan\n")["revision"]
+    rejected(ValueError, "Projects/Plan.md " + taken, server.create_file, "Projects/plan.md", "Other\n")
+    rejected(ValueError, "Projects " + taken, server.create_file, "projects/Other.md", "Other\n")
+    rejected(ValueError, "Projects " + taken, server.create_log_entry, "PROJECTS", str(uuid.uuid4()), "Visit\n")
+    cafe = server.create_file("Projects/Caf\u00e9.md", "Composed\n")["revision"]
+    rejected(ValueError, "Projects/Caf\u00e9.md " + taken, server.create_file, "Projects/Cafe\u0301.md", "Decomposed\n")
+    rejected(ValueError, renamed, server.move_file, "Projects/Caf\u00e9.md", "Projects/Cafe\u0301.md", cafe)
+    rejected(ValueError, renamed, server.move_file, "Projects/Plan.md", "Projects/PLAN.md", plan)
+    rejected(ValueError, "Projects " + taken, server.move_file, "Projects/Plan.md", "projects/Plan.md", plan)
+    assert not (root / "projects").exists() and not (root / "PROJECTS").exists()
+    interim = server.move_file("Projects/Plan.md", "Projects/Plan draft.md", plan)
+    final = server.move_file(interim["path"], "Projects/PLAN.md", interim["revision"])
+    assert (root / final["path"]).read_text() == "Plan\n"
+    assert sorted(p.name for p in (root / "Projects").iterdir() if p.suffix == ".md") == sorted(
+        ["AGENTS.md", "Caf\u00e9.md", "Meeting.md", "PLAN.md"])
+
+
 def run_edit_purge(days, *flags):
     scope = ["--vault", OWNER] if HOUSEHOLD else []
     output = io.StringIO()
@@ -310,11 +331,12 @@ def main():
             check_instructions(vault)
             check_archives(vault)
             check_trash(vault)
+            check_name_collisions(vault)
             purge_vault = root / "purge-vault"
             purge_vault.mkdir()
             with patch.object(vaults, "root", return_value=purge_vault):
                 check_edit_purge(purge_vault)
-    print("Instruction policy, approval migration, exact edit archives, edit retention and both archive purges passed.")
+    print("Instruction policy, approval migration, exact edit archives, edit retention, both archive purges and name collision checks passed.")
 
 
 if __name__ == "__main__":
