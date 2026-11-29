@@ -7,9 +7,11 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 DATABASE_PATH = Path("/state/policy.sqlite")
+call_record = ContextVar("call_record")
 OPERATIONS = ("list", "search", "read", "create", "edit", "move", "delete", "restore")
 RULE_OPERATIONS = (*OPERATIONS, "instructions")
 APPROVAL_SECONDS = 600
@@ -21,6 +23,12 @@ if AUTH_MODE in {"migration", "local"} and subject and local_owner and subject !
 OWNER = (subject or local_owner) if AUTH_MODE == "local" else subject
 if not OWNER or not OWNER.strip():
     raise ValueError("Configure VAULT_OWNER for local authentication or OIDC_SUBJECT for external authentication")
+
+
+def record(**fields):
+    current = call_record.get(None)
+    if current is not None:
+        current.update(fields)
 
 
 def migrate_requests(db):
@@ -89,13 +97,16 @@ def authorize(person, client, operation, arguments, *, instructions=False):
             mode = max((mode, instruction_mode), key=("allow", "ask", "deny").index)
         if mode == "allow":
             db.execute("DELETE FROM requests WHERE expires < ?", (now,))
+            record(decision="allow")
             return
         if mode != "ask":
             governing = (operation, "instructions") if instructions else (operation,)
             rules = [rule_for(db, person, client, name) for name in governing]
             if "deny" in rules or None not in rules:
+                record(decision="deny")
                 raise PermissionError("Denied by your rule for this operation")
             ungranted = governing[rules.index(None)]
+            record(decision="no_rule")
             raise PermissionError(f"The owner has not granted the {ungranted} operation to this agent")
         db.execute("DELETE FROM requests WHERE expires < ?", (now,))
         row = db.execute("""SELECT id,status FROM requests WHERE
@@ -103,11 +114,14 @@ def authorize(person, client, operation, arguments, *, instructions=False):
                          (person, client, operation, signature)).fetchone()
         if row and row["status"] == "approved":
             db.execute("DELETE FROM requests WHERE id=?", (row["id"],))
+            record(decision="ask_approved", request=row["id"])
             return
         if row and row["status"] == "declined":
+            record(decision="ask_declined", request=row["id"])
             message = "The owner declined this request"
         else:
             ticket = row["id"] if row else uuid.uuid4().hex
+            record(decision="ask_pending", request=ticket)
             if not row:
                 summary = bound_arguments.copy()
                 if "content" in summary:

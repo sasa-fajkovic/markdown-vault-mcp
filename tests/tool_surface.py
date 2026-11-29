@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import importlib.util
+import json
 import logging
 import os
 import tempfile
@@ -33,7 +34,9 @@ finally:
 
 
 CLIENT = "claude"
-READS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+SENTINEL = "fixture-sentinel-4417"
+ACCESS_TOKEN = "fixture-access-4417"
+READS ={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 
 def writes(destructive, idempotent):
@@ -191,6 +194,249 @@ def check_binary_reads():
     assert base64.b64decode(server.read_file(path, "base64")["content"]) == data
 
 
+class AuditRecords(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def audit_record(line):
+    event, _, rest = line.partition(" ")
+    assert event.startswith("event=") and not any(mark in line for mark in "\n\r\x1b\u2028"), line
+    fields, decoder, index = {"event": event.removeprefix("event=")}, json.JSONDecoder(), 0
+    while index < len(rest):
+        separator = rest.index("=", index)
+        name = rest[index:separator]
+        assert name.isidentifier() and name not in fields, line
+        fields[name], index = decoder.raw_decode(rest, separator + 1)
+        assert index == len(rest) or rest[index] == " ", line
+        index += 1
+    return fields
+
+
+def expect(record, **fields):
+    assert record.pop("event") == "tool_call", record
+    assert isinstance(record.pop("elapsed_ms"), int), record
+    assert record == fields, (record, fields)
+
+
+def set_rule(operation, mode):
+    with policy.database() as db:
+        if mode is None:
+            db.execute("DELETE FROM rules WHERE client=? AND operation=?", (CLIENT, operation))
+        else:
+            db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?,?)", (policy.OWNER, CLIENT, operation, mode))
+
+
+def set_requests(status):
+    with policy.database() as db:
+        request, = db.execute("SELECT id FROM requests WHERE status='pending'").fetchall()
+        db.execute("UPDATE requests SET status=? WHERE id=?", (status, request["id"]))
+    return request["id"]
+
+
+def observer(vault):
+    def respond(endpoint, *, payload=None, **params):
+        if endpoint == "/delete-base":
+            return {"ready": True, "revision": "remote-base"}
+        if endpoint == "/delete":
+            (vault / payload["path"]).unlink()
+            return {"remote_revision": "remote-deleted"}
+        if endpoint == "/merge":
+            return {"revision": "remote-merged"}
+        raise AssertionError(endpoint)
+    return respond
+
+
+async def check_audit(vault):
+    records = AuditRecords()
+    logging.getLogger("notes.audit").addHandler(records)
+    app = server.mcp.http_app(stateless_http=True, json_response=True, middleware=server.HTTP_MIDDLEWARE)
+    token = AccessToken(token=ACCESS_TOKEN, client_id="fixture-client", scopes=["openid"],
+                        claims={"sub": policy.OWNER, "notes_client": CLIENT})
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + ACCESS_TOKEN}
+    who = {"agent": CLIENT, "grant": None, "client": "fixture-client"}
+    allowed = {**who, "decision": "allow"}
+    with patch.object(server.auth, "verify_token", new=AsyncMock(return_value=token)):
+        async with app.router.lifespan_context(app), AsyncClient(
+                transport=ASGITransport(app), base_url="https://gateway.invalid") as client:
+            async def send(tool, arguments):
+                response = await client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+                assert response.status_code == 200, response.text[:300]
+                return response.json()["result"]
+
+            async def call(tool, **arguments):
+                start = len(records.records)
+                result = await send(tool, arguments)
+                added = records.records[start:]
+                assert len(added) == 1, [record.getMessage() for record in added]
+                assert added[0].levelno == logging.INFO
+                return result, audit_record(added[0].getMessage())
+
+            (vault / "Audit").mkdir()
+            (vault / "Audit/AGENTS.md").write_text(f"Follow the {SENTINEL} conventions.\n")
+            body = f"# Plan\n\n## Part\n{SENTINEL} body.\n"
+            result, record = await call("create_file", path="Audit/Plan.md", content=body)
+            revision = result["structuredContent"]["revision"]
+            expect(record, tool="create_file", operation="create", path="Audit/Plan.md", content_chars=len(body),
+                   outcome="ok", result_revision=revision, **allowed)
+
+            result, record = await call("read_file", path="Audit/Plan.md")
+            assert SENTINEL in result["structuredContent"]["content"]
+            assert SENTINEL in result["structuredContent"]["folder_instructions"][0]["content"]
+            expect(record, tool="read_file", operation="read", path="Audit/Plan.md", outcome="ok",
+                   result_revision=revision, **allowed)
+
+            result, record = await call("list_sections", path="Audit/Plan.md")
+            section = result["structuredContent"]["sections"][1]["section_id"]
+            expect(record, tool="list_sections", operation="read", path="Audit/Plan.md", outcome="ok",
+                   result_revision=revision, **allowed)
+            result, record = await call("read_section", path="Audit/Plan.md", section_id=section, revision=revision)
+            assert SENTINEL in result["structuredContent"]["content"]
+            expect(record, tool="read_section", operation="read", path="Audit/Plan.md", section_id=section,
+                   revision=revision, outcome="ok", result_revision=revision, **allowed)
+
+            result, record = await call("search", query=SENTINEL)
+            assert "Audit/Plan.md" in result["structuredContent"]["result"]
+            expect(record, tool="search", operation="search", query_chars=len(SENTINEL), outcome="ok", **allowed)
+            result, record = await call("list_files", folder="Audit", recursive=True)
+            expect(record, tool="list_files", operation="list", folder="Audit", outcome="ok", **allowed)
+
+            edited = f"# Plan\n\n## Part\n{SENTINEL} edited.\n"
+            result, record = await call("edit_file", path="Audit/Plan.md", revision=revision, content=edited)
+            current = result["structuredContent"]["revision"]
+            expect(record, tool="edit_file", operation="edit", path="Audit/Plan.md", revision=revision,
+                   content_chars=len(edited), outcome="ok", result_revision=current, **allowed)
+            result, record = await call("edit_file", path="Audit/Plan.md", revision=revision, content=SENTINEL)
+            assert result["isError"] and "The file changed" in result["content"][0]["text"]
+            expect(record, tool="edit_file", operation="edit", path="Audit/Plan.md", revision=revision,
+                   content_chars=len(SENTINEL), outcome="stale_revision", error="FileChanged", **allowed)
+
+            replacement = f"## Part\n{SENTINEL} replaced.\n"
+            result, record = await call("replace_section", path="Audit/Plan.md", section_id=section, revision=current,
+                                        content=replacement)
+            previous, current = current, result["structuredContent"]["revision"]
+            expect(record, tool="replace_section", operation="edit", path="Audit/Plan.md", section_id=section,
+                   revision=previous, content_chars=len(replacement), outcome="ok", result_revision=current, **allowed)
+
+            result, record = await call("move_file", path="Audit/Plan.md", destination="Audit/Moved.md", revision=current)
+            previous, current = current, result["structuredContent"]["revision"]
+            expect(record, tool="move_file", operation="move", path="Audit/Plan.md", destination="Audit/Moved.md",
+                   revision=previous, outcome="ok", result_revision=current, **allowed)
+
+            with patch.object(server.conflicts, "request", side_effect=observer(vault)):
+                result, record = await call("delete_file", path="Audit/Moved.md", revision=current)
+                ticket = result["structuredContent"]["restore_id"]
+                expect(record, tool="delete_file", operation="delete", path="Audit/Moved.md", revision=current,
+                       outcome="ok", restore_id=ticket, sync_status="confirmed", **allowed)
+                result, record = await call("restore_file", restore_id=ticket)
+                expect(record, tool="restore_file", operation="restore", restore_id=ticket, path="Audit/Moved.md",
+                       outcome="ok", status="restored", **allowed)
+                revisions = [f"{index}-fixture" for index in range(20)]
+                merged = f"{SENTINEL} merged.\n"
+                result, record = await call("merge_conflict", path="Audit/Moved.md", revisions=revisions, content=merged)
+                expect(record, tool="merge_conflict", operation="edit", path="Audit/Moved.md", revisions=revisions[:16],
+                       content_chars=len(merged), outcome="ok", result_revision="remote-merged",
+                       truncated=["revisions"], **allowed)
+            current = (await call("read_file", path="Audit/Moved.md"))[0]["structuredContent"]["revision"]
+
+            set_rule("delete", "deny")
+            result, record = await call("delete_file", path="Audit/Moved.md", revision=current)
+            assert result["isError"] and "Denied by your rule" in result["content"][0]["text"]
+            expect(record, tool="delete_file", operation="delete", path="Audit/Moved.md", revision=current,
+                   outcome="denied", error="PermissionError", **{**allowed, "decision": "deny"})
+            set_rule("delete", None)
+            result, record = await call("delete_file", path="Audit/Moved.md", revision=current)
+            expect(record, tool="delete_file", operation="delete", path="Audit/Moved.md", revision=current,
+                   outcome="denied", error="PermissionError", **{**allowed, "decision": "no_rule"})
+            set_rule("restore", "deny")
+            result, record = await call("restore_file", restore_id=ticket)
+            assert result["isError"] and "Denied by your rule" in result["content"][0]["text"]
+            expect(record, tool="restore_file", operation="restore", restore_id=ticket, path="Audit/Moved.md",
+                   outcome="denied", error="PermissionError", **{**allowed, "decision": "deny"})
+            set_rule("restore", "allow")
+
+            set_rule("edit", "ask")
+            approval = f"{SENTINEL} approval.\n"
+            result, record = await call("edit_file", path="Audit/Moved.md", revision=current, content=approval)
+            request = set_requests("approved")
+            assert result["isError"] and request in result["content"][0]["text"]
+            asked = {"tool": "edit_file", "operation": "edit", "path": "Audit/Moved.md", "revision": current,
+                     "content_chars": len(approval), **who}
+            expect(record, **asked, decision="ask_pending", request=request, outcome="approval_required",
+                   error="PermissionError")
+            result, record = await call("edit_file", path="Audit/Moved.md", revision=current, content=approval)
+            previous, current = current, result["structuredContent"]["revision"]
+            expect(record, **asked, decision="ask_approved", request=request, outcome="ok", result_revision=current)
+            asked["revision"] = current
+            await call("edit_file", path="Audit/Moved.md", revision=current, content=approval)
+            request = set_requests("declined")
+            result, record = await call("edit_file", path="Audit/Moved.md", revision=current, content=approval)
+            assert result["isError"] and "declined" in result["content"][0]["text"]
+            expect(record, **asked, decision="ask_declined", request=request, outcome="denied", error="PermissionError")
+            set_rule("edit", "allow")
+
+            with patch.object(server.files, "snapshot", side_effect=RuntimeError(f"fixture failure {SENTINEL}")):
+                result, record = await call("read_file", path="Audit/Moved.md")
+            assert result["isError"]
+            expect(record, tool="read_file", operation="read", path="Audit/Moved.md", outcome="error",
+                   error="RuntimeError", **allowed)
+
+            hostile = 'Audit/Evil".md\nevent=tool_call tool="delete_file" outcome="ok"\r\x1b[31m\u2028'
+            result, record = await call("read_file", path=hostile)
+            assert result["isError"]
+            expect(record, tool="read_file", operation="read", path=hostile, outcome="refused", error="ValueError",
+                   **allowed)
+            quoted = 'Audit/Say "hello".md'
+            result, record = await call("create_file", path=quoted, content=SENTINEL)
+            expect(record, tool="create_file", operation="create", path=quoted, content_chars=len(SENTINEL),
+                   outcome="ok", result_revision=result["structuredContent"]["revision"], **allowed)
+            long_path = "Audit/" + "x" * 5000 + ".md"
+            result, record = await call("sync_status", path=long_path)
+            expect(record, tool="sync_status", operation="read", path=long_path[:512], truncated=["path"],
+                   outcome="ok", **allowed)
+
+            result, record = await call("read_file", path={"nested": SENTINEL})
+            expect(record, tool="read_file", operation=None, path={"type": "dict"}, outcome="invalid_argument",
+                   error="ValidationError", **{**who, "decision": None})
+            result, record = await call("no_such_tool", path="Audit/Moved.md")
+            assert result["isError"]
+            expect(record, tool="no_such_tool", operation=None, path="Audit/Moved.md", outcome="not_found",
+                   error="NotFoundError", **{**who, "decision": None})
+
+            start = len(records.records)
+            with patch.object(server, "audit_fields", side_effect=RuntimeError(SENTINEL)):
+                result = await send("read_file", {"path": "Audit/Moved.md"})
+            assert not result["isError"] and result["structuredContent"]["revision"] == current
+            unrecorded, = records.records[start:]
+            assert unrecorded.levelno == logging.ERROR
+            assert audit_record(unrecorded.getMessage()) == {
+                "event": "tool_call_unrecorded", "tool": "read_file", "error": "RuntimeError"}
+
+            set_rule("delete", "deny")
+            set_rule("move", "ask")
+            unchanged = [("read_file", {"path": "Audit/Moved.md"}), ("list_files", {}), ("search", {"query": SENTINEL}),
+                         ("delete_file", {"path": "Audit/Moved.md", "revision": current}),
+                         ("move_file", {"path": "Audit/Moved.md", "destination": "Audit/Asked.md", "revision": current}),
+                         ("edit_file", {"path": "Audit/Moved.md", "revision": previous, "content": SENTINEL}),
+                         ("read_file", {"path": hostile}), ("read_file", {"path": 5}), ("no_such_tool", {})]
+            audited = [await send(tool, arguments) for tool, arguments in unchanged]
+            start = len(records.records)
+            middleware = [item for item in server.mcp.middleware if not isinstance(item, server.ToolCallAudit)]
+            with patch.object(server.mcp, "middleware", middleware):
+                plain = [await send(tool, arguments) for tool, arguments in unchanged]
+            assert audited == plain and len(records.records) == start, (audited, plain)
+            set_rule("delete", "allow")
+            set_rule("move", "allow")
+    logging.getLogger("notes.audit").removeHandler(records)
+    lines = [record.getMessage() for record in records.records]
+    assert len(lines) > 30 and not any(SENTINEL in line or ACCESS_TOKEN in line for line in lines)
+
+
 def main():
     asyncio.run(check_listing())
     check_cull()
@@ -212,7 +458,21 @@ def main():
                                [(policy.OWNER, CLIENT, operation, "allow") for operation in policy.OPERATIONS])
             check_placement(vault)
             check_binary_reads()
-    print("Tool annotations, operator instructions, opt-in folder rules, binary read errors and the OIDC cull fallback passed.")
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        vault = root / "vault"
+        vault.mkdir()
+        with (
+            patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"),
+            patch.object(vaults, "root", return_value=vault),
+            patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
+            patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
+        ):
+            for operation in policy.OPERATIONS:
+                set_rule(operation, "allow")
+            asyncio.run(check_audit(vault))
+    print("Tool annotations, operator instructions, opt-in folder rules, binary read errors, the OIDC cull fallback "
+          "and the tool call audit log passed.")
 
 
 if __name__ == "__main__":

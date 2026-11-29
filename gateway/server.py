@@ -9,8 +9,10 @@ from uuid import UUID
 from typing import Literal
 
 from fastmcp import FastMCP, settings
+from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.middleware import Middleware as McpMiddleware
 from mcp.types import ToolAnnotations
 from starlette.middleware import Middleware
 
@@ -19,7 +21,7 @@ import files
 import log_entries
 from local_auth import LocalAuth
 from private_owner import start_owner_server
-from oauth_limits import OAuthLimits, REGISTRATION_TTL_SECONDS
+from oauth_limits import OAuthLimits, REGISTRATION_TTL_SECONDS, audit_handler, event_line
 import policy
 import sections
 
@@ -169,6 +171,7 @@ def identity():
 
 
 def permission(operation, arguments, *paths, restore=False):
+    policy.record(operation=operation)
     person, client = identity()
     if person != policy.OWNER:
         raise PermissionError("Access denied")
@@ -178,10 +181,115 @@ def permission(operation, arguments, *paths, restore=False):
         except (FileNotFoundError, ValueError):
             policy.authorize(person, client, operation, arguments)
             raise
+        policy.record(path=path)
         paths = (path,)
         arguments = {**arguments, "path": path}
     policy.authorize(person, client, operation, arguments, instructions=files.changes_instructions(*paths))
     return paths[0] if restore else None
+
+
+tool_audit = logging.getLogger("notes.audit")
+tool_audit.addHandler(audit_handler)
+tool_audit.setLevel(logging.INFO)
+tool_audit.propagate = False
+AUDITED_ARGUMENTS = ("path", "destination", "folder", "restore_id", "entry_id", "section_id", "revision", "revisions")
+MEASURED_ARGUMENTS = {"query": "query_chars", "content": "content_chars"}
+AUDITED_RESULTS = {"path": "path", "restore_id": "restore_id", "revision": "result_revision", "status": "status",
+                   "sync_status": "sync_status"}
+MAX_AUDIT_CHARS = 512
+MAX_AUDIT_ITEMS = 16
+
+
+def audit_scalar(value):
+    if value is None or isinstance(value, bool) or isinstance(value, int) and abs(value) < 2 ** 63:
+        return value, False
+    if isinstance(value, str):
+        return value[:MAX_AUDIT_CHARS], len(value) > MAX_AUDIT_CHARS
+    return {"type": type(value).__name__}, False
+
+
+def audit_value(value):
+    if not isinstance(value, list):
+        return audit_scalar(value)
+    items = [audit_scalar(item) for item in value[:MAX_AUDIT_ITEMS]]
+    return [item for item, _ in items], len(value) > MAX_AUDIT_ITEMS or any(cut for _, cut in items)
+
+
+def audit_outcome(error, decision):
+    if error is None:
+        return "ok"
+    if not isinstance(error, Exception):
+        return "cancelled"
+    if isinstance(error, ValidationError):
+        return "invalid_argument"
+    if isinstance(error, PermissionError) and error.errno is None:
+        return "approval_required" if decision == "ask_pending" else "denied"
+    if isinstance(error, (NotFoundError, FileNotFoundError, NotADirectoryError)):
+        return "not_found"
+    if isinstance(error, FileExistsError):
+        return "conflict"
+    if isinstance(error, ValueError):
+        if str(error).startswith("The file changed"):
+            return "stale_revision"
+        if str(error).startswith("Unresolved LiveSync conflict"):
+            return "conflict"
+        return "refused"
+    return "error"
+
+
+def audit_fields(message, call, elapsed, result, error):
+    token = get_access_token()
+    claims = token.claims if token else {}
+    arguments = message.arguments or {}
+    structured = getattr(result, "structured_content", None)
+    outputs = {field: structured[name] for name, field in AUDITED_RESULTS.items()
+               if isinstance(structured, dict) and isinstance(structured.get(name), str)}
+    if isinstance(error, ToolError) and error.__cause__ is not None:
+        error = error.__cause__
+    fields = {"tool": message.name, "operation": call.get("operation"), "agent": claims.get("notes_client"),
+              "grant": claims.get("notes_grant"), "client": token.client_id if token else None}
+    fields.update((name, arguments[name]) for name in AUDITED_ARGUMENTS if name in arguments)
+    if "path" not in fields and (call.get("path") or outputs.get("path")):
+        fields["path"] = call.get("path") or outputs["path"]
+    fields.update((field, len(arguments[name])) for name, field in MEASURED_ARGUMENTS.items()
+                  if isinstance(arguments.get(name), str))
+    fields.update(decision=call.get("decision"), request=call.get("request"),
+                  outcome=audit_outcome(error, call.get("decision")), error=type(error).__name__ if error else None)
+    fields.update((field, value) for field, value in outputs.items() if field not in fields)
+    fields["elapsed_ms"] = int(elapsed * 1000)
+    clipped = {name: audit_value(value) for name, value in fields.items()
+               if value is not None or name in ("operation", "agent", "grant", "client", "decision")}
+    truncated = [name for name, (_, cut) in clipped.items() if cut]
+    return {name: value for name, (value, _) in clipped.items()} | ({"truncated": truncated} if truncated else {})
+
+
+def write_audit(message, call, started, result=None, error=None):
+    try:
+        line = event_line("tool_call", audit_fields(message, call, time.perf_counter() - started, result, error))
+    except Exception as failure:
+        tool_audit.error(event_line("tool_call_unrecorded",
+                                    {"tool": audit_scalar(message.name)[0], "error": type(failure).__name__}))
+    else:
+        tool_audit.info(line)
+
+
+class ToolCallAudit(McpMiddleware):
+    async def on_call_tool(self, context, call_next):
+        call = {}
+        reset = policy.call_record.set(call)
+        started = time.perf_counter()
+        try:
+            result = await call_next(context)
+        except BaseException as error:
+            write_audit(context.message, call, started, error=error)
+            raise
+        finally:
+            policy.call_record.reset(reset)
+        write_audit(context.message, call, started, result=result)
+        return result
+
+
+mcp.add_middleware(ToolCallAudit())
 
 
 def page(offset, limit):
