@@ -28,6 +28,11 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 
 
+class FileChanged(ValueError):
+    def __init__(self):
+        super().__init__("The file changed. Read the latest revision first.")
+
+
 def move_exclusive(source_fd, source, destination_fd, destination):
     if renameat2(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 1):
         error = ctypes.get_errno()
@@ -41,9 +46,32 @@ def path_parts(path):
     return parts
 
 
+def folder_key(name):
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name.strip()).casefold())
+
+
+def rejected_folders():
+    names = {}
+    for entry in os.getenv("MCP_REJECTED_FOLDER_NAMES", "").split(","):
+        name = unicodedata.normalize("NFC", entry.strip())
+        if not name:
+            continue
+        try:
+            single = len(path_parts(name)) == 1
+        except ValueError:
+            single = False
+        if not single:
+            raise ValueError("Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths")
+        names.setdefault(folder_key(name), name)
+    return list(names.values())
+
+
 def check_placement(path):
-    if any(folder.strip().casefold() == "attachments" for folder in path_parts(path)[:-1]):
-        raise ValueError("Use a descriptive project or topic folder instead of a generic Attachments folder.")
+    rejected = {folder_key(name): name for name in rejected_folders()}
+    for folder in path_parts(path)[:-1]:
+        name = rejected.get(folder_key(folder))
+        if name:
+            raise ValueError(f"Use a descriptive project or topic folder instead of a generic {name} folder.")
 
 
 def changes_instructions(*paths):
@@ -60,6 +88,8 @@ def directory(parts, create=False):
                     os.mkdir(folder, dir_fd=fd)
                 except FileExistsError:
                     pass
+                else:
+                    os.fsync(fd)
             child = os.open(folder, DIRECTORY, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -75,13 +105,21 @@ def parent(path, create=False):
         yield fd, parts[-1]
 
 
+def addressable(name):
+    try:
+        path_parts(name)
+    except ValueError:
+        return False
+    return True
+
+
 def list_folder(folder, offset, limit):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
     with directory(parts) as fd, os.scandir(fd) as children:
         for child in children:
-            if child.name.startswith("."):
+            if not addressable(child.name):
                 continue
             if child.is_dir(follow_symlinks=False):
                 entries.append(prefix + child.name + "/")
@@ -97,7 +135,7 @@ def folder_tree(folder, recursive, offset, limit):
         with directory(parts) as fd, os.scandir(fd) as entries:
             result = []
             for entry in entries:
-                if entry.name.startswith("."):
+                if not addressable(entry.name):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     result.append((entry.name, "folder"))
@@ -111,20 +149,21 @@ def folder_tree(folder, recursive, offset, limit):
             current, kind = pending.pop()
             path = "/".join(current)
             item = {"path": path, "type": kind}
+            nested = []
             if kind == "folder":
                 try:
+                    if recursive:
+                        nested = children(current)
                     with directory(current) as fd:
                         readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
                     if stat.S_ISREG(readme.st_mode):
                         item["readme_path"] = path + "/README.md"
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    item["error"] = "Could not read this folder."
             yield item
-            if recursive and kind == "folder":
-                try:
-                    pending.extend((current + [name], child_kind) for name, child_kind in children(current))
-                except FileNotFoundError:
-                    continue
+            pending.extend((current + [name], child_kind) for name, child_kind in nested)
 
     return list(islice(walk(), offset, offset + limit))
 
@@ -133,19 +172,25 @@ def folder_instructions(path):
     parts = path_parts(path.removesuffix("/")) if path else []
     rules = []
     for depth in range(len(parts) + 1):
+        source = "/".join([*parts[:depth], "AGENTS.md"])
         try:
             with directory(parts[:depth]) as fd:
                 try:
                     data, version = snapshot(fd, "AGENTS.md")
+                    rules.append({"path": source, "content": data.decode(), "revision": version})
                 except FileNotFoundError:
                     continue
+                except FileChanged:
+                    raise
+                except (OSError, ValueError):
+                    rules.append({"path": source, "content": None, "revision": None,
+                                  "error": "Could not read these folder instructions as a regular UTF-8 file of at most 4 MiB."})
         except FileNotFoundError:
             break
         except NotADirectoryError:
             if depth == len(parts) and not path.endswith("/"):
                 break
             raise
-        rules.append({"path": "/".join([*parts[:depth], "AGENTS.md"]), "content": data.decode(), "revision": version})
     return rules
 
 
@@ -166,7 +211,7 @@ def snapshot(fd, name):
             raise ValueError("File exceeds 4 MiB")
         after = os.fstat(stream.fileno())
         if (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
-            raise ValueError("The file changed. Read the latest revision first.")
+            raise FileChanged()
         return data, revision(after, data)
 
 
@@ -199,7 +244,7 @@ def find_log_entry(legacy_path):
 
 def check(fd, name, expected):
     if snapshot(fd, name)[1] != expected:
-        raise ValueError("The file changed. Read the latest revision first.")
+        raise FileChanged()
 
 
 def save(path, content, encoding, expected=None):
@@ -207,8 +252,15 @@ def save(path, content, encoding, expected=None):
     if len(data) > LIMIT:
         raise ValueError("File exceeds 4 MiB")
     with parent(path, create=expected is None) as (fd, name):
+        if expected is not None:
+            current, version = snapshot(fd, name)
+            if version != expected:
+                raise FileChanged()
+            if current == data:
+                return {"path": path, "revision": version}
         saved = write_bytes(fd, name, data, expected, 0o660,
                             before_replace=lambda previous: archive_edit(path, expected, previous))
+        os.fsync(fd)
     return {"path": path, "revision": saved}
 
 
@@ -243,7 +295,7 @@ def archive_edit(path, expected, data):
                     return
                 entries.append((info.st_mtime_ns, entry, info.st_size))
         payload = io.BytesIO()
-        with zipfile.ZipFile(payload, "w") as bundle:
+        with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
             bundle.writestr("content", data)
         count = len(entries) + 1
@@ -258,16 +310,20 @@ def archive_edit(path, expected, data):
                 if count <= EDIT_ARCHIVE_MAX_FILES and size <= EDIT_ARCHIVE_MAX_BYTES:
                     break
         if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
-            raise ValueError("Edit recovery storage is full. Recent archives are retained. Try again after older archives become eligible or back them up and free space.")
+            raise ValueError(f"Edit recovery storage is full, and the gateway keeps archives younger than {EDIT_ARCHIVE_MIN_AGE // 86400} days. "
+                             f"The owner can back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
+                             "`docker compose exec -T gateway python policy.py purge-edits --older-than-days DAYS --allow-recent`, "
+                             "then rerun it with --apply.")
         for entry in evictions:
             os.unlink(entry, dir_fd=fd)
         write_bytes(fd, name, payload.getvalue())
         os.fsync(fd)
 
 
-def purge_edits(days, apply=False):
-    if type(days) is not int or days * 86400 < EDIT_ARCHIVE_MIN_AGE:
-        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days")
+def purge_edits(days, apply=False, allow_recent=False):
+    if type(days) is not int or days < 0 or (not allow_recent and days * 86400 < EDIT_ARCHIVE_MIN_AGE):
+        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days, "
+                         "or zero or more with --allow-recent")
     cutoff = time.time_ns() - days * 86400 * 1_000_000_000
     with directory([]) as root:
         try:
@@ -307,7 +363,7 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
                 if before_replace is not None:
                     previous, current = snapshot(fd, name)
                     if current != expected:
-                        raise ValueError("The file changed. Read the latest revision first.")
+                        raise FileChanged()
                     before_replace(previous)
                 check(fd, name, expected)
                 os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
@@ -322,10 +378,10 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
 def scan(query=None, offset=0, limit=100):
     hits = []
     for folder, dirs, names in os.walk(vaults.root(), followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink())
+        dirs[:] = sorted(d for d in dirs if addressable(d) and not (Path(folder) / d).is_symlink())
         for name in sorted(names):
             file = Path(folder) / name
-            if name.startswith("."):
+            if not addressable(name):
                 continue
             path = file.relative_to(vaults.root()).as_posix()
             try:
@@ -335,23 +391,23 @@ def scan(query=None, offset=0, limit=100):
                     if file.suffix.lower() != ".md":
                         continue
                     with parent(path) as (fd, entry):
-                        try:
-                            data = read_bytes(fd, entry)
-                        except ValueError:
-                            continue
+                        data = read_bytes(fd, entry)
                     if query.casefold() not in data.decode(errors="replace").casefold():
                         continue
-            except (FileNotFoundError, NotADirectoryError):
+            except (OSError, ValueError):
                 continue
             hits.append(path)
     return sorted(hits)[offset:offset + limit]
 
 
 def move(path, destination, expected):
-    with parent(path) as (source_fd, name), parent(destination, create=True) as (dest_fd, dest):
+    with parent(path) as (source_fd, name):
         check(source_fd, name, expected)
-        move_exclusive(source_fd, name, dest_fd, dest)
-        _, moved = snapshot(dest_fd, dest)
+        with parent(destination, create=True) as (dest_fd, dest):
+            move_exclusive(source_fd, name, dest_fd, dest)
+            os.fsync(dest_fd)
+            os.fsync(source_fd)
+            _, moved = snapshot(dest_fd, dest)
     return {"path": destination, "revision": moved}
 
 
@@ -394,7 +450,7 @@ def trash(path, expected, observer):
             with parent(path) as (fd, name):
                 data, current = snapshot(fd, name)
                 if current != expected:
-                    raise ValueError("The file changed. Read the latest revision first.")
+                    raise FileChanged()
                 digest = hashlib.sha256(data).hexdigest()
                 deadline = time.monotonic() + 5
                 while True:
@@ -424,7 +480,7 @@ def trash(path, expected, observer):
             try:
                 with parent(path) as (fd, name):
                     if snapshot(fd, name)[1] != expected and not observer("/status", path=path).get("remote_deleted"):
-                        raise ValueError("The file changed. Read the latest revision first.")
+                        raise FileChanged()
             except FileNotFoundError:
                 pass
             remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
@@ -452,7 +508,7 @@ def restore_path(ticket):
             return json.loads(read_bytes(fd, ticket + ".json"))
 
 
-def restore(ticket, guard, expected_path=None):
+def restore(ticket, guard, expected_path, claim):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
         raise ValueError("Invalid restore ID")
     metadata = ticket + ".json"
@@ -505,6 +561,7 @@ def restore(ticket, guard, expected_path=None):
         else:
             if not stat.S_ISREG(stored.st_mode):
                 raise ValueError("Expected a regular file in the trash")
+            claim(path)
             with parent(path, create=True) as (dest_fd, name):
                 try:
                     os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
