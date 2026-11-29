@@ -309,13 +309,13 @@ def read_lines(path: str, start_line: int = 1, limit: int = 50, start_column: in
             "start_column": start_column, "next": cursor, "sync_status": conflicts.status(path)}
 
 
-@mcp.tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the vault root. Returns sources root first, with the closest folder taking precedence. An empty list means no local rules apply.")
+@mcp.tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the vault root. Returns sources root first, with the closest folder taking precedence. An empty list means no local rules apply. An entry with null content and an error names instructions that could not be read.")
 def get_folder_instructions(path: str) -> list[dict]:
     permission("read", {"tool": "get_folder_instructions", "path": path})
     return files.folder_instructions(path)
 
 
-@mcp.tool(annotations=READS, description="List Markdown heading sections (# through ######) in document order with levels, inclusive line ranges, section IDs and file revision. Page with offset and limit. Section IDs are valid only for that revision.")
+@mcp.tool(annotations=READS, description="List top-level Markdown heading sections (# through ###### and text underlined with = or - characters) in document order with levels, inclusive line ranges, section IDs and file revision. Page with offset and limit. Section IDs are valid only for that revision.")
 def list_sections(path: str, offset: int = 0, limit: int = 100) -> dict:
     permission("read", {"tool": "list_sections", **locals()})
     page(offset, limit)
@@ -346,7 +346,7 @@ def replace_section(path: str, section_id: int, revision: str, content: str) -> 
         return files.save(path, updated, "text", revision)
 
 
-@mcp.tool(annotations=writes(destructive=False, idempotent=True), description="Record one Markdown log event in its project or topic folder. Reuse the same folder, UUID and content on retry. already_recorded confirms an earlier capture whose original file has changed or disappeared. A retry never restores it.")
+@mcp.tool(annotations=writes(destructive=False, idempotent=True), description="Record one Markdown log event in its project or topic folder. Reuse the same folder, UUID and content on retry. A folder name that differs from an existing file or non-empty folder only by letter case or Unicode form is rejected. already_recorded confirms an earlier capture whose original file has changed or disappeared. A retry never restores it.")
 def create_log_entry(folder: str, entry_id: str, content: str) -> dict:
     permission("create", locals(), *((folder,) if folder else ()))
     with write_lock:
@@ -355,7 +355,8 @@ def create_log_entry(folder: str, entry_id: str, content: str) -> dict:
 
 @mcp.tool(annotations=writes(destructive=False, idempotent=False), description="Create a descriptively named file in the relevant project or topic subfolder, creating missing folders as needed. Consult get_folder_instructions for the intended path. Keep supporting files with their project or topic and link them relative to the note. "
           + (f"Generic {REJECTED_FOLDERS} folders and existing destinations are rejected." if REJECTED_FOLDERS
-             else "Existing destinations are rejected."))
+             else "Existing destinations are rejected.")
+          + " A name that differs from an existing file or non-empty folder only by letter case or Unicode form is rejected.")
 def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
     permission("create", locals(), path)
     files.check_placement(path)
@@ -364,7 +365,7 @@ def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
         return files.save(path, content, encoding)
 
 
-@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Replace an existing file using its most recently read revision.")
+@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Replace an existing file using its most recently read revision. Byte-identical content, including any BOM and line endings, writes nothing and returns the same revision.")
 def edit_file(path: str, revision: str, content: str, encoding: Encoding = "text") -> dict:
     permission("edit", locals(), path)
     with write_lock:
@@ -373,7 +374,10 @@ def edit_file(path: str, revision: str, content: str, encoding: Encoding = "text
 
 
 @mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Rename or move one file to an unused destination. Follow the destination folder conventions and use the relevant project or topic folder."
-          + (f" Generic {REJECTED_FOLDERS} folders are rejected as destinations." if REJECTED_FOLDERS else ""))
+          + (f" Generic {REJECTED_FOLDERS} folders are rejected as destinations." if REJECTED_FOLDERS else "")
+          + " A destination name that differs from an existing file or non-empty folder only by letter case or Unicode form is rejected."
+          " To change only the case of a name, move the file to a different name, wait until sync_status on the old path"
+          " shows remote_deleted true or remote_document false, then move it to the final name. For a folder name, first move every file out of the folder.")
 def move_file(path: str, destination: str, revision: str) -> dict:
     permission("move", locals(), path, destination)
     files.check_placement(destination)
@@ -391,7 +395,7 @@ def delete_file(path: str, revision: str) -> dict:
         return files.trash(path, revision, conflicts.request)
 
 
-@mcp.tool(annotations=writes(destructive=False, idempotent=True), description="Restore a deleted file to its original path if free. Retry the same ID after a lost reply. already_restored confirms the earlier restore and leaves any later changes alone.")
+@mcp.tool(annotations=writes(destructive=False, idempotent=True), description="Restore a deleted file to its original path if free. The path is not free when it would add a name that differs from an existing file or non-empty folder only by letter case or Unicode form. Retry the same ID after a lost reply. already_restored confirms the earlier restore and leaves any later changes alone.")
 def restore_file(restore_id: str) -> dict:
     with write_lock:
         path = permission("restore", {"restore_id": restore_id}, restore=True)
