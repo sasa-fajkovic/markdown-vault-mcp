@@ -91,9 +91,13 @@ async function openVault() {
                 : error.name === "TimeoutError" ? new Unavailable("couchdb_timeout", "CouchDB did not answer in time", error)
                     : new Unavailable("couchdb_unreachable", "Cannot reach CouchDB", error);
         });
-        if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) {
             await response.body?.cancel();
-            throw response.status === 401 ? new Unavailable("couchdb_auth", "CouchDB rejected the mirror login")
+            throw new Unavailable("couchdb_auth", "CouchDB rejected the mirror login");
+        }
+        if (response.status === 403) {
+            const body = await response.json().catch(() => null);
+            throw /temporarily locked/.test(body?.reason) ? new Unavailable("couchdb_locked", "CouchDB locked the mirror login after repeated failed logins")
                 : new Unavailable("couchdb_forbidden", "The mirror login cannot access the vault database");
         }
         return response;
@@ -103,9 +107,13 @@ async function openVault() {
         return new Unavailable("couchdb_error", message + " (HTTP " + response.status + ")");
     }
 
+    function absent() {
+        return new Unavailable("database_missing", "The vault database does not exist");
+    }
+
     async function health() {
         const response = await request("");
-        if (response.status === 404) throw new Unavailable("database_missing", "The vault database does not exist");
+        if (response.status === 404) throw absent();
         if (!response.ok) throw failed(response, "Cannot read the vault database");
         if ((await response.json()).db_name !== settings.couchDB_DBNAME) throw new Unavailable("invalid_data", "Unexpected database information");
         return { ok: true };
@@ -123,7 +131,7 @@ async function openVault() {
         const doc = await response.json();
         if (response.status === 404 && doc.error === "not_found" && ["missing", "deleted"].includes(doc.reason))
             return null;
-        if (response.status === 404) throw new Unavailable("database_missing", "The vault database does not exist");
+        if (response.status === 404) throw absent();
         if (!response.ok) throw failed(response, "Cannot read document status");
         if (doc._id !== id || !doc._rev) throw new Unavailable("invalid_data", "Unexpected document status");
         return doc;
@@ -143,10 +151,15 @@ async function openVault() {
     const hashes = new api.HashManager({ settingService: { currentSettings: () => settings } });
     const chunkId = async data => "h:" + await hashes.computeHash(data);
 
-    async function codecs() {
+    async function vaultSalt() {
         const response = await request("_local/obsidian_livesync_sync_parameters");
+        if (response.status === 404 && !["missing", "deleted"].includes((await response.json()).reason)) throw absent();
         if (!response.ok) throw new Unavailable("vault_parameters", "Cannot load vault encryption parameters (HTTP " + response.status + ")");
-        const salt = Buffer.from((await response.json()).pbkdf2salt ?? "", "base64");
+        return Buffer.from((await response.json()).pbkdf2salt ?? "", "base64");
+    }
+
+    async function codecs() {
+        const salt = await vaultSalt();
         if (settings.enableCompression) throw new RecoveryError(422, "Recovery requires the supported uncompressed vault profile.");
         if (salt.length !== 32) throw new Unavailable("vault_parameters", "Invalid vault encryption parameters");
         return {
@@ -342,14 +355,13 @@ async function openVault() {
             fields: ["_id", "_conflicts", "path"], limit: 50 };
         if (bookmark) query.bookmark = bookmark;
         const response = await request("_find", { method: "POST", body: JSON.stringify(query) });
+        if (response.status === 404) throw absent();
         if (!response.ok) throw failed(response, "Cannot list conflicts");
         const page = await response.json();
         const entries = [];
         let unclassified = 0;
         if (page.docs.length) {
-            const params = await request("_local/obsidian_livesync_sync_parameters");
-            if (!params.ok) throw new Unavailable("vault_parameters", "Cannot read vault salt (HTTP " + params.status + ")");
-            const salt = Buffer.from((await params.json()).pbkdf2salt ?? "", "base64");
+            const salt = await vaultSalt();
             for (const doc of page.docs) {
                 if (!doc._conflicts?.length) throw new Unavailable("invalid_data", "Invalid conflict response");
                 if (!/^f:[a-f0-9]{64}$/.test(doc._id)) { unclassified++; continue; }

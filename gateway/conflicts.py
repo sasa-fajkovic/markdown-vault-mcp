@@ -10,7 +10,7 @@ import vaults
 
 
 TIMEOUTS = {"/delete": 20, "/delete-base": 65, "/merge": 65, "/versions": 65}
-OPERATOR_REASONS = {"couchdb_auth", "couchdb_forbidden", "database_missing", "decrypt_failed"}
+OPERATOR_REASONS = {"couchdb_auth", "couchdb_forbidden", "couchdb_locked", "database_missing", "decrypt_failed"}
 
 
 class ObserverConnection(http.client.HTTPConnection):
