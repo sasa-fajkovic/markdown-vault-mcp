@@ -28,7 +28,9 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 
 ## Update dependencies
 
-Dependabot checks the gateway Python requirements and Dockerfile, and the image references in the root Compose file. Keep image tags and digests together. When updating LiveSync CLI, review the observer's bundle digest and private API calls against the new CLI, then rerun the disposable smoke check before upgrading.
+Dependabot checks the gateway Python requirements, digest refreshes of the gateway base image, the CouchDB image in the root Compose file and the GitHub Actions used by CI. Keep image tags and digests together.
+
+Two upgrades are manual, and Dependabot does not propose them. For a Python minor or major version, change the base image in `gateway/Dockerfile` and refresh the lock below in the same pull request, replacing 3.15 with the new version in the instructions and the `--python` flag. For LiveSync CLI, change the `x-sync` image in `compose.yaml` and the bundle SHA-256 in `sync/observer.cjs` and `sync/provision.cjs` together. Review the observer's and provisioner's private API calls against the new CLI, then rerun the disposable smoke check before upgrading. CI fails when the bundle in the pinned image does not match both hashes.
 
 For a manual Python lock refresh, use uv on Linux with Python 3.15. Copy the current pins to a temporary input and edit the packages you are updating. If the new version requires a transitive dependency change, adjust its pin as well. These commands were verified with uv 0.13.10. [uv lock documentation](https://docs.astral.sh/uv/pip/compile/)
 
@@ -45,7 +47,7 @@ Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, a
 
 ### Gateway merge checks
 
-Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve.
+Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin.
 
 ```sh
 (
@@ -55,8 +57,14 @@ Run these tests on Linux from the repository root before merging gateway changes
     docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
   done
+  docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+    -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
+    -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
+    "$gateway_image" python - < tests/local_oauth.py
 )
 ```
+
+The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file and compares the LiveSync bundle with the pinned hash.
 
 ## Recover the same installation
 
