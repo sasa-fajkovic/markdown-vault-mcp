@@ -54,6 +54,7 @@ All notable changes to this project are documented in this file. The format is b
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
 - A `delete_file` retry after an interrupted request no longer fails until the file is edited when another device has saved the same bytes again. The retry deletes the newer CouchDB revision only when its bytes still match the archived file and it was not saved after the earlier deletion reached CouchDB.
 - `list_conflicts` no longer fails once the CouchDB vault database holds more than about 50,000 documents. It reads the changes feed instead of an unindexed query and adds nothing to the synced database. With CouchDB on one CPU, a page at 100,000 documents took about 2 seconds, where the old query took about 9 seconds and was cut off after 3.5. An invalid bookmark, including one returned before this change, is reported as `Invalid bookmark` instead of as unavailable conflict status.
+- When the vault cannot take a lock, an exclusive rename or a hard link, the start-up message also says, on Unraid, to point `VAULT_DIR` at the pool or disk path instead of `/mnt/user/...`. On Unraid 7.4.1 a user share path failed the check even with its folder on a Btrfs pool. The README and the deployment guide describe where to keep the vault on Unraid.
 
 ### Security
 

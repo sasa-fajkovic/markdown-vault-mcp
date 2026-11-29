@@ -43,7 +43,7 @@ If your HTTPS proxy passes the client address in a header, for example `CF-Conne
 
 ## Start a fresh vault
 
-These steps use the default gateway password. For an existing identity provider, follow the [OIDC configuration](docs/oauth-storage.md#external-identity-provider) when setting up authentication. You need Docker with Compose and an HTTPS route to the gateway (reverse proxy or tunnel). The gateway authenticates the owner, issues connector tokens and serves MCP in one container. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. Start in this repository with a new vault directory.
+These steps use the default gateway password. For an existing identity provider, follow the [OIDC configuration](docs/oauth-storage.md#external-identity-provider) when setting up authentication. You need Docker with Compose and an HTTPS route to the gateway (reverse proxy or tunnel). The gateway authenticates the owner, issues connector tokens and serves MCP in one container. Use a filesystem that supports Linux file operations, including exclusive rename and hard links. On Unraid, set `VAULT_DIR` to the share's pool or disk path, such as `/mnt/cache/notes/vault`, instead of `/mnt/user/notes/vault`, because the FUSE user share layer (`fuse.shfs`) does not support exclusive rename, and keep that share on a single pool or disk; see [Vault storage on Unraid](docs/deployment.md#vault-storage-on-unraid). Start in this repository with a new vault directory.
 
 1. Copy the environment template and restrict access.
 
@@ -235,5 +235,7 @@ The observer and provisioner use the pinned LiveSync CLI bundle to work with enc
 [Dependabot](.github/dependabot.yml) checks weekly for updates to the gateway’s Python packages, digest refreshes of its base image, the CouchDB image and the GitHub Actions used by CI. Python minor or major upgrades and LiveSync CLI upgrades are manual; see [Update dependencies](docs/deployment.md#update-dependencies). The gateway build verifies package hashes and installs wheels for Linux amd64 and arm64. Run the [gateway merge checks](docs/deployment.md#gateway-merge-checks) and the disposable smoke test before merging updates.
 
 ## License
+
+Copyright (C) 2026 Sasa Fajkovic <fajkovic.sasa@gmail.com>
 
 Markdown Vault MCP is licensed under the [GNU Affero General Public License, version 3.0](LICENSE) (AGPL-3.0-only).

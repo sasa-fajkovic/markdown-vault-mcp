@@ -104,7 +104,8 @@ def write_support_advice(step, host_folder, code):
     if code in (errno.ENOTDIR, errno.ELOOP):
         return f"Replace {host_folder} with a real directory, not a symlink"
     if step in ("lock", "rename", "link") and (code in UNSUPPORTED_ERRORS or step == "link" and code == errno.EPERM):
-        return "Put VAULT_DIR on a filesystem that supports this, such as ext4, XFS or Btrfs"
+        return ("Put VAULT_DIR on a filesystem that supports this, such as ext4, XFS or Btrfs, and on Unraid point it at "
+                "the pool or disk path (/mnt/<pool>/<share>/...), not the user share path (/mnt/user/<share>/...)")
     if code in (errno.EACCES, errno.EPERM):
         return f"Make {host_folder} owned and writable by UID 16842"
     return f"Check {host_folder}"
