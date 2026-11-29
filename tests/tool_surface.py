@@ -106,13 +106,19 @@ async def check_listing():
         assert tool.get("annotations") == default_tools[name].get("annotations") == EXPECTED[name], name
         if name not in {"create_file", "move_file"}:
             assert tool["description"] == default_tools[name]["description"], name
+    distinct = " A name that differs from an existing file or folder only by letter case or Unicode form is rejected."
+    case_rename = (" A destination name that differs from an existing file or folder only by letter case or Unicode form"
+                   " is rejected. To change only the case of a name, move the file to a different name, wait until"
+                   " sync_status on the old path reports remote_deleted, then move it to the final name.")
     assert tools["create_file"]["description"].endswith(
-        "link them relative to the note. Generic Attachments or Inbox folders and existing destinations are rejected.")
+        "link them relative to the note. Generic Attachments or Inbox folders and existing destinations are rejected."
+        + distinct)
     assert tools["move_file"]["description"].endswith(
-        "use the relevant project or topic folder. Generic Attachments or Inbox folders are rejected as destinations.")
+        "use the relevant project or topic folder. Generic Attachments or Inbox folders are rejected as destinations."
+        + case_rename)
     assert default_tools["create_file"]["description"].endswith(
-        "link them relative to the note. Existing destinations are rejected.")
-    assert default_tools["move_file"]["description"].endswith("use the relevant project or topic folder.")
+        "link them relative to the note. Existing destinations are rejected." + distinct)
+    assert default_tools["move_file"]["description"].endswith("use the relevant project or topic folder." + case_rename)
     for name in ("create_file", "move_file"):
         assert not any(word in default_tools[name]["description"] for word in ("Generic", "Attachments", "Inbox")), name
 
