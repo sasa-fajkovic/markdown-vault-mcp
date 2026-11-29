@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import importlib.util
 import logging
 import os
 import tempfile
@@ -53,21 +54,32 @@ EXPECTED = {
 }
 
 
-def rejected(error, text, call, *args):
+def rejected(error, text, call, *args, **kwargs):
     try:
-        call(*args)
+        call(*args, **kwargs)
     except error as caught:
         assert text in str(caught), str(caught)
-        return
+        return str(caught)
     raise AssertionError(f"{getattr(call, '__name__', call)} did not raise {error.__name__}")
 
 
-async def check_listing():
-    app = server.mcp.http_app(stateless_http=True, json_response=True, middleware=server.HTTP_MIDDLEWARE)
+def load_server(**environment):
+    spec = importlib.util.spec_from_file_location("server_variant", server.__file__)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, {key: value for key, value in environment.items() if value is not None}):
+        for key, value in environment.items():
+            if value is None:
+                del os.environ[key]
+        spec.loader.exec_module(module)
+    return module
+
+
+async def listing(module):
+    app = module.mcp.http_app(stateless_http=True, json_response=True, middleware=module.HTTP_MIDDLEWARE)
     token = AccessToken(token="fixture-access", client_id="fixture-client", scopes=["openid"],
                         claims={"sub": policy.OWNER, "notes_client": CLIENT})
     headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer fixture-access"}
-    with patch.object(server.auth, "verify_token", new=AsyncMock(return_value=token)):
+    with patch.object(module.auth, "verify_token", new=AsyncMock(return_value=token)):
         async with app.router.lifespan_context(app), AsyncClient(
                 transport=ASGITransport(app), base_url="https://gateway.invalid") as client:
             async def call(method, params):
@@ -80,14 +92,29 @@ async def check_listing():
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "fixture", "version": "1"}}))["instructions"]
             tools = {tool["name"]: tool for tool in (await call("tools/list", {}))["tools"]}
-    assert "Excalidraw" not in instructions
-    assert instructions.endswith("before making further edits. Fixture operator sentence."), instructions[-120:]
-    assert set(tools) == set(EXPECTED), sorted(set(tools) ^ set(EXPECTED))
+    return instructions, tools
+
+
+async def check_listing():
+    instructions, tools = await listing(server)
+    defaults, default_tools = await listing(load_server(MCP_EXTRA_INSTRUCTIONS=None, MCP_REJECTED_FOLDER_NAMES=None))
+    assert "Excalidraw" not in defaults
+    assert defaults.endswith("verify the mirror content before making further edits."), defaults[-120:]
+    assert instructions == defaults + " Fixture operator sentence.", instructions[-120:]
+    assert set(tools) == set(default_tools) == set(EXPECTED), sorted(set(tools) ^ set(EXPECTED))
     for name, tool in tools.items():
-        assert tool.get("annotations") == EXPECTED[name], (name, tool.get("annotations"))
+        assert tool.get("annotations") == default_tools[name].get("annotations") == EXPECTED[name], name
+        if name not in {"create_file", "move_file"}:
+            assert tool["description"] == default_tools[name]["description"], name
     assert tools["create_file"]["description"].endswith(
-        "Generic Attachments or Inbox folders and existing destinations are rejected.")
-    assert tools["move_file"]["description"].endswith("Generic Attachments or Inbox folders are rejected as destinations.")
+        "link them relative to the note. Generic Attachments or Inbox folders and existing destinations are rejected.")
+    assert tools["move_file"]["description"].endswith(
+        "use the relevant project or topic folder. Generic Attachments or Inbox folders are rejected as destinations.")
+    assert default_tools["create_file"]["description"].endswith(
+        "link them relative to the note. Existing destinations are rejected.")
+    assert default_tools["move_file"]["description"].endswith("use the relevant project or topic folder.")
+    for name in ("create_file", "move_file"):
+        assert not any(word in default_tools[name]["description"] for word in ("Generic", "Attachments", "Inbox")), name
 
 
 def check_cull():
@@ -101,22 +128,43 @@ def check_instruction_limits():
         assert server.operator_instructions() == ""
     with patch.dict(os.environ, MCP_EXTRA_INSTRUCTIONS="  " + "a" * 2000 + "  "):
         assert server.operator_instructions() == " " + "a" * 2000
-    for text in ("a" * 2001, "First line\nSecond line", "Tab\tseparated"):
+    with patch.dict(os.environ, MCP_EXTRA_INSTRUCTIONS="Écris les notes en français, café à 2 €."):
+        assert server.operator_instructions() == " Écris les notes en français, café à 2 €."
+    hidden = [f"Hidden{character}text" for character in "\x7f\u0085\u009b  ‮​﻿"]
+    for text in ("a" * 2001, "First line\nSecond line", "Tab\tseparated", *hidden):
         with patch.dict(os.environ, MCP_EXTRA_INSTRUCTIONS=text):
             rejected(ValueError, "MCP_EXTRA_INSTRUCTIONS", server.operator_instructions)
+    rejected(ValueError, "MCP_EXTRA_INSTRUCTIONS", load_server, MCP_EXTRA_INSTRUCTIONS="Hidden‮text")
+
+
+def check_folder_names():
+    assert all(files.folder_key(chr(code) * 2) == (chr(code) * 2).strip().casefold() for code in range(32, 127))
+    for value in (".", "..", ".obsidian", "x\\y", "a\nb", "Projects/Attachments", "Attachments, .trash"):
+        with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=value):
+            rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.rejected_folders)
+            rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.check_placement, "Projects/plan.md")
+    rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", load_server, MCP_REJECTED_FOLDER_NAMES=".obsidian")
+    composed, decomposed = "Café", "Café"
+    message = f"Use a descriptive project or topic folder instead of a generic {composed} folder."
+    with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=f" {decomposed} , Attachments, attachments,"):
+        assert files.rejected_folders() == [composed, "Attachments"]
+        for folder in (composed, decomposed, "CAFÉ", "café"):
+            assert rejected(ValueError, message, files.check_placement, f"Projects/{folder}/plan.md") == message
+        files.check_placement("Projects/Cafe/plan.md")
 
 
 def check_placement(vault):
     message = "Use a descriptive project or topic folder instead of a generic Attachments folder."
-    rejected(ValueError, message, server.create_file, "Projects/Attachments/plan.md", "text")
-    rejected(ValueError, "generic inbox folder", server.create_file, "projects/inbox/plan.md", "text")
+    for folder in ("Attachments", "ATTACHMENTS", "attachments", "aTTachments", " attachments "):
+        assert rejected(ValueError, message, server.create_file, f"Projects/{folder}/plan.md", "text") == message
+    inbox = "Use a descriptive project or topic folder instead of a generic Inbox folder."
+    assert rejected(ValueError, inbox, server.create_file, "projects/INBOX/plan.md", "text") == inbox
     moved = server.create_file("Projects/Garden/plan.md", "text")
-    rejected(ValueError, "generic ATTACHMENTS folder", server.move_file, moved["path"], "Notes/ATTACHMENTS/plan.md",
-             moved["revision"])
-    rejected(ValueError, message, server.create_log_entry, "Log/Attachments", str(uuid.uuid4()), "# Visit\n")
-    assert not (vault / "Projects/Attachments").exists() and not (vault / "Log/Attachments").exists()
-    with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES="Projects/Attachments"):
-        rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.rejected_folders)
+    assert rejected(ValueError, message, server.move_file, moved["path"], "Notes/ATTACHMENTS/plan.md",
+                    moved["revision"]) == message
+    assert rejected(ValueError, message, server.create_log_entry, "Log/attachments", str(uuid.uuid4()),
+                    "# Visit\n") == message
+    assert not any((vault / folder).exists() for folder in ("Projects/Attachments", "Notes", "Log"))
     with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=""):
         assert files.rejected_folders() == []
         server.create_file("Projects/Attachments/plan.md", "text")
@@ -140,6 +188,7 @@ def main():
     asyncio.run(check_listing())
     check_cull()
     check_instruction_limits()
+    check_folder_names()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         vault = root / "vault"
