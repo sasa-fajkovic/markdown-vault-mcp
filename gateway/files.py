@@ -41,9 +41,32 @@ def path_parts(path):
     return parts
 
 
+def folder_key(name):
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name.strip()).casefold())
+
+
+def rejected_folders():
+    names = {}
+    for entry in os.getenv("MCP_REJECTED_FOLDER_NAMES", "").split(","):
+        name = unicodedata.normalize("NFC", entry.strip())
+        if not name:
+            continue
+        try:
+            single = len(path_parts(name)) == 1
+        except ValueError:
+            single = False
+        if not single:
+            raise ValueError("Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths")
+        names.setdefault(folder_key(name), name)
+    return list(names.values())
+
+
 def check_placement(path):
-    if any(folder.strip().casefold() == "attachments" for folder in path_parts(path)[:-1]):
-        raise ValueError("Use a descriptive project or topic folder instead of a generic Attachments folder.")
+    rejected = {folder_key(name): name for name in rejected_folders()}
+    for folder in path_parts(path)[:-1]:
+        name = rejected.get(folder_key(folder))
+        if name:
+            raise ValueError(f"Use a descriptive project or topic folder instead of a generic {name} folder.")
 
 
 def changes_instructions(*paths):
