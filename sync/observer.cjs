@@ -1,21 +1,51 @@
 const fs = require("node:fs");
 const http = require("node:http");
 const Module = require("node:module");
+const { AsyncLocalStorage } = require("node:async_hooks");
 const { createHash } = require("node:crypto");
 
-function loadLiveSync() {
+const SOCKET = "/run/brain-conflicts/status.sock";
+const DEADLINES = { "/delete": 15000, "/delete-base": 60000, "/versions": 60000, "/merge": 60000 };
+const deadline = new AsyncLocalStorage();
+
+class Unavailable extends Error {
+    constructor(reason, message, cause) {
+        super(message, { cause });
+        this.reason = reason;
+    }
+}
+
+async function attempt(reason, message, action) {
+    try {
+        return await action();
+    } catch (error) {
+        throw new Unavailable(reason, message, error);
+    }
+}
+
+async function loadLiveSync() {
     const file = "/app/dist/index.cjs";
-    const source = fs.readFileSync(file, "utf8");
+    const source = await attempt("bundle_unsupported", "Cannot read the LiveSync bundle", () => fs.readFileSync(file, "utf8"));
     const marker = "//#region entrypoint.ts";
     const hash = createHash("sha256").update(source).digest("hex");
     if (hash !== "c877066c778123cdced3e97337a05b5cf2a8f7eda3abe1e748bcfa4486cdc9f1" ||
-        source.split(marker).length !== 2) throw Error("Unsupported LiveSync build");
+        source.split(marker).length !== 2) throw new Unavailable("bundle_unsupported", "LiveSync bundle differs from the pinned build");
     const library = new Module(file);
     library.filename = file;
     library.paths = Module._nodeModulePaths("/app/dist");
-    library._compile(source.slice(0, source.indexOf(marker)) +
-        "\nmodule.exports={SettingService,PathServiceCompat,prepareSettingsForLoad,activateRemoteConfiguration,decryptMetaWithHKDF,incomingEncryptHKDF,outgoingDecryptHKDF,HashManager,decodeBinary};", file);
+    await attempt("bundle_unsupported", "Cannot load the LiveSync private API", () => library._compile(source.slice(0, source.indexOf(marker)) +
+        "\nmodule.exports={SettingService,PathServiceCompat,prepareSettingsForLoad,activateRemoteConfiguration,decryptMetaWithHKDF,incomingEncryptHKDF,outgoingDecryptHKDF,HashManager,decodeBinary,setGlobalLogFunction};", file));
+    library.exports.setGlobalLogFunction(() => {});
     return library.exports;
+}
+
+function readSettings() {
+    try {
+        return JSON.parse(fs.readFileSync("/data/settings.json", "utf8"));
+    } catch (error) {
+        throw error.code === "ENOENT" ? new Unavailable("settings_missing", "Mirror settings are missing; run provisioning", error)
+            : new Unavailable("settings_unreadable", "Cannot read the mirror settings", error);
+    }
 }
 
 function visible(path) {
@@ -33,34 +63,58 @@ class RecoveryError extends Error {
 }
 
 async function openVault() {
-    const api = loadLiveSync();
+    const api = await loadLiveSync();
     const context = { translate: value => value };
     const service = new api.SettingService(context, { APIService: { addLog() {} }, deviceValues: {} });
-    const prepared = api.prepareSettingsForLoad(JSON.parse(fs.readFileSync("/data/settings.json", "utf8")));
-    if (prepared.isFromFutureSchema || prepared.requiresSyncReview) throw Error("Settings require review");
-    const settings = await service.decryptSettings(prepared.settings);
+    const stored = readSettings();
+    const prepared = await attempt("settings_unreadable", "Cannot load the mirror settings", () => api.prepareSettingsForLoad(stored));
+    if (prepared.isFromFutureSchema || prepared.requiresSyncReview) throw new Unavailable("settings_review", "Mirror settings require review");
+    const settings = await attempt("settings_decrypt", "Cannot decrypt the mirror settings", () => service.decryptSettings(prepared.settings));
     if (settings.activeConfigurationId && !api.activateRemoteConfiguration(settings, settings.activeConfigurationId))
-        throw Error("Cannot activate remote profile");
+        throw new Unavailable("profile_unsupported", "Cannot activate the remote profile");
     if (!settings.encrypt || !settings.usePathObfuscation || settings.E2EEAlgorithm !== "v2" ||
         settings.idDerivationVersion !== 1 || !/^[a-f0-9]{64}$/.test(settings.idDerivationKey) ||
         !settings.passphrase || settings.couchDB_URI !== "http://couchdb:5984" ||
         !settings.couchDB_DBNAME || !settings.couchDB_USER || !settings.couchDB_PASSWORD)
-        throw Error("Unsupported vault configuration");
+        throw new Unavailable("profile_unsupported", "Unsupported vault configuration");
     const paths = new api.PathServiceCompat(context, { settingService: service });
     const root = settings.couchDB_URI + "/" + encodeURIComponent(settings.couchDB_DBNAME);
     const authorization = "Basic " + Buffer.from(settings.couchDB_USER + ":" + settings.couchDB_PASSWORD).toString("base64");
 
     async function request(endpoint, options = {}) {
-        return fetch(root + "/" + endpoint, {
+        const limit = deadline.getStore();
+        const response = await fetch(root + "/" + endpoint, {
             ...options, headers: { authorization, "content-type": "application/json" },
-            redirect: "error", signal: AbortSignal.timeout(3500),
+            redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(3500), ...(limit ? [limit] : [])]),
+        }).catch(error => {
+            throw limit?.aborted ? new Unavailable("deadline_exceeded", "The observer request deadline expired", error)
+                : error.name === "TimeoutError" ? new Unavailable("couchdb_timeout", "CouchDB did not answer in time", error)
+                    : new Unavailable("couchdb_unreachable", "Cannot reach CouchDB", error);
         });
+        if (response.status === 401 || response.status === 403) {
+            await response.body?.cancel();
+            throw response.status === 401 ? new Unavailable("couchdb_auth", "CouchDB rejected the mirror login")
+                : new Unavailable("couchdb_forbidden", "The mirror login cannot access the vault database");
+        }
+        return response;
+    }
+
+    function failed(response, message) {
+        return new Unavailable("couchdb_error", message + " (HTTP " + response.status + ")");
+    }
+
+    async function health() {
+        const response = await request("");
+        if (response.status === 404) throw new Unavailable("database_missing", "The vault database does not exist");
+        if (!response.ok) throw failed(response, "Cannot read the vault database");
+        if ((await response.json()).db_name !== settings.couchDB_DBNAME) throw new Unavailable("invalid_data", "Unexpected database information");
+        return { ok: true };
     }
 
     async function documentId(path) {
         if (!visible(path)) throw new RecoveryError(422, "Invalid vault path");
         const id = await paths.path2idWithSettings(path, settings);
-        if (!/^f:[a-f0-9]{64}$/.test(id)) throw Error("Unsupported document identifier");
+        if (!/^f:[a-f0-9]{64}$/.test(id)) throw new Unavailable("invalid_data", "Unsupported document identifier");
         return id;
     }
 
@@ -69,7 +123,9 @@ async function openVault() {
         const doc = await response.json();
         if (response.status === 404 && doc.error === "not_found" && ["missing", "deleted"].includes(doc.reason))
             return null;
-        if (!response.ok || doc._id !== id || !doc._rev) throw Error("Cannot read document status");
+        if (response.status === 404) throw new Unavailable("database_missing", "The vault database does not exist");
+        if (!response.ok) throw failed(response, "Cannot read document status");
+        if (doc._id !== id || !doc._rev) throw new Unavailable("invalid_data", "Unexpected document status");
         return doc;
     }
 
@@ -89,32 +145,32 @@ async function openVault() {
 
     async function codecs() {
         const response = await request("_local/obsidian_livesync_sync_parameters");
-        if (!response.ok) throw Error("Cannot load vault encryption parameters");
-        const salt = Buffer.from((await response.json()).pbkdf2salt, "base64");
+        if (!response.ok) throw new Unavailable("vault_parameters", "Cannot load vault encryption parameters (HTTP " + response.status + ")");
+        const salt = Buffer.from((await response.json()).pbkdf2salt ?? "", "base64");
         if (settings.enableCompression) throw new RecoveryError(422, "Recovery requires the supported uncompressed vault profile.");
-        if (salt.length !== 32) throw Error("Invalid vault encryption parameters");
+        if (salt.length !== 32) throw new Unavailable("vault_parameters", "Invalid vault encryption parameters");
         return {
             encrypt: doc => api.incomingEncryptHKDF(doc, settings.passphrase, false, async () => salt, false),
-            decrypt: doc => api.outgoingDecryptHKDF(doc, false, new Set(), settings.passphrase, false,
-                async () => salt, () => {}, settings.E2EEAlgorithm, false),
+            decrypt: doc => attempt("decrypt_failed", "Cannot decrypt a stored document", () => api.outgoingDecryptHKDF(doc, false,
+                new Set(), settings.passphrase, false, async () => salt, () => {}, settings.E2EEAlgorithm, false)),
         };
     }
 
     async function load(endpoint, codec) {
         const response = await request(endpoint);
-        if (!response.ok) throw Error("Cannot read stored content");
+        if (!response.ok) throw failed(response, "Cannot read stored content");
         return codec.decrypt(await response.json());
     }
 
     async function piece(id, doc, codec) {
-        if (!/^h:\+[0-9a-f]{64}$/.test(id)) throw Error("Invalid chunk identifier");
+        if (!/^h:\+[0-9a-f]{64}$/.test(id)) throw new Unavailable("invalid_data", "Invalid chunk identifier");
         let data = doc.eden?.[id]?.data;
         if (data === undefined) {
             const chunk = await load(encodeURIComponent(id), codec);
-            if (chunk.type !== "leaf" || chunk._id !== id) throw Error("Invalid chunk");
+            if (chunk.type !== "leaf" || chunk._id !== id) throw new Unavailable("invalid_data", "Invalid chunk");
             data = chunk.data;
         }
-        if (typeof data !== "string" || await chunkId(data) !== id) throw Error("Invalid chunk content");
+        if (typeof data !== "string" || await chunkId(data) !== id) throw new Unavailable("invalid_data", "Invalid chunk content");
         return data;
     }
 
@@ -156,7 +212,7 @@ async function openVault() {
         assertRevisions(revisions(raw), [raw._rev]);
         if (raw.deleted) {
             const history = await request(encodeURIComponent(id) + "?revs=true");
-            if (!history.ok) throw Error("Cannot verify deletion ancestry");
+            if (!history.ok) throw failed(history, "Cannot verify deletion ancestry");
             const doc = await history.json();
             if (doc._rev === raw._rev && doc._revisions?.ids[1] &&
                 revision === (doc._revisions.start - 1) + "-" + doc._revisions.ids[1])
@@ -174,7 +230,7 @@ async function openVault() {
             method: "PUT", body: JSON.stringify(await codec.encrypt(doc)),
         });
         if (saved.status === 409) throw new RecoveryError(409, "The remote revision changed. Read the path again.");
-        if (!saved.ok) throw Error("Cannot store deletion");
+        if (!saved.ok) throw failed(saved, "Cannot store deletion");
         const rev = (await saved.json()).rev;
         const current = await head(id);
         assertRevisions(revisions(current), [rev]);
@@ -210,11 +266,12 @@ async function openVault() {
                     const value = await piece(child, doc, codec);
                     const bytes = Buffer.from(value, "utf8");
                     size += bytes.length;
-                    if (size > doc.size) throw Error("Branch exceeds recorded size");
+                    if (size > doc.size) throw new Unavailable("invalid_data", "Branch exceeds recorded size");
                     buffers.push(bytes);
                 }
-                if (size !== doc.size) throw Error("Incomplete branch");
-                content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(buffers));
+                if (size !== doc.size) throw new Unavailable("invalid_data", "Incomplete branch");
+                content = await attempt("invalid_data", "Branch is not valid UTF-8",
+                    () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(buffers)));
             }
             versions.push({ revision, deleted: !!doc.deleted, content, ctime: doc.ctime, mtime: doc.mtime });
         }
@@ -244,9 +301,9 @@ async function openVault() {
             const response = await request(encodeURIComponent(child), { method: "PUT",
                 body: JSON.stringify(await codec.encrypt({ _id: child, type: "leaf", data })) });
             if (response.status === 409) {
-                if (await piece(child, {}, codec) !== data) throw Error("Chunk content mismatch");
+                if (await piece(child, {}, codec) !== data) throw new Unavailable("invalid_data", "Chunk content mismatch");
             }
-            else if (!response.ok) throw Error("Cannot store merged chunk");
+            else if (!response.ok) throw failed(response, "Cannot store merged chunk");
             await response.arrayBuffer();
             children.push(child);
             start = end;
@@ -259,7 +316,7 @@ async function openVault() {
         assertRevisions(revisions(await head(id)), refs.slice().sort());
         const saved = await request(endpoint, { method: "PUT", body });
         if (saved.status === 409) throw new RecoveryError(409, "The branches changed. Read the current versions again.");
-        if (!saved.ok) throw Error("Cannot store merged note");
+        if (!saved.ok) throw failed(saved, "Cannot store merged note");
         const { rev } = await saved.json();
         try {
             const remaining = refs.filter(r => r !== winner);
@@ -285,75 +342,129 @@ async function openVault() {
             fields: ["_id", "_conflicts", "path"], limit: 50 };
         if (bookmark) query.bookmark = bookmark;
         const response = await request("_find", { method: "POST", body: JSON.stringify(query) });
-        if (!response.ok) throw Error("Cannot list conflicts");
+        if (!response.ok) throw failed(response, "Cannot list conflicts");
         const page = await response.json();
         const entries = [];
         let unclassified = 0;
         if (page.docs.length) {
             const params = await request("_local/obsidian_livesync_sync_parameters");
-            if (!params.ok) throw Error("Cannot read vault salt");
-            const salt = Buffer.from((await params.json()).pbkdf2salt, "base64");
+            if (!params.ok) throw new Unavailable("vault_parameters", "Cannot read vault salt (HTTP " + params.status + ")");
+            const salt = Buffer.from((await params.json()).pbkdf2salt ?? "", "base64");
             for (const doc of page.docs) {
-                if (!doc._conflicts?.length) throw Error("Invalid conflict response");
+                if (!doc._conflicts?.length) throw new Unavailable("invalid_data", "Invalid conflict response");
                 if (!/^f:[a-f0-9]{64}$/.test(doc._id)) { unclassified++; continue; }
-                const { path } = await api.decryptMetaWithHKDF(doc.path, settings.passphrase, salt);
+                const { path } = await attempt("decrypt_failed", "Cannot decrypt a conflict path",
+                    () => api.decryptMetaWithHKDF(doc.path, settings.passphrase, salt));
                 if (!visible(path)) { unclassified++; continue; }
-                if (await paths.path2idWithSettings(path, settings) !== doc._id) throw Error("Path mismatch");
+                if (await paths.path2idWithSettings(path, settings) !== doc._id) throw new Unavailable("invalid_data", "Path mismatch");
                 entries.push({ path, branches: 1 + doc._conflicts.length });
             }
         }
         return { conflicts: entries, unclassified, next: page.docs.length === 50 ? page.bookmark : null };
     }
-    return { status, list, readVersions, merge, deletionBase, applyDeletion };
+    return { health, status, list, readVersions, merge, deletionBase, applyDeletion };
+}
+
+function reasonFor(error, signal) {
+    if (error instanceof Unavailable) return error.reason;
+    if (signal?.aborted) return "deadline_exceeded";
+    if (error?.name === "TimeoutError") return "couchdb_timeout";
+    if (error?.name === "SyntaxError" || error?.name === "TypeError" && error.message === "terminated") return "couchdb_error";
+    return "internal";
+}
+
+function report(scope, reason, error) {
+    const name = value => /^[A-Za-z]{1,40}$/.test(value?.name) ? value.name : "Error";
+    const own = error instanceof Unavailable;
+    let line = "observer " + scope + " failed: reason=" + reason + (own ? ' message="' + error.message + '"' : "");
+    const cause = own ? error.cause : error;
+    if (cause) line += (own ? " cause=" : " error=") + name(cause);
+    for (let item = cause, depth = 0; item && depth < 4; item = item.cause, depth++) {
+        if (/^[A-Z][A-Z0-9_]{1,63}$/.test(item.code)) {
+            line += " code=" + item.code;
+            break;
+        }
+    }
+    console.error(line);
+}
+
+async function readJson(req, limit) {
+    const buffers = [];
+    let size = 0;
+    for await (const buffer of req) {
+        size += buffer.length;
+        if (size > limit) throw new RecoveryError(413, "Request too large");
+        buffers.push(buffer);
+    }
+    return attempt("bad_request", "Invalid request body", () => JSON.parse(Buffer.concat(buffers).toString("utf8")));
 }
 
 async function serve() {
     const vault = await openVault();
-    const socket = "/run/brain-conflicts/status.sock";
+    const routes = {
+        "GET /health": () => vault.health(),
+        "GET /status": url => vault.status(url.searchParams.get("path")),
+        "GET /conflicts": url => vault.list(url.searchParams.get("bookmark")),
+        "GET /versions": url => vault.readVersions(url.searchParams.get("path")),
+        "GET /delete-base": url => vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest")),
+        "POST /merge": async (url, req) => {
+            const { path, revisions, content } = await readJson(req, 6 * LIMIT + 32768);
+            return vault.merge(path, revisions, content);
+        },
+        "POST /delete": async (url, req) => {
+            const { path, revision } = await readJson(req, 32768);
+            return vault.applyDeletion(path, revision);
+        },
+    };
     const server = http.createServer(async (req, res) => {
+        let route, signal;
         try {
             const url = new URL(req.url, "http://localhost");
-
-            let result;
-            if (req.method === "POST" && url.pathname === "/merge") {
-                const buffers = [];
-                let size = 0;
-                for await (const buffer of req) {
-                    size += buffer.length;
-                    if (size > 6 * LIMIT + 32768) throw new RecoveryError(413, "Request too large");
-                    buffers.push(buffer);
-                }
-                const {path, revisions, content} = JSON.parse(Buffer.concat(buffers).toString("utf8"));
-                result = await vault.merge(path, revisions, content);
-            }
-            else if (req.method === "POST" && url.pathname === "/delete") {
-                const input = [];
-                let size = 0;
-                for await (const buffer of req) {
-                    size += buffer.length;
-                    if (size > 32768) throw new RecoveryError(413, "Request too large");
-                    input.push(buffer);
-                }
-                const { path, revision } = JSON.parse(Buffer.concat(input));
-                result = await vault.applyDeletion(path, revision);
-            }
-            else if (req.method !== "GET") throw Error("Invalid method");
-            else if (url.pathname === "/delete-base") result = await vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest"));
-            else if (url.pathname === "/versions") result = await vault.readVersions(url.searchParams.get("path"));
-            else if (url.pathname === "/status") result = await vault.status(url.searchParams.get("path"));
-            else if (url.pathname === "/conflicts") result = await vault.list(url.searchParams.get("bookmark"));
-            else throw Error("Unknown request");
+            const handler = routes[req.method + " " + url.pathname];
+            if (!handler) throw new Unavailable("bad_request", "Unknown request");
+            route = url.pathname;
+            signal = AbortSignal.timeout(DEADLINES[route] ?? 7000);
+            const result = await deadline.run(signal, () => handler(url, req));
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify(result));
         } catch (error) {
-            res.writeHead(error instanceof RecoveryError ? error.status : 503);
-            res.end(error instanceof RecoveryError ? error.message : undefined);
+            if (error instanceof RecoveryError) {
+                res.writeHead(error.status);
+                res.end(error.message);
+                return;
+            }
+            const reason = reasonFor(error, signal);
+            report(route || "request", reason, error);
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ reason }));
         }
     });
-    try { fs.unlinkSync(socket); } catch (e) { if (e.code !== "ENOENT") throw e; }
+    try { fs.unlinkSync(SOCKET); } catch (e) { if (e.code !== "ENOENT") throw new Unavailable("socket_unavailable", "Cannot replace the status socket", e); }
     process.umask(0o177);
-    server.listen(socket);
+    server.on("error", error => {
+        report("startup", "socket_unavailable", new Unavailable("socket_unavailable", "Cannot listen on the status socket", error));
+        process.exitCode = 1;
+    });
+    server.listen(SOCKET);
 }
 
-if (require.main === module) serve().catch(() => { console.error("Conflict observer unavailable"); process.exitCode = 1; });
+function probe() {
+    http.get({ socketPath: SOCKET, path: "/health" }, async response => {
+        let body = "";
+        for await (const chunk of response) body += chunk;
+        console.log(response.statusCode === 200 ? "healthy" : "unhealthy " + response.statusCode + " " + body.slice(0, 200));
+        process.exitCode = response.statusCode === 200 ? 0 : 1;
+    }).on("error", error => {
+        console.log("unreachable " + (error.code ?? error.name));
+        process.exitCode = 1;
+    });
+}
+
+if (require.main === module) {
+    if (process.argv[2] === "health") probe();
+    else serve().catch(error => {
+        report("startup", reasonFor(error), error);
+        process.exitCode = 1;
+    });
+}
 module.exports = { openVault };
