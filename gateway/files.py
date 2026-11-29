@@ -60,6 +60,8 @@ def directory(parts, create=False):
                     os.mkdir(folder, dir_fd=fd)
                 except FileExistsError:
                     pass
+                else:
+                    os.fsync(fd)
             child = os.open(folder, DIRECTORY, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -215,6 +217,7 @@ def save(path, content, encoding, expected=None):
                 return {"path": path, "revision": version}
         saved = write_bytes(fd, name, data, expected, 0o660,
                             before_replace=lambda previous: archive_edit(path, expected, previous))
+        os.fsync(fd)
     return {"path": path, "revision": saved}
 
 
@@ -361,6 +364,8 @@ def move(path, destination, expected):
     with parent(path) as (source_fd, name), parent(destination, create=True) as (dest_fd, dest):
         check(source_fd, name, expected)
         move_exclusive(source_fd, name, dest_fd, dest)
+        os.fsync(dest_fd)
+        os.fsync(source_fd)
         _, moved = snapshot(dest_fd, dest)
     return {"path": destination, "revision": moved}
 

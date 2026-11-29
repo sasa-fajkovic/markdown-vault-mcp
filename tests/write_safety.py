@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -255,6 +256,34 @@ def check_archive_format(root):
     assert archived(root) == {version: (path, previous.encode()), revision: (legacy, stored)}
 
 
+def check_directory_sync(root):
+    synced = []
+    sync = os.fsync
+
+    def record(fd):
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            synced.append((info.st_ino, set(os.listdir(fd))))
+        sync(fd)
+
+    def durable(folder, name, present=True):
+        identity = (root / folder).stat().st_ino
+        return any(inode == identity and (name in names) == present
+                   and not any(entry.startswith(".brain-write-") for entry in names) for inode, names in synced)
+
+    with patch.object(files.os, "fsync", side_effect=record):
+        created = server.create_file("Durable/New/Note.md", "first\n")
+    assert durable("", "Durable") and durable("Durable", "New") and durable("Durable/New", "Note.md")
+    synced.clear()
+    with patch.object(files.os, "fsync", side_effect=record):
+        edited = server.edit_file("Durable/New/Note.md", created["revision"], "second\n")
+    assert durable("Durable/New", "Note.md")
+    synced.clear()
+    with patch.object(files.os, "fsync", side_effect=record):
+        server.move_file("Durable/New/Note.md", "Durable/Other/Moved.md", edited["revision"])
+    assert durable("Durable/Other", "Moved.md") and durable("Durable/New", "Note.md", present=False)
+
+
 def check_trash(root):
     expired = "7" * 32
     unconfirmed = "8" * 32
@@ -408,13 +437,13 @@ def main():
             check_approval_window(vault)
             check_archives(vault)
             check_trash(vault)
-            for check in (check_unchanged_edits, check_archive_format, check_edit_purge):
+            for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "edit retention and both archive purges passed.")
+          "directory sync, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
