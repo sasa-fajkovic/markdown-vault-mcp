@@ -18,6 +18,7 @@ All notable changes to this project are documented in this file. The format is b
 - `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
 - `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
+- Tool errors start with a stable code in square brackets, such as `[stale_revision]` or `[no_rule]`, followed by the explanation, so agents and scripts can tell outcomes apart without parsing prose. The README lists the codes, the server instructions mention them, and the audit log records the code as `code`.
 
 ### Changed
 
@@ -40,6 +41,12 @@ All notable changes to this project are documented in this file. The format is b
 - The deployment guide lists the hidden gateway records in the vault and states that their names and formats change only with a migration.
 - The auth database carries a schema version, and a database from a newer gateway is refused.
 - The tool descriptions and the README describe underlined headings, unchanged edits, unreadable folder instructions, the distinct-name rule and the sign-in limits.
+- Refused calls no longer make FastMCP log an ERROR line with a traceback, which included file names and approval request IDs. Only unexpected failures are logged that way, and they reach the agent as `[internal_error]` with the same text as before.
+- Errors that used to pass on Python's own wording now explain themselves: a missing path, a path through a file, an existing target, a folder or symbolic link read as a file, invalid base64, an unknown restore ID and a malformed log entry ID. A read of a file over 4 MiB says `File exceeds 4 MiB`, as a write does, and a path that is not a regular file says so.
+- A call with no rule for its operation says that no rule is configured and asks the agent to have the owner add one. It stays distinct from a `deny` rule and from a pending or declined approval.
+- A write blocked because the sync setup needs the owner, such as rejected CouchDB credentials, says so instead of asking the agent to retry.
+- The audit log derives `outcome` from the code. Observer or CouchDB outages are `unavailable` instead of `error`, branches that changed during a merge are `conflict`, a folder or symbolic link read as a file is `refused` instead of `error`, out-of-range arguments are `invalid_argument` instead of `refused`, and failed internal consistency checks on archives are `error` instead of `refused`.
+- Upgrade note: tool error text now starts with `[code] ` instead of `Error calling tool 'name': `, and some sentences changed. Update any script or client that matches the old prefix or sentences, and match on the code instead. Alerts that count FastMCP ERROR lines now see only unexpected failures. Use the audit log's `outcome` and `code` for refused calls.
 
 ### Fixed
 
@@ -49,6 +56,7 @@ All notable changes to this project are documented in this file. The format is b
 - Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
 - `MCP_AUTH_MODE` is checked before the owner settings, so a value such as `Local` is reported as an unknown mode, and OIDC and migration modes name a missing `OIDC_ISSUER`, `OIDC_ID` or `OIDC_SECRET` and say when `OIDC_ID` selected OIDC mode.
 - `read_file` on a file that is not UTF-8 says to read it as base64.
+- `list_sections`, `read_section` and `replace_section` on a Markdown file that is not UTF-8 say to read it as base64 instead of returning a raw decoding error.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
 

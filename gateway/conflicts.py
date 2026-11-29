@@ -9,10 +9,12 @@ from urllib.parse import urlencode
 
 import files
 import vaults
+from refusals import refuse
 
 
 TIMEOUTS = {"/delete": 20, "/delete-base": 65, "/merge": 65, "/versions": 65}
 OPERATOR_REASONS = {"couchdb_auth", "couchdb_forbidden", "couchdb_locked", "database_missing", "decrypt_failed"}
+OBSERVER_REFUSALS = {409: "sync_changed", 413: "too_large", 422: "sync_refused"}
 
 
 class ObserverConnection(http.client.HTTPConnection):
@@ -25,10 +27,17 @@ class ObserverConnection(http.client.HTTPConnection):
 class ObserverUnavailable(RuntimeError):
     def __init__(self, reason):
         self.reason = reason
+        self.refusal_code = "sync_needs_owner" if reason in OPERATOR_REASONS else "sync_unavailable"
         super().__init__(
             f"LiveSync conflict status unavailable: the sync setup needs the owner's attention ({reason}). "
             "Retrying will not help until the owner fixes it." if reason in OPERATOR_REASONS else
             "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
+
+
+class ObserverRefused(RuntimeError):
+    def __init__(self, status, message):
+        self.refusal_code = OBSERVER_REFUSALS[status]
+        super().__init__(message)
 
 
 def failure_reason(response):
@@ -50,8 +59,8 @@ def request(endpoint, *, payload=None, **params):
                          {"Content-Type": "application/json"})
 
         response = conn.getresponse()
-        if response.status in (409, 413, 422):
-            raise RuntimeError(response.read(512).decode())
+        if response.status in OBSERVER_REFUSALS:
+            raise ObserverRefused(response.status, response.read(512).decode())
         if response.status == 200:
             return json.loads(response.read())
         reason = failure_reason(response)
@@ -85,9 +94,10 @@ def guard(path):
     result = status(path)
     state = result["state"]
     if state == "conflict":
-        raise ValueError("Unresolved LiveSync conflict. Resolve the competing versions before changing this path.")
+        raise refuse("sync_conflict", "Unresolved LiveSync conflict. Resolve the competing versions before changing "
+                     "this path.")
     if state == "unknown":
-        raise RuntimeError("LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
+        raise ObserverUnavailable(result.get("reason", "observer_response"))
     return result
 
 
@@ -112,16 +122,16 @@ def matching(folder, part):
 
 
 def taken(existing):
-    return ValueError(f"{existing} already exists with a name that differs only by letter case or Unicode form, "
-                      "and synced copies cannot keep both apart. Use that exact name or choose a different one.")
+    return refuse("name_collision", f"{existing} already exists with a name that differs only by letter case or Unicode "
+                  "form, and synced copies cannot keep both apart. Use that exact name or choose a different one.")
 
 
 def claim_name(path, state=None, source=None):
     parts = files.path_parts(path)
     if source is not None and source != path and folded(source) == folded(path):
-        raise ValueError("A rename that changes only letter case or Unicode form does not sync reliably. Move the file "
-                         "to a different name or folder, wait until sync_status on the old path reports remote_deleted, "
-                         "then move it to the final name.")
+        raise refuse("case_only_rename", "A rename that changes only letter case or Unicode form does not sync reliably. "
+                     "Move the file to a different name or folder, wait until sync_status on the old path reports "
+                     "remote_deleted, then move it to the final name.")
     origin = files.path_parts(source) if source is not None else []
     stray = []
     variants = []
@@ -139,19 +149,19 @@ def claim_name(path, state=None, source=None):
         if exists:
             if clashes and folded("/".join(origin[:depth + 1])) != folded("/".join(parts[:depth + 1])):
                 names = " and ".join("/".join(item) for item in [parts[:depth + 1], *clashes])
-                raise ValueError(f"{names} exist with names that differ only by letter case or Unicode form, so edits "
-                                 "from some devices will not sync. Keep only one of these names before adding files: move "
-                                 "each file at or inside the others to a distinct name, wait until sync_status reports the "
-                                 "old paths deleted, then move the files to their final place.")
+                raise refuse("name_collision", f"{names} exist with names that differ only by letter case or Unicode "
+                             "form, so edits from some devices will not sync. Keep only one of these names before adding "
+                             "files: move each file at or inside the others to a distinct name, wait until sync_status "
+                             "reports the old paths deleted, then move the files to their final place.")
             continue
         if part.endswith((".", " ")) and source != path:
-            raise ValueError("Windows devices drop a trailing dot or space from file and folder names, so this name would "
-                             "sync onto a different file there. Choose a name without one.")
+            raise refuse("unsyncable_name", "Windows devices drop a trailing dot or space from file and folder names, so "
+                         "this name would sync onto a different file there. Choose a name without one.")
         if clashes:
             raise taken("/".join(clashes[0]))
     if state and state.get("remote_document") and not state.get("remote_deleted"):
-        raise ValueError("The sync server still has a live file at this name or a letter-case variant of it, usually a "
-                         "rename or deletion that has not finished syncing. Retry shortly.")
+        raise refuse("sync_pending", "The sync server still has a live file at this name or a letter-case variant of it, "
+                     "usually a rename or deletion that has not finished syncing. Retry shortly.")
     for item in stray:
         with files.directory(item[:-1]) as fd:
             try:

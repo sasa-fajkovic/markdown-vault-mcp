@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import vaults
+from refusals import refuse
+
 LIMIT = 4 * 1024 * 1024
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
@@ -41,6 +43,8 @@ UNSUPPORTED_ERRORS = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSU
 
 
 class FileChanged(ValueError):
+    refusal_code = "stale_revision"
+
     def __init__(self):
         super().__init__("The file changed. Read the latest revision first.")
 
@@ -54,7 +58,7 @@ def move_exclusive(source_fd, source, destination_fd, destination):
 def path_parts(path):
     parts = path.split("/")
     if any(not p or p.startswith(".") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
-        raise ValueError("Use a relative vault path with visible file and folder names")
+        raise refuse("invalid_path", "Use a relative vault path with visible file and folder names")
     return parts
 
 
@@ -147,7 +151,7 @@ def check_placement(path):
     for folder in path_parts(path)[:-1]:
         name = rejected.get(folder_key(folder))
         if name:
-            raise ValueError(f"Use a descriptive project or topic folder instead of a generic {name} folder.")
+            raise refuse("rejected_folder", f"Use a descriptive project or topic folder instead of a generic {name} folder.")
 
 
 def changes_instructions(*paths):
@@ -280,11 +284,13 @@ def revision(info, data):
 def snapshot(fd, name):
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
-            raise ValueError("Expected a regular file of at most 4 MiB")
+        if not stat.S_ISREG(info.st_mode):
+            raise refuse("not_a_file", "This path is not a regular file.")
+        if info.st_size > LIMIT:
+            raise refuse("too_large", "File exceeds 4 MiB")
         data = stream.read(LIMIT + 1)
         if len(data) > LIMIT:
-            raise ValueError("File exceeds 4 MiB")
+            raise refuse("too_large", "File exceeds 4 MiB")
         after = os.fstat(stream.fileno())
         if (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
             raise FileChanged()
@@ -293,6 +299,14 @@ def snapshot(fd, name):
 
 def read_bytes(fd, name):
     return snapshot(fd, name)[0]
+
+
+def utf8_text(data):
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        raise refuse("not_utf8", "The file is not UTF-8 text. Call read_file with encoding base64 to read its "
+                     "bytes.") from None
 
 
 def log_entry_title(content):
@@ -314,7 +328,7 @@ def find_log_entry(legacy_path):
     except FileNotFoundError:
         return None
     if len(entries) > 1:
-        raise ValueError("This log entry ID is already in use by multiple files.")
+        raise refuse("entry_id_in_use", "This log entry ID is already in use by multiple files.")
     return entries[0] if entries else None
 
 
@@ -326,7 +340,7 @@ def check(fd, name, expected):
 def save(path, content, encoding, expected=None):
     data = content.encode() if encoding == "text" else base64.b64decode(content, validate=True)
     if len(data) > LIMIT:
-        raise ValueError("File exceeds 4 MiB")
+        raise refuse("too_large", "File exceeds 4 MiB")
     with parent(path, create=expected is None) as (fd, name):
         if expected is not None:
             current, version = snapshot(fd, name)
@@ -368,7 +382,7 @@ def archive_edit(path, expected, data):
                 or (cap and ledger["total"] + size > cap)):
             expired, total = scan_edit_archives(fd, retention_days)
             if cap and total + size > cap:
-                raise ValueError(f"Edit recovery storage is full. Archiving this edit would take the archives that "
+                raise refuse("archive_full", f"Edit recovery storage is full. Archiving this edit would take the archives that "
                                  f"MCP_EDIT_RETENTION_DAYS={retention_days} keeps past MCP_EDIT_ARCHIVE_MAX_GB={max_gb}. "
                                  "The owner can raise MCP_EDIT_ARCHIVE_MAX_GB or shorten MCP_EDIT_RETENTION_DAYS in .env and run "
                                  f"`docker compose up -d gateway`, or back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
@@ -554,7 +568,7 @@ def trash(path, expected, observer):
                     if base["ready"]:
                         break
                     if time.monotonic() >= deadline:
-                        raise ValueError("The sync server does not yet match this file. Retry after sync.")
+                        raise refuse("sync_pending", "The sync server does not yet match this file. Retry after sync.")
                     time.sleep(0.1)
                 check(fd, name, expected)
                 base_revision = base["revision"]
@@ -596,17 +610,20 @@ def trash(path, expected, observer):
 
 def restore_path(ticket):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
-        raise ValueError("Invalid restore ID")
-    with directory([".brain-mcp-trash"]) as fd:
-        try:
-            return json.loads(read_bytes(fd, ticket + ".restored"))
-        except FileNotFoundError:
-            return json.loads(read_bytes(fd, ticket + ".json"))
+        raise refuse("invalid_argument", "Invalid restore ID")
+    try:
+        with directory([".brain-mcp-trash"]) as fd:
+            try:
+                return json.loads(read_bytes(fd, ticket + ".restored"))
+            except FileNotFoundError:
+                return json.loads(read_bytes(fd, ticket + ".json"))
+    except FileNotFoundError:
+        raise refuse("not_found", "No deleted file has this restore ID.", FileNotFoundError) from None
 
 
 def restore(ticket, guard, expected_path, claim):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
-        raise ValueError("Invalid restore ID")
+        raise refuse("invalid_argument", "Invalid restore ID")
     metadata = ticket + ".json"
     completed = ticket + ".restored"
     witness = ticket + ".restoring"
@@ -619,13 +636,13 @@ def restore(ticket, guard, expected_path, claim):
         else:
             path_parts(path)
             if expected_path is not None and expected_path != path:
-                raise ValueError("The restore path changed. Retry the restore.")
+                raise refuse("stale_revision", "The restore path changed. Retry the restore.")
             guard(path)
             remove_restore_markers(fd, ticket)
             return {"path": path, "status": "already_restored"}
         path = json.loads(read_bytes(fd, metadata))
         if expected_path is not None and expected_path != path:
-            raise ValueError("The restore path changed. Retry the restore.")
+            raise refuse("stale_revision", "The restore path changed. Retry the restore.")
         try:
             read_bytes(fd, ticket + ".base")
         except FileNotFoundError:
@@ -634,7 +651,7 @@ def restore(ticket, guard, expected_path, claim):
             try:
                 deletion = read_bytes(fd, ticket + ".confirmed").decode()
             except FileNotFoundError:
-                raise ValueError("Deletion has not been confirmed. Retry the original delete first.") from None
+                raise refuse("delete_unconfirmed", "Deletion has not been confirmed. Retry the original delete first.") from None
         path_parts(path)
         state = guard(path)
         try:
@@ -643,16 +660,16 @@ def restore(ticket, guard, expected_path, claim):
             try:
                 original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                raise ValueError("Archived bytes are unavailable. Check vault history or a backup.") from None
+                raise refuse("restore_unavailable", "Archived bytes are unavailable. Check vault history or a backup.") from None
             uncertain = "Restore was interrupted. Check the original path and vault history."
             try:
                 with parent(path) as (dest_fd, name):
                     current = os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
                     if not stat.S_ISREG(original.st_mode) or not os.path.samestat(original, current):
-                        raise ValueError(uncertain)
+                        raise refuse("restore_unavailable", uncertain)
                     os.fsync(dest_fd)
             except (FileNotFoundError, NotADirectoryError):
-                raise ValueError(uncertain) from None
+                raise refuse("restore_unavailable", uncertain) from None
             status = "already_restored"
         else:
             if not stat.S_ISREG(stored.st_mode):
@@ -666,7 +683,8 @@ def restore(ticket, guard, expected_path, claim):
                 else:
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
                 if deletion and not state.get("remote_deleted"):
-                    raise ValueError("The remote path changed after deletion. Inspect its current version before restoring.")
+                    raise refuse("sync_changed", "The remote path changed after deletion. Inspect its current version "
+                                 "before restoring.")
                 try:
                     os.link(ticket, witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:

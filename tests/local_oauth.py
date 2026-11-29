@@ -354,9 +354,12 @@ async def exercise(directory):
                 "params": {"name": "list_files", "arguments": {"folder": "Projects"}}})
         logging.getLogger("notes.audit").removeHandler(calls)
         assert response.status_code == 200 and '"isError":true' in response.text, response.text
+        assert json.dumps("[no_rule] The owner has not granted the list operation to this agent. No rule is configured "
+                          "for this operation, so ask the owner to add one.") in response.text, response.text
         line, = calls.lines
         expected = (f'event=tool_call tool="list_files" operation="list" agent="{auth.callbacks[uri]}" grant="{grant}" '
-                    f'client="{client}" folder="Projects" decision="no_rule" outcome="denied" error="PermissionError" ')
+                    f'client="{client}" folder="Projects" decision="no_rule" outcome="denied" error="PermissionError" '
+                    'code="no_rule" ')
         assert line.startswith(expected) and re.fullmatch(r"elapsed_ms=\d+", line.removeprefix(expected)), line
         assert pair["access_token"] not in line and pair["refresh_token"] not in line
 

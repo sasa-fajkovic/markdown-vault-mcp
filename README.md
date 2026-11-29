@@ -143,7 +143,7 @@ docker compose exec -T gateway python policy.py approve REQUEST_ID
 
 Choose `allow`, `ask` or `deny` for each of `list`, `search`, `read`, `create`, `edit`, `move`, `delete` and `restore`. [Tools](#tools) lists the operation each tool needs. Substitute `claude` to configure Claude. The separate `instructions` rule defaults to `deny` and applies to MCP changes to `AGENTS.md`, including both ends of a move, restores to an instructions path and conflict merges. The gateway uses the stricter of the two rules and issues at most one approval request. To approve each of these changes yourself, run `docker compose exec -T gateway python policy.py set chatgpt instructions ask`. Obsidian and direct filesystem access retain their own permissions.
 
-Run `docker compose exec -T gateway python policy.py clients` to list the agent clients that have used the gateway, one JSON line per owner and client. A client appears after its first call that is allowed or held for approval. Calls denied by a rule are not recorded.
+Run `docker compose exec -T gateway python policy.py clients` to list the agent clients that have used the gateway, one JSON line per owner and client. A client appears after its first call that is allowed or held for approval. Calls refused by a `deny` rule or because no rule is configured are not recorded.
 
 Agents that can create or edit files can write any content into your notes, so a plugin on your devices that runs code from note content, such as Dataview JavaScript or Templater, would run what an agent wrote.
 
@@ -175,7 +175,7 @@ Each tool needs one [policy operation](#agent-permissions). A change to an `AGEN
 | `delete` | `delete_file` |
 | `restore` | `restore_file` |
 
-Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file` and `read_lines` return an error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
 
 By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
 
@@ -188,6 +188,51 @@ New names must stay distinct on every device. Creating, moving, restoring or log
 When two variant folders both hold files, neither accepts new files or log entries. A deleted file can still be restored to its original path in either folder, and a file from either folder can be moved to a new name in either one. A restore or move is refused when a variant folder already holds that name. Moving a file to the same name in the other folder is a case-only rename and is also refused. To merge the folders, move every file out of one of them to a distinct name, wait until `sync_status` reports the old paths deleted, then move the files to their final names.
 
 For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
+
+### Tool errors
+
+A refused or failed call returns one text item with `isError` set. The text starts with a code in square brackets, then a sentence for the agent:
+
+```text
+[stale_revision] The file changed. Read the latest revision first.
+[no_rule] The owner has not granted the delete operation to this agent. No rule is configured for this operation, so ask the owner to add one.
+```
+
+Scripts and clients can match on the code. The sentence can change between releases. The [audit log](docs/oauth-storage.md#audit-log) records the code but not the sentence.
+
+| Code | Meaning |
+| --- | --- |
+| `access_denied` | The connection does not belong to the vault owner or names no agent client |
+| `denied` | A `deny` rule covers the operation |
+| `no_rule` | No rule is configured for the operation. The owner has to add one |
+| `approval_required` | An `ask` rule holds the call. The sentence names the request ID. Retry the identical call after approval |
+| `approval_declined` | The owner declined this exact call in the last ten minutes |
+| `invalid_argument` | An argument is missing, has the wrong type or is out of range |
+| `unknown_tool` | No tool has this name |
+| `invalid_path` | The path is not a relative vault path with visible file and folder names |
+| `not_found` | Nothing exists at the path, or no deleted file has the restore ID |
+| `not_a_file` | The path is a folder or a symbolic link |
+| `already_exists` | A file or folder already exists at the target path |
+| `rejected_folder` | The path uses a folder name from `MCP_REJECTED_FOLDER_NAMES` |
+| `name_collision` | The name differs from an existing one only by letter case or Unicode form |
+| `case_only_rename` | A move changes only letter case or Unicode form |
+| `unsyncable_name` | A new name ends with a dot or space |
+| `not_utf8` | The file is not UTF-8 text. Read it as base64 |
+| `invalid_base64` | Content sent as base64 does not decode |
+| `too_large` | A file, merged note or conflict exceeds a size limit |
+| `section_boundary` | A section replacement would change headings outside that section |
+| `stale_revision` | The file changed after the revision the agent sent. Read it again |
+| `entry_id_in_use` | The log entry ID is already used with different content |
+| `delete_unconfirmed` | The deletion to restore never finished. Retry the original delete |
+| `restore_unavailable` | The archived bytes for the restore are missing. Check vault history or a backup |
+| `archive_full` | Archiving the old version for this edit would exceed `MCP_EDIT_ARCHIVE_MAX_GB` |
+| `sync_conflict` | The path has an unresolved LiveSync conflict |
+| `sync_changed` | The sync server's copy differs from what the call expected, for example because the branches changed. Read again |
+| `sync_pending` | The sync server has not caught up with an earlier change. Retry shortly |
+| `sync_refused` | The observer cannot handle this request, for example a note format it does not support |
+| `sync_unavailable` | The observer or CouchDB cannot be reached. Retry later |
+| `sync_needs_owner` | The sync setup needs the owner's attention, such as rejected CouchDB credentials. Retrying will not help |
+| `internal_error` | An unexpected failure. The gateway logs a traceback |
 
 ## History, backup and recovery
 
