@@ -30,13 +30,13 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 
 Dependabot checks the gateway Python requirements and Dockerfile, and the image references in the root Compose file. Keep image tags and digests together. When updating LiveSync CLI, review the observer's bundle digest and private API calls against the new CLI, then rerun the disposable smoke check before upgrading.
 
-For a manual Python lock refresh, use uv on Linux with Python 3.13. Copy the current pins to a temporary input and edit the packages you are updating. If the new version requires a transitive dependency change, adjust its pin as well. These commands were verified with uv 0.13.10. [uv lock documentation](https://docs.astral.sh/uv/pip/compile/)
+For a manual Python lock refresh, use uv on Linux with Python 3.15. Copy the current pins to a temporary input and edit the packages you are updating. If the new version requires a transitive dependency change, adjust its pin as well. These commands were verified with uv 0.13.10. [uv lock documentation](https://docs.astral.sh/uv/pip/compile/)
 
 ```sh
 lock_dir=$(mktemp -d)
 awk '/^[[:alnum:]].*==/ {print $1}' gateway/requirements.txt > "$lock_dir/requirements.in"
 "${EDITOR:-vi}" "$lock_dir/requirements.in"
-uv pip compile --python 3.13 --only-binary :all: --generate-hashes --no-header --no-annotate \
+uv pip compile --python 3.15 --only-binary :all: --generate-hashes --no-header --no-annotate \
   --output-file "$lock_dir/requirements.txt" "$lock_dir/requirements.in" &&
   cp "$lock_dir/requirements.txt" gateway/requirements.txt
 ```
