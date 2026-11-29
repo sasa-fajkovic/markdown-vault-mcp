@@ -293,6 +293,10 @@ def check_outlines(root):
     assert server.read_section(marked, 1, outline["revision"])["content"] == "# Title\r\n\r\n## Part\r\nBody.\r\n"
     server.replace_section(marked, 3, outline["revision"], "## Part\r\nChanged.\r\n")
     assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nChanged.\r\n".encode()
+    copied = server.read_file(marked)
+    server.replace_section(marked, 1, copied["revision"], copied["content"].replace("Changed.", "Again."))
+    assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nAgain.\r\n".encode()
+    assert [item["heading"] for item in server.list_sections(marked)["sections"]] == ["Title", "Part"]
     setext = "Setext.md"
     server.create_file(setext, "---\ntitle: x\n---\n# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n\nPart\n----\nAlso kept.\n"
                                "\n```\n# fenced\nNot a title\n===\n```\n")

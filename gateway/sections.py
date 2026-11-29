@@ -92,6 +92,8 @@ class Note:
         return self.sections[section_id]
 
     def replace(self, section, content):
+        if self.bom and section.start == 0:
+            content = content.removeprefix(BOM)
         if content and section.stop < len(self.lines) and not content.endswith(("\n", "\r")):
             content += ending(self.lines[section.stop - 1]) or "\n"
         candidates = [content]
