@@ -258,6 +258,9 @@ def check_folder_names(root):
     (root / "Folders/Old.md.").write_text("Old\n")
     server.create_file("Folders/Legacy./x.md", "x\n")
     server.move_file("Folders/Old.md.", "Folders/Old.md", server.read_file("Folders/Old.md.")["revision"])
+    receipt(root, "2" * 32, "Folders/Kept./Old.md ")
+    assert server.restore_file("2" * 32)["status"] == "restored"
+    rejected(ValueError, trailing, server.create_file, "Folders/Kept./New.md.", "x\n")
     assert not (root / "Folders/Notes ").exists() and not (root / "Folders/Notes.").exists()
 
 

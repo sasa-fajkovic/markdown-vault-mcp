@@ -110,7 +110,7 @@ def claim_name(path, state=None, source=None):
                                  "from some devices will not sync. Merge them before adding files: move the files out of "
                                  "one, wait until sync_status reports their old paths deleted, then move them into the other.")
             continue
-        if part.endswith((".", " ")):
+        if part.endswith((".", " ")) and source != path:
             raise ValueError("Windows devices drop a trailing dot or space from file and folder names, so this name would "
                              "sync onto a different file there. Choose a name without one.")
         if clashes:
