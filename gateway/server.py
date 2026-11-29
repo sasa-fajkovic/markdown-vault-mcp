@@ -178,6 +178,13 @@ def page(offset, limit):
         raise ValueError("Use a nonnegative offset and a limit between 1 and 200")
 
 
+def utf8_text(data):
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        raise ValueError("The file is not UTF-8 text. Call read_file with encoding base64 to read its bytes.") from None
+
+
 def log_navigation_errors(function):
     @wraps(function)
     def call(*args, **kwargs):
@@ -270,7 +277,7 @@ def read_file(path: str, encoding: Encoding = "text") -> dict:
         if status["state"] == "conflict":
             return {"path": path, "content": None, "revision": None, "sync_status": status}
         raise
-    content = data.decode() if encoding == "text" else base64.b64encode(data).decode()
+    content = utf8_text(data) if encoding == "text" else base64.b64encode(data).decode()
     result = {"content": content, "revision": revision, "path": path, "sync_status": status}
     if encoding == "text" and path.lower().endswith(".md"):
         result["folder_instructions"] = files.folder_instructions(path)
@@ -287,7 +294,7 @@ def read_lines(path: str, start_line: int = 1, limit: int = 50, start_column: in
         data, current = files.snapshot(fd, name)
     if revision is not None and revision != current:
         raise ValueError("The file changed. Start a new read to use the current revision.")
-    content, cursor = sections.line_page(data.decode(), start_line, start_column, limit)
+    content, cursor = sections.line_page(utf8_text(data), start_line, start_column, limit)
     return {"path": path, "revision": current, "content": content, "start_line": start_line,
             "start_column": start_column, "next": cursor, "sync_status": conflicts.status(path)}
 
