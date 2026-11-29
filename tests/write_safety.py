@@ -42,6 +42,17 @@ def rule(operation, mode):
         policy.main()
 
 
+def decide(action, request):
+    with patch.object(sys, "argv", ["policy.py", action, request]):
+        policy.main()
+
+
+def pending_request(operation):
+    with policy.database() as db:
+        row, = db.execute("SELECT id FROM requests WHERE operation=? AND status='pending'", (operation,)).fetchall()
+    return row["id"]
+
+
 def archived(root):
     result = {}
     for archive in (root / files.EDIT_ARCHIVE).glob("*.zip"):
@@ -73,19 +84,22 @@ def check_instructions(root):
     guidance = "Projects/AGENTS.md"
     ordinary = "Projects/Meeting.md"
     original = server.create_file(ordinary, "### Example\nOrdinary content.\n")["revision"]
+    with patch.object(server, "identity", return_value=(OWNER, "claude")):
+        rejected(PermissionError, "The owner has not granted the read operation to this agent", server.read_file, ordinary)
     (root / guidance).write_text("### Conventions\nUse dates.\n")
     version = server.read_file(guidance)["revision"]
     sections = server.list_sections(guidance)["sections"]
-    rejected(PermissionError, "Denied", server.create_file, "AGENTS.md", "New rules.")
-    rejected(PermissionError, "Denied", server.edit_file, guidance, version, "Replacement rules.")
-    rejected(PermissionError, "Denied", server.replace_section, guidance, sections[0]["section_id"], version, "")
-    rejected(PermissionError, "Denied", server.merge_conflict, guidance, ["one", "two"], "Merged rules.")
-    rejected(PermissionError, "Denied", server.move_file, ordinary, guidance, original)
-    rejected(PermissionError, "Denied", server.move_file, guidance, "Projects/Other.md", version)
-    rejected(PermissionError, "Denied", server.delete_file, guidance, version)
+    ungranted = "The owner has not granted the instructions operation to this agent"
+    rejected(PermissionError, ungranted, server.create_file, "AGENTS.md", "New rules.")
+    rejected(PermissionError, ungranted, server.edit_file, guidance, version, "Replacement rules.")
+    rejected(PermissionError, ungranted, server.replace_section, guidance, sections[0]["section_id"], version, "")
+    rejected(PermissionError, ungranted, server.merge_conflict, guidance, ["one", "two"], "Merged rules.")
+    rejected(PermissionError, ungranted, server.move_file, ordinary, guidance, original)
+    rejected(PermissionError, ungranted, server.move_file, guidance, "Projects/Other.md", version)
+    rejected(PermissionError, ungranted, server.delete_file, guidance, version)
     retired = "3" * 32
     receipt(root, retired, "Retired/AGENTS.md")
-    rejected(PermissionError, "Denied", server.restore_file, retired)
+    rejected(PermissionError, ungranted, server.restore_file, retired)
 
     rule("edit", "ask")
     rule("instructions", "ask")
@@ -106,10 +120,42 @@ def check_instructions(root):
     rule("instructions", "deny")
     with policy.database() as db:
         assert not db.execute("SELECT id FROM requests").fetchall()
+    rejected(PermissionError, "Denied by your rule for this operation", server.edit_file, guidance, version, private_body)
     rule("edit", "allow")
     rule("instructions", "allow")
     assert server.restore_file(retired)["status"] == "restored"
     assert server.restore_file(retired)["status"] == "already_restored"
+
+
+def check_approval_window(root):
+    rule("edit", "ask")
+    path = "Approval.md"
+    version = server.create_file(path, "Draft.\n")["revision"]
+    asked = time.time()
+    rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Approved.\n")
+    first = pending_request("edit")
+    with patch.object(policy.time, "time", return_value=asked + 540):
+        decide("approve", first)
+    with patch.object(policy.time, "time", return_value=asked + 1100):
+        server.edit_file(path, version, "Approved.\n")
+        rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Approved.\n")
+    assert (root / path).read_text() == "Approved.\n"
+    second = pending_request("edit")
+    assert second != first
+    decide("approve", second)
+    with patch.object(policy.time, "time", return_value=time.time() + policy.APPROVAL_SECONDS + 1):
+        rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Approved.\n")
+    with policy.database() as db:
+        assert not db.execute("SELECT id FROM requests WHERE id IN (?,?)", (first, second)).fetchall()
+    assert pending_request("edit") not in (first, second)
+    rule("edit", "ask")
+    asked = time.time()
+    rejected(PermissionError, "Owner approval required", server.edit_file, path, version, "Declined.\n")
+    with patch.object(policy.time, "time", return_value=asked + 540):
+        decide("decline", pending_request("edit"))
+    with patch.object(policy.time, "time", return_value=asked + 1100):
+        rejected(PermissionError, "The owner declined this request", server.edit_file, path, version, "Declined.\n")
+    rule("edit", "allow")
 
 
 def check_archives(root):
@@ -305,13 +351,14 @@ def main():
         ):
             check_migration(state)
             check_instructions(vault)
+            check_approval_window(vault)
             check_archives(vault)
             check_trash(vault)
             purge_vault = root / "purge-vault"
             purge_vault.mkdir()
             with patch.object(vaults, "root", return_value=purge_vault):
                 check_edit_purge(purge_vault)
-    print("Instruction policy, approval migration, exact edit archives, edit retention and both archive purges passed.")
+    print("Instruction policy, approval window and migration, exact edit archives, edit retention and both archive purges passed.")
 
 
 if __name__ == "__main__":
