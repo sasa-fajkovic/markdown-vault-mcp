@@ -372,10 +372,31 @@ def check_section_boundaries(root):
     guarded = "Guarded.md"
     original = "Opening line.\n# B\n```\ncode\n```\n\nC\n=\n"
     revision = server.create_file(guarded, original)["revision"]
-    outside = "would change headings outside the selected section"
+    outside = "would change headings outside the selected section, even with blank lines around it"
     rejected(ValueError, outside, server.replace_section, guarded, 2, revision, "# B\n```\nunclosed\n")
-    rejected(ValueError, outside, server.replace_section, guarded, 2, revision, "---\nNo heading.\n")
     assert (root / guarded).read_text() == original and headings(guarded) == [("B", 1), ("C", 1)]
+    server.replace_section(guarded, 2, revision, "---\nNo heading.\n")
+    assert (root / guarded).read_text() == "Opening line.\n\n---\nNo heading.\n\nC\n=\n"
+    assert headings(guarded) == [("C", 1)]
+    underlined = "Underlined.md"
+    revision = server.create_file(underlined, "# A\nbody without blank\n## B\ny\n# C\n")["revision"]
+    server.replace_section(underlined, 3, revision, "B as setext\n-----------\ny\n")
+    assert (root / underlined).read_text() == "# A\nbody without blank\n\nB as setext\n-----------\ny\n# C\n"
+    assert headings(underlined) == [("A", 1), ("B as setext", 2), ("C", 1)]
+    boxed = "Boxed.md"
+    revision = server.create_file(boxed, "# A\nx\n## B\ny\n# C\nz\n")["revision"]
+    server.replace_section(boxed, 3, revision, "## B\n<div>\nboxed\n</div>\n")
+    assert (root / boxed).read_text() == "# A\nx\n## B\n<div>\nboxed\n</div>\n\n# C\nz\n"
+    assert headings(boxed) == [("A", 1), ("B", 2), ("C", 1)]
+    listed = "Listed.md"
+    original = "# A\nintro\n\n  # B\ntext\n"
+    revision = server.create_file(listed, original)["revision"]
+    rejected(ValueError, "end any list before an indented heading", server.replace_section, listed, 1, revision,
+             "# A\n- item\n")
+    assert (root / listed).read_text() == original
+    server.replace_section(listed, 1, revision, "# A\n- item\n\nDone.\n")
+    assert (root / listed).read_text() == "# A\n- item\n\nDone.\n  # B\ntext\n"
+    assert headings(listed) == [("A", 1), ("B", 1)]
 
 
 def check_tables(root):

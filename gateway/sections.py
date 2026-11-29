@@ -41,7 +41,6 @@ class Section:
     level: int
     start: int
     stop: int
-    setext: bool = False
 
     def describe(self):
         return {"section_id": self.start + 1, "heading": self.title, "level": self.level,
@@ -67,10 +66,9 @@ def outline(lines):
         while parents and parents[-1].level >= level:
             parents.pop().stop = start
         title = tokens[index + 1].content
-        setext = not token.markup.startswith("#")
-        if setext:
+        if not token.markup.startswith("#"):
             title = " ".join(part.strip() for part in title.splitlines())
-        section = Section(title, level, start, len(lines), setext)
+        section = Section(title, level, start, len(lines))
         sections[start + 1] = section
         parents.append(section)
     return sections
@@ -99,18 +97,32 @@ class Note:
             content = content.removeprefix(BOM)
         if content and section.stop < len(self.lines) and not content.endswith(("\n", "\r")):
             content += ending(self.lines[section.stop - 1]) or "\n"
-        candidates = [content]
-        following = self.sections.get(section.stop + 1)
-        if following and following.setext:
-            candidates.append(content + ending(self.lines[section.stop]))
-        head, tail = "".join(self.lines[:section.start]), self.lines[section.stop:]
+        head, tail = self.lines[:section.start], self.lines[section.stop:]
         expected = surroundings(self.lines, self.sections, section.start, len(tail))
-        for candidate in candidates:
-            lines = LINE.findall(head + candidate + "".join(tail))
-            if surroundings(lines, outline(lines), section.start, len(tail)) == expected:
-                return self.bom + "".join(lines)
-        raise ValueError("This replacement would change headings outside the selected section. Close any code "
-                         "fence or HTML block it opens, and do not start it with a --- or === line.")
+        found, lines = rebuild(head, content, tail)
+        if found != expected:
+            middle = LINE.findall(content)
+            padded = list(middle)
+            if found[0] != expected[0] and touching(head, padded or tail):
+                padded.insert(0, ending(head[-1]))
+            if found[1] != expected[1] and touching(padded or head, tail):
+                padded.append(ending((padded or head)[-1]))
+            if padded != middle:
+                found, lines = rebuild(head, "".join(padded), tail)
+        if found != expected:
+            raise ValueError("This replacement would change headings outside the selected section, even with blank "
+                             "lines around it. Close any code fence, HTML block or front matter it opens, and end any "
+                             "list before an indented heading that follows it.")
+        return self.bom + "".join(lines)
+
+
+def touching(above, below):
+    return bool(above and below and above[-1].strip() and below[0].strip())
+
+
+def rebuild(head, content, tail):
+    lines = LINE.findall("".join(head) + content + "".join(tail))
+    return surroundings(lines, outline(lines), len(head), len(tail)), lines
 
 
 def surroundings(lines, sections, start, tail):
