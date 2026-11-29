@@ -72,12 +72,30 @@ Pause editing and let device and mirror updates drain. Stop the services using `
 
 | Include | Why |
 | --- | --- |
-| Vault bind mount and optional external history directory | Current files, hidden MCP trash needed for restore IDs, and Git versions |
+| Vault bind mount and optional external history directory | Current files, [hidden gateway records](#hidden-gateway-records) needed for restore IDs, and Git versions |
 | Pairing bind mount and `.env` | Device profile, wrapping material, database credentials and operator configuration |
 | Named volumes `couch`, `mirror-data`, `gateway-state` | Encrypted revision database, mirror settings and sync state, gateway authorization and approval records |
 | Source revision, Compose project name, bind paths and identity/routing records | Recreate the same image, volume mappings and external registration |
 
 Restart the original after taking the snapshot. For a drill, restore into empty storage on an isolated host or project. Keep cloned credentials and databases unreachable from live devices. Restore the binds and named volumes before starting the services at the recorded revision. The observer recreates its socket. Verify visible paths and SHA-256 hashes against the backup, restore a disposable deleted file, retrieve an old Git version, and check the saved operation policy. Confirm a newly connected test replica receives both a note and attachment. [History and recovery commands](../README.md#history-backup-and-recovery)
+
+### Hidden gateway records
+
+The gateway keeps restore IDs, edit archives and log entry records in hidden directories at the vault root. Agent tools cannot list or open them by path. Back them up with the vault. These names and formats are stable. A later version renames them only together with a migration of existing records.
+
+| Path | Contents |
+| --- | --- |
+| `.brain-mcp-trash/.receipt-key` | Random key that derives each restore ID from the deleted path and revision, so a retried delete returns the same ID. |
+| `.brain-mcp-trash/ID` | The exact bytes of a deleted file, named by its 32-character restore ID. `purge-trash` removes it, and a restore moves it back. |
+| `.brain-mcp-trash/ID.json` | The original path as a JSON string. A restore renames it to `ID.restored`. |
+| `.brain-mcp-trash/ID.restored` | The original path as a JSON string after a restore, so a retried restore returns `already_restored`. |
+| `.brain-mcp-trash/ID.base`, `ID.confirmed` | The CouchDB revision that was deleted and the revision of the deletion. A restore removes both. Deletions recorded by older versions have no `ID.base`: a retried delete returns `legacy_unverified`, a restore skips the check that CouchDB recorded the deletion, and `purge-trash` keeps their bytes. |
+| `.brain-mcp-trash/ID.restoring` | A hard link to the deleted bytes from the start of a restore until it completes. |
+| `.brain-mcp-edits/HASH.zip` | The file an edit replaced, named by the SHA-256 of its path and revision. See [History, backup and recovery](../README.md#history-backup-and-recovery). |
+| `.brain-mcp-log/KEY` | The path and content SHA-256 of one log entry, named by the SHA-256 of its folder and entry ID, so a retry returns the same entry. A record imported from an older entry holds a null SHA-256 when its original content could not be verified, and a retry with that ID is refused. |
+| `.brain-mcp-log/KEY.pending` | Log entry content staged before it moves into its folder. |
+| `.brain-mcp-log/imported` | Marks that log entries written before these records existed were imported. |
+| `.brain-write-RANDOM` | A temporary file in the folder being written, renamed into place or removed when the write ends. The start-up write check uses the same names in `.brain-mcp-edits`, `.brain-mcp-trash` or the vault root, and removes them. A leftover from a crash in `.brain-mcp-edits` is removed on the next archive scan. Elsewhere, delete it while the gateway is stopped. |
 
 ### Volume archive example for a Linux Docker host
 

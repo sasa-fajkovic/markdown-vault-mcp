@@ -14,6 +14,8 @@ OPERATIONS = ("list", "search", "read", "create", "edit", "move", "delete", "res
 RULE_OPERATIONS = (*OPERATIONS, "instructions")
 APPROVAL_SECONDS = 600
 AUTH_MODE = os.getenv("MCP_AUTH_MODE") or ("oidc" if os.getenv("OIDC_ID") else "local")
+if AUTH_MODE not in {"local", "oidc", "migration"}:
+    raise ValueError(f"Set MCP_AUTH_MODE to local, oidc or migration, not {AUTH_MODE!r}")
 subject = os.getenv("OIDC_SUBJECT")
 local_owner = os.getenv("VAULT_OWNER")
 if AUTH_MODE in {"migration", "local"} and subject and local_owner and subject != local_owner:

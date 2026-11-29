@@ -112,8 +112,10 @@ def external_auth():
 
 
 mode = policy.AUTH_MODE
-if mode not in {"local", "oidc", "migration"}:
-    raise ValueError("Use local, oidc or migration for MCP_AUTH_MODE")
+missing_oidc = [key for key in ("OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET") if not os.getenv(key)]
+if mode != "local" and missing_oidc:
+    inferred = "" if os.getenv("MCP_AUTH_MODE") else ", inferred because OIDC_ID is set and MCP_AUTH_MODE is empty"
+    raise ValueError(f"Set {', '.join(missing_oidc)} for MCP_AUTH_MODE={mode}{inferred}")
 if mode != "local" and any(os.getenv(key) for key in ("MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT")):
     raise ValueError("Private gateway approval requires local authorization")
 external = external_auth() if mode in {"oidc", "migration"} else None
@@ -404,6 +406,7 @@ def restore_file(restore_id: str) -> dict:
 
 
 if __name__ == "__main__":
+    files.check_write_support()
     if isinstance(auth, LocalAuth) and auth.owner_origin:
         start_owner_server(auth, oauth_middleware())
     mcp.run(transport="http", host="0.0.0.0", port=8080,
