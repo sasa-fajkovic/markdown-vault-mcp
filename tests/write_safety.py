@@ -73,6 +73,10 @@ def archive_path(root, path, revision):
     return root / files.EDIT_ARCHIVE / (hashlib.sha256((path + "\0" + revision).encode()).hexdigest() + ".zip")
 
 
+def counted_listings():
+    return patch.object(files.os, "listdir", wraps=os.listdir)
+
+
 def start_gateway():
     spec = importlib.util.spec_from_file_location("gateway_variant", server.__file__)
     variant = importlib.util.module_from_spec(spec)
@@ -261,6 +265,133 @@ def check_archive_retention(root):
     entries = archived(root)
     assert len(entries) == len(notes)
     assert entries[notes[2][1]] == (notes[2][0], f"Previous {notes[2][0]}\n".encode())
+
+
+def check_archive_scans(root):
+    directory = root / files.EDIT_ARCHIVE
+    hour = files.EDIT_ARCHIVE_SCAN_SECONDS
+    assert hour == 3600
+    expired = time.time() - (files.EDIT_RETENTION_DAYS + 1) * 86400
+    leftover = directory / (".brain-write-" + "a" * 32)
+
+    def archive(name):
+        files.archive_edit(f"Scans/{name}.md", "v2-" + hashlib.sha256(name.encode()).hexdigest(), f"{name}\n".encode())
+        return archive_path(root, f"Scans/{name}.md", "v2-" + hashlib.sha256(name.encode()).hexdigest())
+
+    with patch.object(files.time, "monotonic", return_value=5000.0) as clock:
+        with counted_listings() as listing:
+            first = archive("First")
+        assert listing.call_count == 1
+        os.utime(first, (expired, expired))
+        leftover.write_bytes(b"interrupted write")
+        clock.return_value = 5000.0 + hour - 1
+        with counted_listings() as listing:
+            second = archive("Second")
+            archive("Second")
+        assert listing.call_count == 0 and first.exists() and leftover.exists() and second.exists()
+        clock.return_value = 5000.0 + hour
+        with counted_listings() as listing:
+            archive("Third")
+            archive("Fourth")
+        assert listing.call_count == 1 and not first.exists() and not leftover.exists()
+
+        other = root / "Other vault"
+        stale = other / files.EDIT_ARCHIVE / (hashlib.sha256(b"stale").hexdigest() + ".zip")
+        stale.parent.mkdir(parents=True, mode=0o700)
+        stale.write_bytes(b"stale archive")
+        os.utime(stale, (expired, expired))
+        with counted_listings() as listing, patch.object(vaults, "root", return_value=other):
+            archive("Elsewhere")
+        assert listing.call_count == 1 and not stale.exists()
+        with counted_listings() as listing:
+            archive("Returned")
+        assert listing.call_count == 1
+
+        with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS="0", MCP_EDIT_ARCHIVE_MAX_GB="0"):
+            with counted_listings() as listing:
+                kept = archive("Forever")
+            assert listing.call_count == 1
+            os.utime(kept, (expired, expired))
+            leftover.write_bytes(b"interrupted write")
+            with counted_listings() as listing:
+                archive("Uncapped")
+            assert listing.call_count == 0 and leftover.exists()
+            clock.return_value = 5000.0 + 2 * hour
+            with counted_listings() as listing:
+                archive("Hourly")
+            assert listing.call_count == 1 and not leftover.exists() and kept.exists()
+
+
+def check_archive_cap(root):
+    directory = root / files.EDIT_ARCHIVE
+    full = "Edit recovery storage is full"
+
+    def revision(name):
+        return "v2-" + hashlib.sha256(name.encode()).hexdigest()
+
+    def archive(name, data):
+        files.archive_edit(f"Cap/{name}.md", revision(name), data)
+
+    def bundle(name):
+        return archive_path(root, f"Cap/{name}.md", revision(name))
+
+    def unexpired():
+        cutoff = time.time() - files.EDIT_RETENTION_DAYS * 86400
+        return sum(item.stat().st_size for item in directory.glob("*.zip") if item.stat().st_mtime >= cutoff)
+
+    with patch.object(files.time, "monotonic", return_value=9000.0):
+        archive("Large1", os.urandom(50_000))
+        archive("Large2", os.urandom(50_000))
+        cap = unexpired() + 2_000
+        with patch.object(files, "BYTES_PER_GB", 1), patch.dict(os.environ, MCP_EDIT_ARCHIVE_MAX_GB=str(cap)):
+            with counted_listings() as listing:
+                archive("Small1", b"small")
+                archive("Small2", b"small")
+            assert listing.call_count == 1
+            purged = time.time() - 8 * 86400
+            os.utime(bundle("Large1"), (purged, purged))
+            assert files.purge_edits(7, apply=True) == 1
+            with counted_listings() as listing:
+                archive("Large3", os.urandom(50_000))
+            assert listing.call_count == 1 and bundle("Large3").exists() and unexpired() <= cap
+            expired = time.time() - (files.EDIT_RETENTION_DAYS + 1) * 86400
+            os.utime(bundle("Small1"), (expired, expired))
+            before = sorted(directory.iterdir())
+            for _ in range(2):
+                with counted_listings() as listing:
+                    rejected(ValueError, full, archive, "Large4", os.urandom(50_000))
+                assert listing.call_count == 1 and sorted(directory.iterdir()) == before
+            refused = None
+            for index in range(40):
+                try:
+                    archive(f"Fill{index:02}", b"small")
+                except ValueError as error:
+                    assert full in str(error), str(error)
+                    refused = index
+                    break
+                assert unexpired() <= cap
+            assert refused is not None and not bundle("Small1").exists() and not bundle(f"Fill{refused:02}").exists()
+
+
+def check_archived_lookup(root):
+    path, revision = "Lookup/Note.md", "v2-" + "7" * 64
+    existing = archive_path(root, path, revision)
+    existing.parent.mkdir(mode=0o700)
+    with zipfile.ZipFile(existing, "w") as bundle:
+        bundle.writestr("metadata.json", json.dumps({"path": path, "revision": revision}))
+        bundle.writestr("content", b"Archived before a restart.\n")
+    earlier = time.time() - 86400
+    os.utime(existing, (earlier, earlier))
+    with counted_listings() as listing:
+        files.archive_edit(path, revision, b"Not stored again.\n")
+    assert listing.call_count == 0 and existing.stat().st_mtime > earlier + 3600
+    assert archived(root) == {revision: (path, b"Archived before a restart.\n")}
+    blocked = archive_path(root, "Lookup/Blocked.md", revision)
+    blocked.mkdir()
+    with counted_listings() as listing:
+        rejected(ValueError, "Expected a regular edit archive", files.archive_edit, "Lookup/Blocked.md", revision, b"x")
+    assert listing.call_count == 0
+    blocked.rmdir()
 
 
 def check_archive_settings():
@@ -753,7 +884,8 @@ def check_edit_purge(root):
         with redirect_stderr(errors):
             rejected(SystemExit, "2", run_edit_purge, 6, "--apply")
             rejected(SystemExit, "2", run_edit_purge, -1, "--allow-recent", "--apply")
-        assert "at least 7 whole days" in errors.getvalue() and "--allow-recent" in errors.getvalue()
+        assert "Set --older-than-days to at least 7 whole days" in errors.getvalue()
+        assert "--allow-recent" in errors.getvalue()
         assert archived(root) == initial
         renamed = root / "SavedArchives"
         directory.rename(renamed)
@@ -859,7 +991,8 @@ def main():
             check_name_retries(vault)
             check_folder_names(vault)
             check_syncing_names(vault)
-            for check in (check_archive_retention, check_unchanged_edits, check_archive_format, check_directory_sync,
+            for check in (check_archive_retention, check_archive_scans, check_archive_cap, check_archived_lookup,
+                          check_unchanged_edits, check_archive_format, check_directory_sync,
                           check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
                           check_instruction_race, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
@@ -868,8 +1001,8 @@ def main():
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
           "directory sync and its failures, section outlines and boundaries, tables, stale revisions, instruction "
-          "races, unreadable entries, new-name checks, edit archive retention, size cap and settings, and both archive "
-          "purges passed.")
+          "races, unreadable entries, new-name checks, edit archive retention, hourly scans, size cap and settings, and "
+          "both archive purges passed.")
 
 
 if __name__ == "__main__":

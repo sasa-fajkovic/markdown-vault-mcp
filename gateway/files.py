@@ -25,8 +25,10 @@ EDIT_ARCHIVE_MIN_AGE = 7 * 86400
 EDIT_RETENTION_DAYS = 30
 EDIT_ARCHIVE_MAX_GB = 10
 BYTES_PER_GB = 1_000_000_000
+EDIT_ARCHIVE_SCAN_SECONDS = 3600
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+edit_archive_ledger = {"scope": None, "scanned": 0.0, "total": 0}
 
 
 class FileChanged(ValueError):
@@ -290,54 +292,77 @@ def archive_edit(path, expected, data):
             pass
         else:
             os.fsync(root)
-    key = hashlib.sha256((path + "\0" + expected).encode()).hexdigest()
-    name = key + ".zip"
+    name = hashlib.sha256((path + "\0" + expected).encode()).hexdigest() + ".zip"
     with directory([EDIT_ARCHIVE]) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        entries = []
-        for entry in os.listdir(fd):
-            if re.fullmatch(r"\.brain-write-[a-f0-9]{32}", entry):
-                os.unlink(entry, dir_fd=fd)
-            elif EDIT_ARCHIVE_NAME.fullmatch(entry):
-                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("Expected a regular edit archive")
-                if entry == name:
-                    archive = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-                    try:
-                        os.utime(archive, None)
-                        os.fsync(archive)
-                    finally:
-                        os.close(archive)
-                    os.fsync(fd)
-                    return
-                entries.append((info.st_mtime_ns, entry, info.st_size))
+        if refresh_edit_archive(fd, name):
+            return
         payload = io.BytesIO()
         with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
             bundle.writestr("content", data)
-        expired = set()
-        if retention_days:
-            cutoff = time.time_ns() - retention_days * 86400 * 1_000_000_000
-            expired = {entry for modified, entry, _ in entries if modified < cutoff}
-        size = payload.tell() + sum(length for _, entry, length in entries if entry not in expired)
-        if max_gb and size > max_gb * BYTES_PER_GB:
-            raise ValueError(f"Edit recovery storage is full. Archiving this edit would take the archives that "
-                             f"MCP_EDIT_RETENTION_DAYS={retention_days} keeps past MCP_EDIT_ARCHIVE_MAX_GB={max_gb}. "
-                             "The owner can raise MCP_EDIT_ARCHIVE_MAX_GB or shorten MCP_EDIT_RETENTION_DAYS in .env and run "
-                             f"`docker compose up -d gateway`, or back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
-                             "`docker compose exec -T gateway python policy.py purge-edits --older-than-days DAYS --allow-recent`, "
-                             "then rerun it with --apply.")
-        for entry in expired:
-            os.unlink(entry, dir_fd=fd)
+        size = payload.tell()
+        cap = max_gb * BYTES_PER_GB
+        folder = os.fstat(fd)
+        scope = (folder.st_dev, folder.st_ino, retention_days, max_gb)
+        ledger = edit_archive_ledger
+        now = time.monotonic()
+        if (ledger["scope"] != scope or now - ledger["scanned"] >= EDIT_ARCHIVE_SCAN_SECONDS
+                or (cap and ledger["total"] + size > cap)):
+            expired, total = scan_edit_archives(fd, retention_days)
+            if cap and total + size > cap:
+                raise ValueError(f"Edit recovery storage is full. Archiving this edit would take the archives that "
+                                 f"MCP_EDIT_RETENTION_DAYS={retention_days} keeps past MCP_EDIT_ARCHIVE_MAX_GB={max_gb}. "
+                                 "The owner can raise MCP_EDIT_ARCHIVE_MAX_GB or shorten MCP_EDIT_RETENTION_DAYS in .env and run "
+                                 f"`docker compose up -d gateway`, or back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
+                                 "`docker compose exec -T gateway python policy.py purge-edits --older-than-days DAYS --allow-recent`, "
+                                 "then rerun it with --apply.")
+            for entry in expired:
+                os.unlink(entry, dir_fd=fd)
+            ledger.update(scope=scope, scanned=now, total=total)
+        ledger["total"] += size
         write_bytes(fd, name, payload.getvalue())
         os.fsync(fd)
 
 
+def refresh_edit_archive(fd, name):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Expected a regular edit archive")
+    archive = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        os.utime(archive, None)
+        os.fsync(archive)
+    finally:
+        os.close(archive)
+    os.fsync(fd)
+    return True
+
+
+def scan_edit_archives(fd, retention_days):
+    entries = []
+    for entry in os.listdir(fd):
+        if re.fullmatch(r"\.brain-write-[a-f0-9]{32}", entry):
+            os.unlink(entry, dir_fd=fd)
+        elif EDIT_ARCHIVE_NAME.fullmatch(entry):
+            info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Expected a regular edit archive")
+            entries.append((info.st_mtime_ns, entry, info.st_size))
+    expired = set()
+    if retention_days:
+        cutoff = time.time_ns() - retention_days * 86400 * 1_000_000_000
+        expired = {entry for modified, entry, _ in entries if modified < cutoff}
+    return expired, sum(length for _, entry, length in entries if entry not in expired)
+
+
 def purge_edits(days, apply=False, allow_recent=False):
     if type(days) is not int or days < 0 or (not allow_recent and days * 86400 < EDIT_ARCHIVE_MIN_AGE):
-        raise ValueError(f"Edit archive retention must be at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days, "
-                         "or zero or more with --allow-recent")
+        raise ValueError(f"Set --older-than-days to at least {EDIT_ARCHIVE_MIN_AGE // 86400} whole days, "
+                         "or to zero or more with --allow-recent")
     cutoff = time.time_ns() - days * 86400 * 1_000_000_000
     with directory([]) as root:
         try:
