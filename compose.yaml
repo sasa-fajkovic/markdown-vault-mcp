@@ -134,9 +134,7 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-    depends_on:
-      observer: {condition: service_healthy}
-      mirror: {condition: service_started}
+    depends_on: [observer, mirror]
     restart: unless-stopped
 volumes:
   couch:
