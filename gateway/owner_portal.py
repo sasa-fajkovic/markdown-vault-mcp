@@ -1,9 +1,11 @@
 import base64
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from datetime import datetime, timezone
 from html import escape
@@ -31,6 +33,15 @@ STYLE_HASH = base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
            "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
            "X-Content-Type-Options": "nosniff"}
+MAX_CLIENT_NAME_CHARS = 64
+MAX_STACKED_MARKS = 2
+CLOCK_SKEW_SECONDS = 60
+NOT_PROVIDED = "not provided"
+DROPPED_CATEGORIES = {"Cf", "Cn", "Co", "Cs"}
+BLANK_CHARACTERS = frozenset(map(chr, (
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164, *range(0xFE00, 0xFE10), 0xFFA0,
+    *range(0xE0100, 0xE01F0))))
+AGE_UNITS = (("day", 86400), ("hour", 3600), ("minute", 60), ("second", 1))
 
 
 def digest(value):
@@ -56,6 +67,43 @@ def valid_csrf(expected, supplied):
 
 def timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def age(seconds):
+    unit, size = next((unit, size) for unit, size in AGE_UNITS if seconds >= size or size == 1)
+    count = seconds // size
+    return f"{count} {unit}{'' if count == 1 else 's'} ago"
+
+
+def plain_client_name(value):
+    if not isinstance(value, str):
+        return ""
+    kept, stacked = [], 0
+    for char in unicodedata.normalize("NFC", value):
+        category = unicodedata.category(char)
+        if category in DROPPED_CATEGORIES or char in BLANK_CHARACTERS:
+            continue
+        stacked = stacked + 1 if category in {"Mn", "Me"} else 0
+        if stacked <= MAX_STACKED_MARKS:
+            kept.append(" " if category in {"Cc", "Zl", "Zp"} else char)
+    name = " ".join("".join(kept).split()).replace('"', "'")
+    if len(name) > MAX_CLIENT_NAME_CHARS:
+        return name[:MAX_CLIENT_NAME_CHARS - 1].rstrip() + "…"
+    return name
+
+
+def registered(issued, now):
+    if type(issued) is not int or not 0 <= issued <= now + CLOCK_SKEW_SECONDS:
+        return NOT_PROVIDED
+    return f"{timestamp(issued)}, {age(max(0, now - issued))}"
+
+
+def client_identity(record, now):
+    details = json.loads(record) if record else {}
+    name = plain_client_name(details.get("client_name"))
+    shown = f'<code>"<bdi>{escape(name)}</bdi>"</code>' if name else NOT_PROVIDED
+    return (f"Self-reported client name (not verified): {shown}<br>"
+            f"Client registered: {registered(details.get('client_id_issued_at'), now)}")
 
 
 class OwnerPortal:
@@ -123,8 +171,8 @@ class OwnerPortal:
         return response
 
     def grants(self, db, owner):
-        return db.execute("""SELECT g.id,g.agent,g.created,a.label,a.last_used FROM grants g
-            LEFT JOIN grant_activity a ON a.grant_id=g.id WHERE subject=? AND EXISTS
+        return db.execute("""SELECT g.id,g.agent,g.created,a.label,a.last_used,c.record FROM grants g
+            LEFT JOIN grant_activity a ON a.grant_id=g.id LEFT JOIN clients c ON c.id=g.client WHERE subject=? AND EXISTS
             (SELECT 1 FROM tokens t WHERE t.grant_id=g.id AND t.kind IN ('access','refresh','code') AND t.expires>?)
             ORDER BY g.created DESC,g.id""", (owner, int(time.time()))).fetchall()
 
@@ -136,6 +184,7 @@ class OwnerPortal:
                 f'<p>Signed in as <strong>{escape(owner)}</strong></p>']
         if self.auth.legacy:
             body.append('<p>This page manages connections issued by the local gateway. Manage legacy grants separately.</p>')
+        now = int(time.time())
         for row in rows:
             agent = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(row["agent"], row["agent"])
             agent = escape(agent)
@@ -143,7 +192,8 @@ class OwnerPortal:
             gid = escape(row["id"])
             last = timestamp(row["last_used"]) if row["last_used"] is not None else "No request recorded yet"
             body.extend([f'<article><h2>{label or agent}</h2><small>{agent} · {gid[:8]}</small>',
-                         f'<p>Approved {timestamp(row["created"])}<br>Last MCP request: {last}</p>',
+                         f'<p>Approved {timestamp(row["created"])}<br>Last MCP request: {last}<br>'
+                         f'{client_identity(row["record"], now)}</p>',
                          form, f'<input name="grant" type="hidden" value="{gid}"><div class="actions">',
                          f'<label class="label">Label <input name="label" value="{label}" maxlength="80"></label>',
                          '<button name="action" value="rename">Save label</button>',
