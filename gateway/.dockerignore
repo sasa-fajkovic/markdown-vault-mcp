@@ -6,6 +6,7 @@
 !local_auth.py
 !log_entries.py
 !oauth_limits.py
+!owner_portal.py
 !policy.py
 !sections.py
 !server.py

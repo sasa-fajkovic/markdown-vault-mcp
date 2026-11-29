@@ -24,17 +24,11 @@ from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
 from oauth_limits import REGISTRATION_TTL_SECONDS
+from owner_portal import HEADERS, OwnerPortal, digest
 
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
 SCOPES = ["openid", "offline_access"]
-HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-           "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
-           "X-Content-Type-Options": "nosniff"}
-
-
-def digest(value):
-    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def password_hash(password, salt):
@@ -67,6 +61,10 @@ class LocalAuth(OAuthProvider):
                     agent TEXT, scopes TEXT, created INTEGER);
                 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, kind TEXT, grant_id TEXT
                     REFERENCES grants(id) ON DELETE CASCADE, expires INTEGER, details TEXT);
+                CREATE TABLE IF NOT EXISTS owner_sessions(hash TEXT PRIMARY KEY, subject TEXT NOT NULL
+                    REFERENCES owners(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS grant_activity(grant_id TEXT PRIMARY KEY
+                    REFERENCES grants(id) ON DELETE CASCADE, label TEXT, last_used INTEGER);
                 CREATE INDEX IF NOT EXISTS tokens_by_grant ON tokens(grant_id);
                 CREATE INDEX IF NOT EXISTS clients_by_expiry ON clients(expires);
             """)
@@ -83,6 +81,7 @@ class LocalAuth(OAuthProvider):
         now = int(time.time())
         with self.db() as db:
             db.execute("DELETE FROM pending WHERE expires<=?", (now,))
+            db.execute("DELETE FROM owner_sessions WHERE expires<=?", (now,))
             db.execute("DELETE FROM tokens WHERE expires<=?", (now,))
             db.execute("DELETE FROM grants WHERE NOT EXISTS (SELECT 1 FROM tokens WHERE grant_id=grants.id AND kind!='used')")
             db.execute("DELETE FROM clients WHERE expires<=? AND id NOT IN (SELECT client FROM grants)", (now,))
@@ -132,11 +131,17 @@ class LocalAuth(OAuthProvider):
             self.legacy.set_mcp_path(mcp_path)
 
     def get_routes(self, mcp_path=None):
-        return [*super().get_routes(mcp_path), Route("/local-login", self.login, methods=["GET", "POST"])]
+        return [*super().get_routes(mcp_path), Route("/local-login", self.login, methods=["GET", "POST"]),
+                *OwnerPortal(self).routes()]
 
     async def login(self, request):
         form = await request.form() if request.method == "POST" else {}
         return await run_in_threadpool(self.login_form, request, form)
+
+    def verify_owner(self, db, owner, password):
+        stored = db.execute("SELECT salt,verifier FROM owners WHERE id=?", (owner,)).fetchone()
+        verifier = password_hash(password, stored["salt"] if stored else bytes(16))
+        return stored and hmac.compare_digest(stored["verifier"], verifier) and owner in self.subjects
 
     def login_form(self, request, form):
         txn = request.query_params.get("request", "")
@@ -161,6 +166,7 @@ class LocalAuth(OAuthProvider):
                         "<p>This connector will have the tool permissions configured for your account.</p>"
                         "<form method=post><label>Owner <input name=owner autocomplete=username></label> "
                         "<label>Password <input name=password type=password autocomplete=current-password></label>"
+                        "<label>Connection label (optional) <input name=label maxlength=80></label> "
                         f"<input type=hidden name=csrf value='{escape(browser)}'> "
                         "<button name=action value=approve>Connect</button> <button name=action value=deny>Cancel</button></form>"
                         )
@@ -176,17 +182,18 @@ class LocalAuth(OAuthProvider):
                 query = {"error": "access_denied"}
             elif form.get("action") == "approve":
                 owner = str(form.get("owner", ""))
-                stored = db.execute("SELECT salt,verifier FROM owners WHERE id=?", (owner,)).fetchone()
-                verifier = password_hash(str(form.get("password", "")), stored["salt"] if stored else bytes(16))
-                if not stored or not hmac.compare_digest(stored["verifier"], verifier):
+                if not self.verify_owner(db, owner, str(form.get("password", ""))):
                     return HTMLResponse("Sign-in failed. Return to the form to try again.", 403, HEADERS)
-                if owner not in self.subjects:
-                    return HTMLResponse("Owner unavailable.", 403, HEADERS)
+                label = str(form.get("label", "")).strip()
+                if len(label) > 80 or not all(c.isprintable() for c in label):
+                    return HTMLResponse("Use up to 80 printable characters for the label.", 400, HEADERS)
                 gid, code = secrets.token_hex(16), secrets.token_urlsafe(32)
                 db.execute("INSERT INTO grants VALUES (?,?,?,?,?,?)", (gid, row["client"], owner, agent,
                            " ".join(params.scopes or ["openid"]), now))
                 db.execute("INSERT INTO tokens VALUES (?,?,?,?,?)",
                            (digest(code), "code", gid, now + 120, params.model_dump_json()))
+                if label:
+                    db.execute("INSERT INTO grant_activity(grant_id,label) VALUES (?,?)", (gid, label))
                 query = {"code": code}
             else:
                 return HTMLResponse("Choose Connect or Cancel.", 400, HEADERS)
@@ -266,8 +273,12 @@ class LocalAuth(OAuthProvider):
     async def load_access_token(self, token):
         if not token.startswith("notes_") and self.legacy:
             return await self.legacy.load_access_token(token)
-        with self.db(write=False) as db:
+        with self.db() as db:
             row = self.lookup(db, token, "access")
+            if row:
+                db.execute("""INSERT INTO grant_activity(grant_id,last_used) VALUES (?,?)
+                    ON CONFLICT(grant_id) DO UPDATE SET last_used=excluded.last_used
+                    WHERE last_used IS NOT excluded.last_used""", (row["id"], int(time.time())))
         if row:
             return AccessToken(token=token, client_id=row["client"], scopes=row["details"].split(),
                                expires_at=row["expires"], resource=self.resource, subject=row["subject"],

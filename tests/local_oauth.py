@@ -85,6 +85,78 @@ async def exercise(directory):
         if status == 200:
             assert '"read_file"' in response.text
 
+    async def check_portal(client, uri, other, other_uri):
+        from owner_portal import SESSION, digest
+
+        def hidden(page, name):
+            return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
+
+        async def sign_in(browser):
+            login = await browser.get("/")
+            assert login.status_code == 200 and "Sign in to manage connections" in login.text
+            assert login.headers["referrer-policy"] == "same-origin"
+            fields = {"owner": owner, "password": password, "csrf": hidden(login, "csrf")}
+            response = await browser.post("/connections/login", data=fields)
+            assert response.status_code == 303, response.text
+            assert all(value in response.headers.get_list("set-cookie")[0].lower()
+                       for value in ["httponly", "secure", "samesite=strict"])
+            return await browser.get("/")
+
+        async def manage(action, **fields):
+            return await browser.post("/connections/manage", data={"action": action, "csrf": csrf, **fields})
+
+        pairs = [await connect(client, uri), await connect(client, uri), await connect(other, other_uri)]
+        with auth.db(write=False) as db:
+            ids = [auth.lookup(db, pair["access_token"], "access")["id"] for pair in pairs]
+        panel = await sign_in(browser)
+        csrf = hidden(panel, "csrf")
+        assert panel.text.count("<article>") == 3 and panel.text.count("No request recorded yet") == 3
+        assert all(gid in panel.text for gid in ids) and "no-store" in panel.headers["cache-control"]
+        await tools(pairs[2], 200)
+        assert (await browser.get("/")).text.count("No request recorded yet") == 2
+        fields = {"grant":ids[0], "label":"Personal & family"}
+        assert (await manage("rename", **fields)).status_code == 303
+        assert "Personal &amp; family" in (await browser.get("/")).text
+        with auth.db() as db:
+            db.execute("UPDATE grants SET subject=? WHERE id=?", ("different-owner", ids[1]))
+        assert ids[1] not in (await browser.get("/")).text
+        assert (await manage("review", grant=ids[1])).status_code == 404
+        assert (await manage("rename", grant=ids[1], label="wrong")).status_code == 404
+        assert (await manage("rename", **fields, csrf="invalid")).status_code == 403
+        assert (await manage("revoke", grant=ids[0])).status_code == 409
+        review = await manage("review", grant=ids[2])
+        assert review.status_code == 200
+        assert (await manage("revoke", grant=ids[2], confirmation=hidden(review,"confirmation"))).status_code == 303
+        await tools(pairs[2],401)
+        assert (await renew(other,pairs[2])).json()["error"] == "invalid_grant"
+        await tools(pairs[0],200)
+        review = await manage("review-all")
+        replacement = await connect(other, other_uri)
+        assert (await manage("revoke-all", confirmation=hidden(review,"confirmation"))).status_code == 409
+        await tools(replacement,200)
+        review = await manage("review-all")
+        assert "all 2 connections" in review.text
+        assert (await manage("revoke-all", confirmation=hidden(review,"confirmation"))).status_code == 303
+        await tools(replacement,401)
+        await tools(pairs[0],401)
+        assert (await renew(client,pairs[0])).json()["error"] == "invalid_grant"
+        assert "No active connections" in (await browser.get("/")).text
+        with auth.db() as db:
+            db.execute("UPDATE grants SET subject=? WHERE id=?", (owner, ids[1]))
+        await tools(pairs[1],200)
+        cookie = browser.cookies.get(SESSION)
+        assert (await manage("logout")).status_code == 303
+        with auth.db(write=False) as db:
+            assert not db.execute("SELECT 1 FROM owner_sessions WHERE hash=?", (digest(cookie),)).fetchone()
+        await sign_in(browser)
+        with auth.db() as db:
+            db.execute("UPDATE owner_sessions SET expires=0")
+        assert (await manage("review-all")).status_code == 401
+        await sign_in(browser)
+        set_password()
+        assert "Sign in to manage connections" in (await browser.get("/")).text
+        await tools(pairs[1],401)
+
     set_password()
     with patch.object(OAuthLimits, "retry_after", return_value=0):
         async with browser, app.router.lifespan_context(app):
@@ -136,10 +208,11 @@ async def exercise(directory):
                 gid = db.execute("SELECT id FROM grants").fetchone()[0]
             auth.manage(Namespace(action="revoke",value=gid))
             await tools(new_pair,401)
+            await check_portal(client, first_uri, other, second_uri)
 
 
 with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation and authenticated MCP discovery.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation and owner isolation.")

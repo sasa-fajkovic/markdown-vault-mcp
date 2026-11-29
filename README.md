@@ -66,6 +66,10 @@ You need Docker with Compose, and an HTTPS route to the gateway (reverse proxy o
 
 ## Manage connections
 
+Open your gateway hostname in a browser and sign in with your gateway owner account. **Connections** lists each active authorization, its approval time, and its last authenticated MCP request (UTC). Give each connection a label when signing in or edit it later to distinguish workspaces. Existing grants show “No request recorded yet” until their next request. Owner sessions last 30 minutes.
+
+Choose **Revoke…** beside a connection and confirm to invalidate its access and refresh tokens. Other connections keep working. **Revoke all connections…** asks for a separate confirmation and affects every active connection for the signed-in owner. To restore access, reconnect the client and sign in again. The connector may still appear installed in that client after revocation.
+
 Use `docker compose exec gateway python local_auth.py grants` to see each grant’s ID, owner, connector and creation time (Unix seconds). To disconnect a single authorization, run `docker compose exec gateway python local_auth.py revoke GRANT_ID`. Two sign-ins from the same client receive independent grants. At the connector, reconnect and sign in again for a new grant. Resetting an owner’s password with `set-password` invalidates all local grants for that owner.
 
 Existing OIDC installations can transition one client at a time. [Authentication modes and cutover](docs/oauth-storage.md)

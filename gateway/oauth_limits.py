@@ -22,6 +22,8 @@ ROUTES = {
     "/authorize": ({"GET", "HEAD", "POST"}, 30, 5),
     "/consent": ({"GET", "HEAD", "POST"}, 30, 5),
     "/local-login": ({"GET", "POST"}, 16, 5),
+    "/connections/login": ({"POST"}, 8, 10),
+    "/connections/manage": ({"POST"}, 40, 2),
     "/revoke": ({"POST"}, 30, 2),
     "/token": ({"POST"}, 60, 1),
 }
@@ -91,7 +93,7 @@ class OAuthLimits:
         retry = self.retry_after(path, burst, refill_seconds)
         if retry:
             return await reject(scope, receive, send, 429, "Too many OAuth requests", retry)
-        if path != "/token":
+        if path not in {"/token", "/connections/login", "/connections/manage"}:
             self.cull()
             if not self.has_space():
                 return await reject(scope, receive, send, 503, "OAuth storage is unavailable", 60)
@@ -108,7 +110,8 @@ class OAuthLimits:
         except TimeoutError:
             return await reject(scope, receive, send, 408, "OAuth body timed out")
 
-        if self.resource and scope["method"] == "POST" and path in {"/token", "/revoke", "/local-login"}:
+        if self.resource and scope["method"] == "POST" and path in {
+                "/token", "/revoke", "/local-login", "/connections/login", "/connections/manage"}:
             media_type = Headers(scope=scope).get("content-type", "").split(";", 1)[0].strip().lower()
             if media_type != "application/x-www-form-urlencoded":
                 return await reject(scope, receive, send, 415, "Use application/x-www-form-urlencoded")

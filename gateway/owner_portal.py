@@ -1,0 +1,201 @@
+import base64
+import hashlib
+import hmac
+import secrets
+import time
+from datetime import datetime, timezone
+from html import escape
+
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.routing import Route
+
+
+SESSION = "__Host-notes-owner"
+LOGIN = "__Host-notes-signin"
+SESSION_SECONDS = 1800
+STYLE = """
+:root {color-scheme: light dark; font: 16px/1.5 system-ui,sans-serif}
+body {max-width: 48rem; margin: 0 auto; padding: 2rem 1rem}
+header, .actions, .label {display:flex; flex-wrap:wrap; align-items:center; gap:.75rem}
+header {justify-content:space-between}
+article {border-top:1px solid GrayText; padding:1rem 0}
+h1,h2,p {margin:.45rem 0} h2 {font-size:1.18rem; overflow-wrap:anywhere}
+input,button {font:inherit; padding:.4rem .65rem; max-width:100%; box-sizing:border-box}
+button {cursor:pointer} .signin label {display:block; margin:.7rem 0}
+small {color:GrayText} .critical {margin-top:1.5rem}
+"""
+STYLE_HASH = base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()
+HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+           "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+           "X-Content-Type-Options": "nosniff"}
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def page(title, body, status=200):
+    headers = {**HEADERS, "Referrer-Policy": "same-origin", "Content-Security-Policy": HEADERS["Content-Security-Policy"] +
+               f"; base-uri 'none'; style-src 'sha256-{STYLE_HASH}'"}
+    return HTMLResponse(f'<!doctype html><html lang="en"><meta charset="utf-8">'
+                        f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+                        f'<title>{title} · Notes &amp; Docs</title><style>{STYLE}</style>'
+                        f'<main>{body}</main></html>', status, headers)
+
+
+def csrf_input(token):
+    return f'<input type="hidden" name="csrf" value="{escape(token)}">'
+
+
+def valid_csrf(expected, supplied):
+    return bool(expected) and hmac.compare_digest(digest(expected), digest(str(supplied)))
+
+
+def timestamp(value):
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def session_cookie(response, name, value, seconds):
+    response.set_cookie(name, value, max_age=seconds, path="/", secure=True, httponly=True, samesite="strict")
+
+
+def redirect_home():
+    return RedirectResponse("/", status_code=303, headers=HEADERS)
+
+
+class OwnerPortal:
+    def __init__(self, auth):
+        self.auth = auth
+
+    def routes(self):
+        return [Route("/", self.home, methods=["GET"]),
+                Route("/connections/login", self.submit, methods=["POST"]),
+                Route("/connections/manage", self.submit, methods=["POST"])]
+
+    def session_owner(self, db, token):
+        if token:
+            row = db.execute("SELECT subject FROM owner_sessions WHERE hash=? AND expires>?",
+                             (digest(token), int(time.time()))).fetchone()
+            if row and row[0] in self.auth.subjects:
+                return row[0]
+        return None
+
+    def sign_in_page(self, status=200, message=""):
+        nonce = secrets.token_urlsafe(32)
+        body = ('<h1>Sign in to manage connections</h1>' + message +
+                '<form class="signin" method="post" action="/connections/login">' + csrf_input(nonce) +
+                '<label>Owner <input name="owner" autocomplete="username" required></label>'
+                '<label>Password <input type="password" name="password" autocomplete="current-password" required></label>'
+                '<button>Sign in</button></form>')
+        response = page("Sign in", body, status)
+        session_cookie(response, LOGIN, nonce, 600)
+        return response
+
+    def grants(self, db, owner):
+        return db.execute("""SELECT g.id,g.agent,g.created,a.label,a.last_used FROM grants g
+            LEFT JOIN grant_activity a ON a.grant_id=g.id WHERE subject=? AND EXISTS
+            (SELECT 1 FROM tokens t WHERE t.grant_id=g.id AND t.kind IN ('access','refresh','code') AND t.expires>?)
+            ORDER BY g.created DESC,g.id""", (owner, int(time.time()))).fetchall()
+
+    def dashboard(self, owner, csrf, rows):
+        hidden = csrf_input(csrf)
+        form = '<form method="post" action="/connections/manage">' + hidden
+        body = ['<header><h1>Connections</h1>', form,
+                '<button name="action" value="logout">Sign out</button></form></header>',
+                f'<p>Signed in as <strong>{escape(owner)}</strong></p>']
+        if self.auth.legacy:
+            body.append('<p>This page manages connections issued by the local gateway. Manage legacy grants separately.</p>')
+        for row in rows:
+            agent = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(row["agent"], row["agent"])
+            agent = escape(agent)
+            label = escape(row["label"] or "")
+            gid = escape(row["id"])
+            last = timestamp(row["last_used"]) if row["last_used"] is not None else "No request recorded yet"
+            body.extend([f'<article><h2>{label or agent}</h2><small>{agent} · {gid[:8]}</small>',
+                         f'<p>Approved {timestamp(row["created"])}<br>Last MCP request: {last}</p>',
+                         form, f'<input name="grant" type="hidden" value="{gid}"><div class="actions">',
+                         f'<label class="label">Label <input name="label" value="{label}" maxlength="80"></label>',
+                         '<button name="action" value="rename">Save label</button>',
+                         '<button name="action" value="review">Revoke…</button></div></form></article>'])
+        if rows:
+            body.extend([form, '<button class="critical" name="action" value="review-all">Revoke all connections…</button></form>'])
+        else:
+            body.append('<p>No active connections.</p>')
+        return page("Connections", "".join(body))
+
+    async def home(self, request):
+        return await run_in_threadpool(self.view, request)
+
+    def view(self, request):
+        token = request.cookies.get(SESSION, "")
+        with self.auth.db(write=False) as db:
+            owner = self.session_owner(db, token)
+            if owner:
+                return self.dashboard(owner, digest("csrf:" + token), self.grants(db, owner))
+        return self.sign_in_page()
+
+    async def submit(self, request):
+        if request.headers.get("origin", self.auth.origin) != self.auth.origin:
+            return page("Request rejected", "<p>Open the gateway and try again.</p>", 403)
+        form = await request.form()
+        return await run_in_threadpool(self.handle, request, form)
+
+    def handle(self, request, form):
+        token = request.cookies.get(SESSION, "")
+        if request.url.path == "/connections/login":
+            if not valid_csrf(request.cookies.get(LOGIN, ""), form.get("csrf")):
+                return self.sign_in_page(403, "<p>Sign-in expired. Try again.</p>")
+            owner = str(form.get("owner", ""))
+            with self.auth.db() as db:
+                if not self.auth.verify_owner(db, owner, str(form.get("password", ""))):
+                    return self.sign_in_page(403, "<p>Sign-in failed. Try again.</p>")
+                db.execute("DELETE FROM owner_sessions WHERE hash=? OR expires<=?", (digest(token), int(time.time())))
+                token = secrets.token_urlsafe(32)
+                db.execute("INSERT INTO owner_sessions VALUES (?,?,?)",
+                           (digest(token), owner, int(time.time()) + SESSION_SECONDS))
+            response = redirect_home()
+            session_cookie(response, SESSION, token, SESSION_SECONDS)
+            session_cookie(response, LOGIN, "", 0)
+            return response
+        csrf = digest("csrf:" + token)
+        with self.auth.db() as db:
+            owner = self.session_owner(db, token)
+            if not owner:
+                return self.sign_in_page(401, "<p>Sign in to continue.</p>")
+            if not valid_csrf(csrf, form.get("csrf")):
+                return page("Request rejected", "<p>Reload the connections page and try again.</p>", 403)
+            action = form.get("action")
+            if action == "logout":
+                db.execute("DELETE FROM owner_sessions WHERE hash=?", (digest(token),))
+                response = redirect_home()
+                session_cookie(response, SESSION, "", 0)
+                return response
+            rows = self.grants(db, owner)
+            bulk = action in {"review-all", "revoke-all"}
+            selected = rows if bulk else [r for r in rows if r["id"] == form.get("grant")]
+            if not selected:
+                return page("Connection unavailable", '<p>Connection unavailable. <a href="/">View connections</a></p>', 404)
+            gid = selected[0]["id"]
+            if action == "rename":
+                label = str(form.get("label", "")).strip()
+                if len(label) > 80 or not all(c.isprintable() for c in label):
+                    return page("Invalid label", '<p>Use a label of up to 80 printable characters. <a href="/">Return</a></p>', 400)
+                db.execute("""INSERT INTO grant_activity(grant_id,label) VALUES (?,?)
+                    ON CONFLICT(grant_id) DO UPDATE SET label=excluded.label""", (gid, label))
+                return redirect_home()
+            ids = ",".join(r["id"] for r in selected)
+            confirm = hmac.digest(token.encode(), f"{bulk}:{ids}".encode(), "sha256").hex()
+            if action in {"review", "review-all"}:
+                target = f"all {len(selected)} connections" if bulk else escape(selected[0]["label"] or selected[0]["agent"])
+                operation = "revoke-all" if bulk else "revoke"
+                return page("Confirm revocation", f'<h1>Revoke {target}?</h1><p>Reconnecting requires a fresh gateway sign-in.</p>'
+                            '<form method="post" action="/connections/manage">' + csrf_input(csrf) +
+                            f'<input type="hidden" name="grant" value="{escape(gid)}">'
+                            f'<input type="hidden" name="confirmation" value="{confirm}">'
+                            f'<div class="actions"><button name="action" value="{operation}">Confirm revocation</button>'
+                            '<a href="/">Cancel</a></div></form>')
+            if action not in {"revoke", "revoke-all"} or not valid_csrf(confirm, form.get("confirmation")):
+                return page("Confirmation required", '<p>Review the current connections before revoking. <a href="/">Return</a></p>', 409)
+            db.executemany("DELETE FROM grants WHERE id=? AND subject=?", [(r["id"], owner) for r in selected])
+            return redirect_home()
