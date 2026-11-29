@@ -27,7 +27,7 @@ if [[ ! -e "$repo" ]]; then
 fi
 mkdir -p -- "$stage"
 [[ -d "$stage" && ! -L "$stage" ]] || fail "The history stage must be a directory, not a link: $stage"
-rsync -rtl --modify-window=-1 --delete --delete-excluded --exclude='.*' -- "$vault/" "$stage/" || {
+rsync -rtl --checksum --delete --delete-excluded --exclude='.*' -- "$vault/" "$stage/" || {
     result=$?
     [[ "$result" == 24 ]] || exit "$result"
 }
