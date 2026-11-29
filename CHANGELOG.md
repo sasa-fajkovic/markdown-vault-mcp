@@ -8,9 +8,45 @@ All notable changes to this project are documented in this file. The format is b
 
 - A CI workflow that builds the gateway and runs the merge checks on every pull request, including the private Tailscale approval path, together with static checks and a check that the LiveSync bundle matches its pinned hash.
 - A security policy for private vulnerability reports, and a contributing guide.
+- Every tool declares `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`, so clients can tell reads from overwrites and know which calls are safe to retry.
+- `MCP_EXTRA_INSTRUCTIONS` appends operator text to the server instructions. `MCP_REJECTED_FOLDER_NAMES` lists folder names agents may not create.
+- Headings underlined with `=` or `-` characters are sections, alongside `#` headings.
+- `sync_status` and the observer and gateway logs give a reason code when sync status is unknown, such as `couchdb_auth` or `database_missing`.
+- The observer answers `GET /health`, and Compose healthchecks cover the observer and the gateway.
+- `OAUTH_CLIENT_IP_HEADER` names the proxy header that carries the client address, for request budgets per address.
+- `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
+- `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
 
 ### Changed
 
 - Dependabot also updates the GitHub Actions used by CI. It no longer proposes Python minor or major upgrades of the gateway base image, or LiveSync CLI image updates; these are made by hand.
+- The Excalidraw sentence in the server instructions and the rejection of `Attachments` folders are no longer defaults. Set `MCP_EXTRA_INSTRUCTIONS` and `MCP_REJECTED_FOLDER_NAMES` to keep them.
+- Creating, moving, restoring or logging to a name that differs from an existing file or non-empty folder only by letter case or Unicode form is refused, as is a new name ending in a dot or space. A rename that changes only case goes through an intermediate name.
+- Creating a name is refused, retryably, while the sync server still holds a live file under it.
+- An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
+- The ten-minute approval window starts when the owner decides, for approvals and declines alike.
+- Observer requests have deadlines shorter than the gateway's wait.
+- An interrupted first provisioning run can be resumed.
+- `history/capture.sh` keeps a persistent `stage/` copy of the visible vault in the history directory and compares file contents.
+- The auth database carries a schema version, and a database from a newer gateway is refused.
+- The tool descriptions and the README describe underlined headings, unchanged edits, unreadable folder instructions, the distinct-name rule and the sign-in limits.
+
+### Fixed
+
+- A leading byte order mark no longer hides the first heading, and is preserved on write.
+- `replace_section` refuses a replacement that would change a heading outside the selected section.
+- One unreadable `AGENTS.md` no longer breaks reads below it. Its entry comes back with null content and an error.
+- Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
+- `read_file` on a file that is not UTF-8 says to read it as base64.
+- Creates, edits and moves sync the parent directory after the rename.
+- In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
+
+### Security
+
+- A `/token` request draws on its own client's budget only with a token or code issued to that client, so junk requests no longer delay a connected client.
+- Five wrong passwords end a sign-in page. After three failures the gateway waits 1 to 60 seconds before the next password check.
+- A browser that has signed in before keeps its own failure count and sign-in budget through a signed known-device cookie.
+- Sign-ins, failures, throttling, grants and revocations are logged on `notes.auth` without secrets.
+- The CouchDB healthcheck no longer puts the password in process arguments.
 
 [Unreleased]: https://github.com/sasa-fajkovic/markdown-vault-mcp/commits/main

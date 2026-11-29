@@ -336,7 +336,7 @@ def read_section(path: str, section_id: int, revision: str) -> dict:
             "folder_instructions": files.folder_instructions(path)}
 
 
-@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Replace only the selected Markdown section, including its heading and nested subsections. Supply its ID and file revision from list_sections. Include all text to retain inside the section. An empty replacement removes that section.")
+@mcp.tool(annotations=writes(destructive=True, idempotent=False), description="Replace only the selected Markdown section, including its heading and nested subsections. Supply its ID and file revision from list_sections. Include all text to retain inside the section. An empty replacement removes that section. A replacement that leaves the file byte-identical writes nothing and returns the same revision.")
 def replace_section(path: str, section_id: int, revision: str, content: str) -> dict:
     permission("edit", {"tool": "replace_section", **locals()}, path)
     with write_lock:
