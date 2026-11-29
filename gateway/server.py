@@ -154,6 +154,7 @@ write_lock = threading.Lock()
 Encoding = Literal["text", "base64"]
 READS = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 REJECTED_FOLDERS = " or ".join(files.rejected_folders())
+files.edit_archive_limits()
 
 
 def writes(*, destructive, idempotent):

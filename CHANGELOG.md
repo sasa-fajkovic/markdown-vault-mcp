@@ -15,6 +15,7 @@ All notable changes to this project are documented in this file. The format is b
 - The observer answers `GET /health`, and Compose healthchecks cover the observer and the gateway.
 - `OAUTH_CLIENT_IP_HEADER` names the proxy header that carries the client address, for request budgets per address.
 - `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
+- `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
 - `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
 
 ### Changed
@@ -24,6 +25,7 @@ All notable changes to this project are documented in this file. The format is b
 - Creating, moving, restoring or logging to a name that differs from an existing file or non-empty folder only by letter case or Unicode form is refused, as is a new name ending in a dot or space. A rename that changes only case goes through an intermediate name.
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
 - An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
+- Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. Archives older than 30 days are now removed automatically at the next archived edit, including those kept by an earlier version. Set `MCP_EDIT_RETENTION_DAYS=0` before upgrading to keep them. An edit that would exceed the size cap is still refused and removes nothing.
 - The ten-minute approval window starts when the owner decides, for approvals and declines alike.
 - Observer requests have deadlines shorter than the gateway's wait.
 - An interrupted first provisioning run can be resumed.

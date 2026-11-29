@@ -22,8 +22,9 @@ LIMIT = 4 * 1024 * 1024
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
 EDIT_ARCHIVE_MIN_AGE = 7 * 86400
-EDIT_ARCHIVE_MAX_FILES = 256
-EDIT_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
+EDIT_RETENTION_DAYS = 30
+EDIT_ARCHIVE_MAX_GB = 10
+BYTES_PER_GB = 1_000_000_000
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 
@@ -64,6 +65,22 @@ def rejected_folders():
             raise ValueError("Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths")
         names.setdefault(folder_key(name), name)
     return list(names.values())
+
+
+def whole_number_setting(name, default, meaning):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    if not (value.isascii() and value.isdigit()):
+        raise ValueError(f"Set {name} to a whole number of {meaning}, or leave it empty for the default {default}")
+    return int(value)
+
+
+def edit_archive_limits():
+    return (whole_number_setting("MCP_EDIT_RETENTION_DAYS", EDIT_RETENTION_DAYS,
+                                 "days to keep edit archives, 0 to keep them forever"),
+            whole_number_setting("MCP_EDIT_ARCHIVE_MAX_GB", EDIT_ARCHIVE_MAX_GB,
+                                 "gigabytes for all edit archives, 0 for no cap"))
 
 
 def check_placement(path):
@@ -265,6 +282,7 @@ def save(path, content, encoding, expected=None):
 
 
 def archive_edit(path, expected, data):
+    retention_days, max_gb = edit_archive_limits()
     with directory([]) as root:
         try:
             os.mkdir(EDIT_ARCHIVE, mode=0o700, dir_fd=root)
@@ -298,23 +316,19 @@ def archive_edit(path, expected, data):
         with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("metadata.json", json.dumps({"path": path, "revision": expected}))
             bundle.writestr("content", data)
-        count = len(entries) + 1
-        size = sum(entry[2] for entry in entries) + payload.tell()
-        cutoff = time.time_ns() - EDIT_ARCHIVE_MIN_AGE * 1_000_000_000
-        evictions = []
-        if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
-            for _, entry, length in sorted(item for item in entries if item[0] <= cutoff):
-                evictions.append(entry)
-                count -= 1
-                size -= length
-                if count <= EDIT_ARCHIVE_MAX_FILES and size <= EDIT_ARCHIVE_MAX_BYTES:
-                    break
-        if count > EDIT_ARCHIVE_MAX_FILES or size > EDIT_ARCHIVE_MAX_BYTES:
-            raise ValueError(f"Edit recovery storage is full, and the gateway keeps archives younger than {EDIT_ARCHIVE_MIN_AGE // 86400} days. "
-                             f"The owner can back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
+        expired = set()
+        if retention_days:
+            cutoff = time.time_ns() - retention_days * 86400 * 1_000_000_000
+            expired = {entry for modified, entry, _ in entries if modified < cutoff}
+        size = payload.tell() + sum(length for _, entry, length in entries if entry not in expired)
+        if max_gb and size > max_gb * BYTES_PER_GB:
+            raise ValueError(f"Edit recovery storage is full. Archiving this edit would take the archives that "
+                             f"MCP_EDIT_RETENTION_DAYS={retention_days} keeps past MCP_EDIT_ARCHIVE_MAX_GB={max_gb}. "
+                             "The owner can raise MCP_EDIT_ARCHIVE_MAX_GB or shorten MCP_EDIT_RETENTION_DAYS in .env and run "
+                             f"`docker compose up -d gateway`, or back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
                              "`docker compose exec -T gateway python policy.py purge-edits --older-than-days DAYS --allow-recent`, "
                              "then rerun it with --apply.")
-        for entry in evictions:
+        for entry in expired:
             os.unlink(entry, dir_fd=fd)
         write_bytes(fd, name, payload.getvalue())
         os.fsync(fd)

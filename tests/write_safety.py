@@ -1,6 +1,7 @@
 import base64
 import errno
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -37,7 +38,7 @@ def rejected(error, text, call, *args):
         call(*args)
     except error as caught:
         assert text in str(caught), str(caught)
-        return
+        return str(caught)
     raise AssertionError(f"{call.__name__} did not raise {error.__name__}")
 
 
@@ -66,6 +67,18 @@ def archived(root):
             metadata = json.loads(bundle.read("metadata.json"))
             result[metadata["revision"]] = (metadata["path"], bundle.read("content"))
     return result
+
+
+def archive_path(root, path, revision):
+    return root / files.EDIT_ARCHIVE / (hashlib.sha256((path + "\0" + revision).encode()).hexdigest() + ".zip")
+
+
+def start_gateway():
+    spec = importlib.util.spec_from_file_location("gateway_variant", server.__file__)
+    variant = importlib.util.module_from_spec(spec)
+    with patch("fastmcp.server.auth.oidc_proxy.OIDCProxy", return_value=StaticTokenVerifier({})):
+        spec.loader.exec_module(variant)
+    return variant
 
 
 def receipt(root, ticket, path, *, confirmed=True):
@@ -199,22 +212,77 @@ def check_archives(root):
 
     directory = root / files.EDIT_ARCHIVE
     bundles = sorted(directory.glob("*.zip"))
-    with patch.object(files, "EDIT_ARCHIVE_MAX_FILES", len(bundles)):
-        rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
-        assert archived(root) == entries and (root / path).read_bytes() == b""
-        oldest = bundles[0]
-        with zipfile.ZipFile(oldest) as bundle:
-            aged_revision = json.loads(bundle.read("metadata.json"))["revision"]
-        aged = time.time() - files.EDIT_ARCHIVE_MIN_AGE - 60
-        os.utime(oldest, (aged, aged))
-        with patch.object(files, "EDIT_ARCHIVE_MAX_BYTES", sum(item.stat().st_size for item in bundles[1:])):
-            rejected(ValueError, "python policy.py purge-edits --older-than-days DAYS --allow-recent",
-                     server.edit_file, path, current, "next")
-        assert archived(root) == entries and (root / path).read_bytes() == b""
-        server.edit_file(path, current, "next")
-    del entries[aged_revision]
+    oldest = bundles[0]
+    with zipfile.ZipFile(oldest) as bundle:
+        aged_revision = json.loads(bundle.read("metadata.json"))["revision"]
+    aged = time.time() - files.EDIT_RETENTION_DAYS * 86400 - 60
+    os.utime(oldest, (aged, aged))
+    unexpired = sum(item.stat().st_size for item in bundles[1:])
+    with patch.object(files, "BYTES_PER_GB", 1):
+        for retention in ("", "0", "45"):
+            with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS=retention, MCP_EDIT_ARCHIVE_MAX_GB=str(unexpired)):
+                message = rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
+            for text in (f"MCP_EDIT_RETENTION_DAYS={retention or files.EDIT_RETENTION_DAYS} keeps",
+                         f"MCP_EDIT_ARCHIVE_MAX_GB={unexpired}", "docker compose up -d gateway",
+                         "python policy.py purge-edits --older-than-days DAYS --allow-recent"):
+                assert text in message, message
+            assert archived(root) == entries and (root / path).read_bytes() == b""
+            assert oldest.exists()
+        with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS="0", MCP_EDIT_ARCHIVE_MAX_GB="0"):
+            kept = server.edit_file(path, current, "kept")["revision"]
     entries[current] = (path, b"")
     assert archived(root) == entries
+    server.edit_file(path, kept, "next")
+    del entries[aged_revision]
+    entries[kept] = (path, b"kept")
+    assert archived(root) == entries
+
+
+def check_archive_retention(root):
+    notes = [(f"Many/Note {index}.md", f"v2-{index:064x}") for index in range(300)]
+    for path, revision in notes:
+        files.archive_edit(path, revision, f"Previous {path}\n".encode())
+    assert len(archived(root)) == len(notes)
+    now = time.time()
+    young, old, retried = (archive_path(root, *note) for note in notes[:3])
+    os.utime(young, (now - 86400,) * 2)
+    os.utime(old, (now - 3 * 86400,) * 2)
+    os.utime(retried, (now - 3 * 86400,) * 2)
+    files.archive_edit(*notes[2], b"Retried bytes are not stored again.\n")
+    assert retried.stat().st_mtime > now - 60
+    large = archive_path(root, "Many/Large.bin", "v2-" + "e" * 64)
+    files.archive_edit("Many/Large.bin", "v2-" + "e" * 64, os.urandom(50_000))
+    os.utime(large, (now - 3 * 86400,) * 2)
+    unexpired = sum(item.stat().st_size for item in large.parent.glob("*.zip") if item not in (old, large))
+    with (patch.object(files, "BYTES_PER_GB", 1),
+          patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS="2", MCP_EDIT_ARCHIVE_MAX_GB=str(unexpired + 10_000))):
+        files.archive_edit("Many/Fits.md", "v2-" + "f" * 64, b"Fits.\n")
+    assert young.exists() and retried.exists() and not old.exists() and not large.exists()
+    entries = archived(root)
+    assert len(entries) == len(notes)
+    assert entries[notes[2][1]] == (notes[2][0], f"Previous {notes[2][0]}\n".encode())
+
+
+def check_archive_settings():
+    names = ("MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB")
+    defaults = (files.EDIT_RETENTION_DAYS, files.EDIT_ARCHIVE_MAX_GB)
+    assert defaults == (30, 10) and files.BYTES_PER_GB == 10 ** 9
+    with patch.dict(os.environ):
+        for name in names:
+            os.environ.pop(name, None)
+        assert files.edit_archive_limits() == defaults
+    for days, gigabytes, expected in (("", "", defaults), (" ", "\t", defaults), (" 0 ", "0", (0, 0)),
+                                      ("365", "250", (365, 250)), ("007", "1", (7, 1))):
+        with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS=days, MCP_EDIT_ARCHIVE_MAX_GB=gigabytes):
+            assert files.edit_archive_limits() == expected
+    with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS="0", MCP_EDIT_ARCHIVE_MAX_GB="0"):
+        start_gateway()
+    for name in names:
+        for value in ("-1", "-0", "+7", "1.5", "0.5", "1e3", "0x10", "1_000", "7 days", "ten", "٣", "²"):
+            with patch.dict(os.environ, {name: value}):
+                rejected(ValueError, f"Set {name} to a whole number", files.edit_archive_limits)
+        with patch.dict(os.environ, {name: "-1"}):
+            rejected(ValueError, f"Set {name} to a whole number", start_gateway)
 
 
 def check_unchanged_edits(root):
@@ -782,6 +850,7 @@ def main():
             patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
         ):
             check_migration(state)
+            check_archive_settings()
             check_instructions(vault)
             check_approval_window(vault)
             check_archives(vault)
@@ -790,16 +859,17 @@ def main():
             check_name_retries(vault)
             check_folder_names(vault)
             check_syncing_names(vault)
-            for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
-                          check_section_boundaries, check_tables, check_stale_revisions, check_instruction_race,
-                          check_unreadable_entries, check_edit_purge):
+            for check in (check_archive_retention, check_unchanged_edits, check_archive_format, check_directory_sync,
+                          check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
+                          check_instruction_race, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
           "directory sync and its failures, section outlines and boundaries, tables, stale revisions, instruction "
-          "races, unreadable entries, new-name checks, edit retention and both archive purges passed.")
+          "races, unreadable entries, new-name checks, edit archive retention, size cap and settings, and both archive "
+          "purges passed.")
 
 
 if __name__ == "__main__":
