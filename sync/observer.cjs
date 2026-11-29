@@ -376,18 +376,35 @@ async function openVault() {
     }
 
     async function list(bookmark) {
-        const query = { selector: { _conflicts: { $exists: true } }, conflicts: true,
-            fields: ["_id", "_conflicts", "path"], limit: 50 };
-        if (bookmark) query.bookmark = bookmark;
-        const response = await request("_find", { method: "POST", body: JSON.stringify(query) });
-        if (response.status === 404) throw absent();
-        if (!response.ok) throw failed(response, "Cannot list conflicts");
-        const page = await response.json();
+        const after = bookmark ? Buffer.from(bookmark, "base64url").toString() : "";
+        if (bookmark && Buffer.from(after).toString("base64url") !== bookmark) throw new RecoveryError(422, "Invalid bookmark");
+        const candidates = new Set();
+        for (let since = "0", more = true; more;) {
+            const response = await request("_changes?style=all_docs&limit=10000&seq_interval=10000&since=" +
+                encodeURIComponent(since));
+            if (response.status === 404) throw absent();
+            if (!response.ok) throw failed(response, "Cannot list conflicts");
+            const changes = await response.json();
+            for (const row of changes.results)
+                if (!row.deleted && row.changes.length > 1 && row.id > after && !row.id.startsWith("_design/"))
+                    candidates.add(row.id);
+            since = changes.last_seq;
+            more = changes.results.length === 10000;
+        }
+        const keys = [...candidates].sort();
+        const found = [];
+        for (let start = 0; start < keys.length && found.length < 50; start += 50) {
+            const response = await request("_all_docs?include_docs=true&conflicts=true", {
+                method: "POST", body: JSON.stringify({ keys: keys.slice(start, start + 50) }) });
+            if (!response.ok) throw failed(response, "Cannot list conflicts");
+            for (const row of (await response.json()).rows) if (row.doc?._conflicts?.length) found.push(row.doc);
+        }
+        const page = found.slice(0, 50);
         const entries = [];
         let unclassified = 0;
-        if (page.docs.length) {
+        if (page.length) {
             const salt = await vaultSalt();
-            for (const doc of page.docs) {
+            for (const doc of page) {
                 if (!doc._conflicts?.length) throw new Unavailable("invalid_data", "Invalid conflict response");
                 if (!/^f:[a-f0-9]{64}$/.test(doc._id)) { unclassified++; continue; }
                 const { path } = await attempt("decrypt_failed", "Cannot decrypt a conflict path",
@@ -397,7 +414,8 @@ async function openVault() {
                 entries.push({ path, branches: 1 + doc._conflicts.length });
             }
         }
-        return { conflicts: entries, unclassified, next: page.docs.length === 50 ? page.bookmark : null };
+        return { conflicts: entries, unclassified,
+            next: page.length === 50 ? Buffer.from(page[49]._id).toString("base64url") : null };
     }
     return { health, status, list, readVersions, merge, deletionBase, applyDeletion };
 }
