@@ -3,6 +3,7 @@ import logging
 import os
 import threading
 import time
+import unicodedata
 from functools import wraps
 from uuid import UUID
 from typing import Literal
@@ -84,7 +85,7 @@ def expired_state_cull(provider):
 
 def operator_instructions():
     text = os.getenv("MCP_EXTRA_INSTRUCTIONS", "").strip()
-    if len(text) > 2000 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+    if len(text) > 2000 or any(unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in text):
         raise ValueError("Set MCP_EXTRA_INSTRUCTIONS to at most 2000 characters of plain text on one line")
     return " " + text if text else ""
 
