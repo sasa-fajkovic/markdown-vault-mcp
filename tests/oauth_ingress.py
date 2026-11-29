@@ -276,8 +276,8 @@ async def test_client_budgets(server):
                        if (status := (await client.post("/token", data=exchange(attacker, f"junk-{index}"))).status_code) != 429]
             assert len(reached) <= 2, reached
     limited = [line for line in audit.lines if line.startswith("event=oauth_rate_limited ")]
-    assert len(limited) >= 2 and "rejected=1" in limited[0], limited
-    assert all('route="/token"' in line and "address=null" in line for line in limited)
+    assert limited == [f'event=oauth_rate_limited route="/token" address=null rejected={count} retry_after=1'
+                       for count in (1, 126, 1)], limited
 
 
 async def test_address_budgets():
