@@ -304,6 +304,44 @@ def check_outlines(root):
                                            "Part\n----\nAlso kept.\n\n```\n# fenced\nNot a title\n===\n```\n")
 
 
+def headings(path):
+    return [(item["heading"], item["level"]) for item in server.list_sections(path)["sections"]]
+
+
+def check_section_boundaries(root):
+    setext = "Setext.md"
+    revision = server.create_file(setext, "# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n")["revision"]
+    server.replace_section(setext, 1, revision, "# Intro\n\nRevised.\n")
+    assert (root / setext).read_text() == "# Intro\n\nRevised.\n\nUnderlined\n==========\n\nKept.\n"
+    assert headings(setext) == [("Intro", 1), ("Underlined", 1)]
+    daily = "Daily.md"
+    revision = server.create_file(daily, "# Daily\n\n## Tasks\n- [ ] one\n- [ ] two\n\nSummary of the day\n---\n"
+                                         "## Notes\nWrite more.\n")["revision"]
+    server.replace_section(daily, 3, revision, "## Tasks\n- [x] one\n- [x] two\n")
+    assert (root / daily).read_text() == ("# Daily\n\n## Tasks\n- [x] one\n- [x] two\n\nSummary of the day\n---\n"
+                                          "## Notes\nWrite more.\n")
+    assert headings(daily) == [("Daily", 1), ("Tasks", 2), ("Summary of the day", 2), ("Notes", 2)]
+    pruned = "Pruned.md"
+    revision = server.create_file(pruned, "## One\npara one\n## Two\nbody\n\nThree\n-----")["revision"]
+    server.replace_section(pruned, 3, revision, "")
+    assert (root / pruned).read_text() == "## One\npara one\n\nThree\n-----"
+    assert headings(pruned) == [("One", 2), ("Three", 2)]
+    windows = "Windows.md"
+    revision = server.create_file(windows, "# A\r\nx\r\n## B\r\nbody\r\n\r\nC\r\n=\r\n")["revision"]
+    server.replace_section(windows, 3, revision, "## B\r\nnew")
+    assert (root / windows).read_bytes() == b"# A\r\nx\r\n## B\r\nnew\r\n\r\nC\r\n=\r\n"
+    adjacent = "Adjacent.md"
+    revision = server.create_file(adjacent, "# A\nx\n## B\nSub\n---\nmore\n")["revision"]
+    assert server.replace_section(adjacent, 3, revision, "## B\n") == {"path": adjacent, "revision": revision}
+    guarded = "Guarded.md"
+    original = "Opening line.\n# B\n```\ncode\n```\n\nC\n=\n"
+    revision = server.create_file(guarded, original)["revision"]
+    outside = "would change headings outside the selected section"
+    rejected(ValueError, outside, server.replace_section, guarded, 2, revision, "# B\n```\nunclosed\n")
+    rejected(ValueError, outside, server.replace_section, guarded, 2, revision, "---\nNo heading.\n")
+    assert (root / guarded).read_text() == original and headings(guarded) == [("B", 1), ("C", 1)]
+
+
 def check_tables(root):
     path = "Tables.md"
     server.create_file(path, "# Data\n\n| a | b |\n|---|---|\n| 1 | 2 |\n---\nAfter the rule.\n\n| c | d |\n|---|---|\n"
@@ -512,13 +550,14 @@ def main():
             check_archives(vault)
             check_trash(vault)
             for check in (check_unchanged_edits, check_archive_format, check_directory_sync, check_outlines,
-                          check_tables, check_unreadable_entries, check_edit_purge):
+                          check_section_boundaries, check_tables, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync, section outlines, tables, unreadable entries, edit retention and both archive purges passed.")
+          "directory sync, section outlines and boundaries, tables, unreadable entries, edit retention and both archive "
+          "purges passed.")
 
 
 if __name__ == "__main__":

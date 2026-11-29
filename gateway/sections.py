@@ -38,10 +38,39 @@ class Section:
     level: int
     start: int
     stop: int
+    setext: bool = False
 
     def describe(self):
         return {"section_id": self.start + 1, "heading": self.title, "level": self.level,
                 "start_line": self.start + 1, "end_line": self.stop}
+
+
+def ending(line):
+    return line[len(line.rstrip("\r\n")):]
+
+
+def outline(lines):
+    first = 0
+    if lines and lines[0].strip() == "---":
+        first = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip() in ("---", "...")), 0)
+    tokens = MarkdownIt("commonmark").enable("table").disable("inline").parse("".join(lines[first:]))
+    sections = {}
+    parents = []
+    for index, token in enumerate(tokens):
+        if token.type != "heading_open" or token.level != 0:
+            continue
+        level = int(token.tag[1:])
+        start = first + token.map[0]
+        while parents and parents[-1].level >= level:
+            parents.pop().stop = start
+        title = tokens[index + 1].content
+        setext = not token.markup.startswith("#")
+        if setext:
+            title = " ".join(part.strip() for part in title.splitlines())
+        section = Section(title, level, start, len(lines), setext)
+        sections[start + 1] = section
+        parents.append(section)
+    return sections
 
 
 class Note:
@@ -55,25 +84,7 @@ class Note:
         text = data.decode()
         self.bom = BOM if text.startswith(BOM) else ""
         self.lines = LINE.findall(text[len(self.bom):])
-        first = 0
-        if self.lines and self.lines[0].strip() == "---":
-            first = next((i + 1 for i in range(1, len(self.lines)) if self.lines[i].rstrip() in ("---", "...")), 0)
-        tokens = MarkdownIt("commonmark").enable("table").disable("inline").parse("".join(self.lines[first:]))
-        self.sections = {}
-        parents = []
-        for index, token in enumerate(tokens):
-            if token.type != "heading_open" or token.level != 0:
-                continue
-            level = int(token.tag[1:])
-            start = first + token.map[0]
-            while parents and parents[-1].level >= level:
-                parents.pop().stop = start
-            title = tokens[index + 1].content
-            if not token.markup.startswith("#"):
-                title = " ".join(part.strip() for part in title.splitlines())
-            section = Section(title, level, start, len(self.lines))
-            self.sections[start + 1] = section
-            parents.append(section)
+        self.sections = outline(self.lines)
 
     def section(self, section_id):
         if section_id not in self.sections:
@@ -82,6 +93,22 @@ class Note:
 
     def replace(self, section, content):
         if content and section.stop < len(self.lines) and not content.endswith(("\n", "\r")):
-            previous = self.lines[section.stop - 1]
-            content += previous[len(previous.rstrip("\r\n")):] or "\n"
-        return self.bom + "".join(self.lines[:section.start]) + content + "".join(self.lines[section.stop:])
+            content += ending(self.lines[section.stop - 1]) or "\n"
+        candidates = [content]
+        following = self.sections.get(section.stop + 1)
+        if following and following.setext:
+            candidates.append(content + ending(self.lines[section.stop]))
+        head, tail = "".join(self.lines[:section.start]), self.lines[section.stop:]
+        expected = surroundings(self.lines, self.sections, section.start, len(tail))
+        for candidate in candidates:
+            lines = LINE.findall(head + candidate + "".join(tail))
+            if surroundings(lines, outline(lines), section.start, len(tail)) == expected:
+                return self.bom + "".join(lines)
+        raise ValueError("This replacement would change headings outside the selected section. Close any code "
+                         "fence or HTML block it opens, and do not start it with a --- or === line.")
+
+
+def surroundings(lines, sections, start, tail):
+    return ([(item.start, item.level, item.title) for item in sections.values() if item.start < start],
+            [(len(lines) - item.start, item.level, item.title) for item in sections.values()
+             if item.start >= len(lines) - tail])
