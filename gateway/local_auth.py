@@ -28,13 +28,15 @@ from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
 from oauth_limits import (
-    MAX_SIGN_IN_FAILURES, REGISTRATION_TTL_SECONDS, SignInBackoff, address_header, address_key, audit, client_address,
+    MAX_SIGN_IN_FAILURES, REGISTRATION_TTL_SECONDS, SignInBackoff, address_header, audit, client_address,
     proxy_holds_grant,
 )
 from owner_portal import HEADERS, OwnerPortal, digest
 
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
+DEVICE_SECONDS = 365 * 86400
+MAX_DEVICE_COOKIE_CHARS = 128
 SCOPES = ["openid", "offline_access"]
 GRANT_KINDS = {"authorization_code": ("code", "used-code"), "refresh_token": ("refresh", "used")}
 SCHEMA = (
@@ -55,6 +57,7 @@ SCHEMA = (
         "CREATE INDEX IF NOT EXISTS clients_by_expiry ON clients(expires)",
     ),
     ("ALTER TABLE pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",),
+    ("CREATE TABLE IF NOT EXISTS signing_keys(name TEXT PRIMARY KEY, value BLOB NOT NULL)",),
 )
 
 
@@ -93,6 +96,7 @@ class LocalAuth(OAuthProvider):
             audit("legacy_cleanup_unavailable", logging.WARNING)
         self.address_header = address_header()
         self.backoff = SignInBackoff()
+        self.device_cookie = self.cookie_prefix + "notes-device"
         self.read_only = None
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -109,6 +113,7 @@ class LocalAuth(OAuthProvider):
                 for statement in statements:
                     db.execute(statement)
                 db.execute(f"PRAGMA user_version={number}")
+            db.execute("INSERT OR IGNORE INTO signing_keys VALUES ('device',?)", (secrets.token_bytes(32),))
 
     def reader(self):
         if self.read_only is None:
@@ -152,6 +157,26 @@ class LocalAuth(OAuthProvider):
             WHERE t.hash=? AND t.kind IN (?,?) AND t.expires>? AND g.client=?""",
                                     (digest(secret), *GRANT_KINDS[grant_type], time.time(), client_id)).fetchone()
         return bool(row) and row[0] in self.subjects
+
+    def device_signature(self, db, device):
+        key = db.execute("SELECT value FROM signing_keys WHERE name='device'").fetchone()
+        return hmac.digest(key[0], device.encode(), "sha256").hex().encode() if key else None
+
+    def known_device(self, cookies, db=None):
+        value = cookies.get(self.device_cookie, "")
+        device, _, signature = value.partition(".")
+        if not device or len(value) > MAX_DEVICE_COOKIE_CHARS:
+            return None
+        expected = self.device_signature(db or self.reader(), device)
+        return device if expected and hmac.compare_digest(signature.encode(), expected) else None
+
+    def new_device(self, db):
+        device = secrets.token_urlsafe(16)
+        return device + "." + self.device_signature(db, device).decode()
+
+    def remember_device(self, response, value):
+        response.set_cookie(self.device_cookie, value, max_age=DEVICE_SECONDS, path=self.cookie_path,
+                            secure=True, httponly=True, samesite="strict")
 
     def agent(self, client):
         redirects = client.redirect_uris or []
@@ -233,20 +258,21 @@ class LocalAuth(OAuthProvider):
 
     def sign_in(self, db, request, form, route, attempt):
         address = client_address(request.headers, self.address_header)
-        key = address_key(address) if self.address_header else None
-        seen = address and str(address)
-        retry = self.backoff.retry_after(key)
+        device = self.known_device(request.cookies, db)
+        counters = self.backoff.counters(device, address, bool(self.address_header))
+        seen, known = address and str(address), bool(device)
+        retry = self.backoff.retry_after(counters)
         if retry:
-            audit("sign_in_throttled", logging.WARNING, route=route, address=seen, retry_after=retry)
+            audit("sign_in_throttled", logging.WARNING, route=route, address=seen, known_device=known, retry_after=retry)
             return None, retry
         owner = str(form.get("owner", ""))
         if self.verify_owner(db, owner, str(form.get("password", ""))):
-            self.backoff.succeeded(key)
-            audit("sign_in", route=route, owner=owner, address=seen)
+            self.backoff.succeeded(counters)
+            audit("sign_in", route=route, owner=owner, address=seen, known_device=known)
             return owner, 0
-        self.backoff.failed(key)
+        self.backoff.failed(counters)
         audit("sign_in_failed", logging.WARNING, route=route, owner=owner if owner in self.subjects else None,
-              address=seen, attempt=attempt, limit=MAX_SIGN_IN_FAILURES)
+              address=seen, known_device=known, attempt=attempt, limit=MAX_SIGN_IN_FAILURES)
         return None, 0
 
     def login_form(self, request, form):
@@ -255,6 +281,7 @@ class LocalAuth(OAuthProvider):
         cookie = self.cookie_prefix + "notes-" + key[:16]
         browser = request.cookies.get(cookie, "")
         now = int(time.time())
+        device = None
         with self.db() as db:
             row = db.execute("SELECT * FROM pending WHERE id=? AND expires>?", (key, now)).fetchone()
             if not row:
@@ -298,6 +325,7 @@ class LocalAuth(OAuthProvider):
                 if not owner:
                     db.execute("DELETE FROM pending WHERE id=?", (key,))
                     return HTMLResponse("Sign-in failed too many times. Connect again from the app.", 403, HEADERS)
+                device = self.new_device(db)
                 label = str(form.get("label", "")).strip()
                 if len(label) > 80 or not all(c.isprintable() for c in label):
                     return HTMLResponse("Use up to 80 printable characters for the label.", 400, HEADERS)
@@ -316,6 +344,8 @@ class LocalAuth(OAuthProvider):
         response = RedirectResponse(construct_redirect_uri(str(params.redirect_uri), state=params.state, iss=str(self.issuer_url), **query),
                                     status_code=303, headers=HEADERS)
         response.delete_cookie(cookie, path=self.cookie_path, secure=True, httponly=True, samesite="lax")
+        if device:
+            self.remember_device(response, device)
         return response
 
     def lookup(self, db, token, kind, client_id=None):
@@ -434,6 +464,7 @@ class LocalAuth(OAuthProvider):
                 audit("grant_revoked", owner=revoked[0]["subject"], grant=args.value, reason="cli")
             elif args.action == "set-password":
                 db.execute("INSERT OR REPLACE INTO owners VALUES (?,?,?)", (args.owner, salt, verifier))
+                db.execute("INSERT OR REPLACE INTO signing_keys VALUES ('device',?)", (secrets.token_bytes(32),))
                 for grant in db.execute("DELETE FROM grants WHERE subject=? RETURNING id", (args.owner,)).fetchall():
                     audit("grant_revoked", owner=args.owner, grant=grant["id"], reason="password_reset")
 

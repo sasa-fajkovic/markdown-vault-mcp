@@ -47,7 +47,9 @@ class AuditLines(logging.Handler):
 async def exercise(directory):
     import server
     from local_auth import SCHEMA, LocalAuth
-    from oauth_limits import MAX_SIGN_IN_FAILURES, OAuthLimits, ROUTES
+    from oauth_limits import (
+        FREE_SHARED_SIGN_IN_FAILURES, FREE_SIGN_IN_FAILURES, MAX_SIGN_IN_FAILURES, OAuthLimits, ROUTES, SignInBackoff,
+    )
 
     audit = AuditLines()
     logging.getLogger("notes.auth").addHandler(audit)
@@ -226,71 +228,186 @@ async def exercise(directory):
     def hidden(page, name):
         return re.search(f'name="{name}" value="([^"]+)"', page.text)[1]
 
-    async def open_sign_in(client, uri, headers=None):
+    def stranger(target=None, headers=None):
+        return AsyncClient(transport=ASGITransport(target or private_app), base_url=owner_browser.base_url,
+                           headers={**owner_browser.headers, **(headers or {})})
+
+    async def open_sign_in(client, uri, headers=None, visitor=None):
         start = await browser.get("/authorize", params={
             "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
             "resource": auth.resource, "state": "limits", "code_challenge": challenge, "code_challenge_method": "S256"})
         login = start.headers["location"]
-        page = await owner_browser.get(login, headers=headers)
+        page = await (visitor or owner_browser).get(login, headers=headers)
         return login, {"action": "approve", "owner": owner, "csrf": re.search("name=csrf value='([^']+)'", page.text)[1]}
+
+    async def dashboard_sign_in(visitor, secret, headers=None):
+        page = await visitor.get("/", headers=headers)
+        return await visitor.post("/connections/login", headers=headers,
+                                  data={"owner": owner, "password": secret, "csrf": hidden(page, "csrf")})
+
+    def failed_checks():
+        return len(audit.events("sign_in_failed"))
 
     async def check_sign_in_limits(client, uri):
         now = [10_000]
+        auth.backoff = SignInBackoff()
         with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
-            login, form = await open_sign_in(client, uri)
-            for attempt in range(1, MAX_SIGN_IN_FAILURES):
-                assert (await owner_browser.post(login, data={**form, "password": "incorrect"})).status_code == 403
-                now[0] += 120
-            ended = await owner_browser.post(login, data={**form, "password": "incorrect"})
-            assert ended.status_code == 403 and "Connect again" in ended.text
-            assert (await owner_browser.post(login, data={**form, "password": password})).status_code == 400
-            with auth.db(write=False) as db:
-                txn = parse_qs(urlsplit(login).query)["request"][0]
-                assert not db.execute("SELECT 1 FROM pending WHERE id=?", (hashlib.sha256(txn.encode()).hexdigest(),)).fetchone()
-            login, form = await open_sign_in(client, uri)
-            throttled = await owner_browser.post(login, data={**form, "password": password})
-            assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4", throttled.text
-            now[0] += 4
-            assert (await owner_browser.post(login, data={**form, "password": password})).status_code == 303
+            async with stranger() as visitor:
+                login, form = await open_sign_in(client, uri, visitor=visitor)
+                for attempt in range(1, MAX_SIGN_IN_FAILURES):
+                    assert (await visitor.post(login, data={**form, "password": "incorrect"})).status_code == 403
+                    now[0] += 120
+                ended = await visitor.post(login, data={**form, "password": "incorrect"})
+                assert ended.status_code == 403 and "Connect again" in ended.text
+                assert (await visitor.post(login, data={**form, "password": password})).status_code == 400
+                with auth.db(write=False) as db:
+                    txn = parse_qs(urlsplit(login).query)["request"][0]
+                    assert not db.execute("SELECT 1 FROM pending WHERE id=?", (hashlib.sha256(txn.encode()).hexdigest(),)).fetchone()
+                login, form = await open_sign_in(client, uri, visitor=visitor)
+                throttled = await visitor.post(login, data={**form, "password": password})
+                assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4", throttled.text
+                now[0] += 4
+                approved = await visitor.post(login, data={**form, "password": password})
+                assert approved.status_code == 303
+                device = [line for line in approved.headers.get_list("set-cookie") if line.startswith(auth.device_cookie + "=")]
+                assert len(device) == 1 and all(value in device[0].lower() for value in (
+                    "httponly", "secure", "samesite=strict", "path=" + auth.cookie_path, "max-age=31536000"))
+                assert auth.known_device(visitor.cookies)
 
-            mistyped = "password-typed-into-owner-field"
-            login, form = await open_sign_in(client, uri)
-            assert (await owner_browser.post(login, data={**form, "owner": mistyped, "password": "x"})).status_code == 403
-            assert (await owner_browser.post(login, data={**form, "password": password})).status_code == 303
+                mistyped = "password-typed-into-owner-field"
+                login, form = await open_sign_in(client, uri, visitor=visitor)
+                assert (await visitor.post(login, data={**form, "owner": mistyped, "password": "x"})).status_code == 403
+                assert (await visitor.post(login, data={**form, "password": password})).status_code == 303
 
-            page = await owner_browser.get("/")
-            nonce = hidden(page, "csrf")
-            wrong = {"owner": owner, "password": "incorrect", "csrf": nonce}
-            for _ in range(1, MAX_SIGN_IN_FAILURES):
-                failed = await owner_browser.post("/connections/login", data=wrong)
-                assert failed.status_code == 403 and hidden(failed, "csrf") == nonce
-                now[0] += 120
-            retired = await owner_browser.post("/connections/login", data=wrong)
-            assert retired.status_code == 403 and "Start again" in retired.text and 'name="csrf"' not in retired.text
-            cookie = {"Cookie": f"{auth.cookie_prefix}notes-signin={nonce}"}
-            async with AsyncClient(transport=ASGITransport(private_app), base_url=owner_browser.base_url,
-                                   headers={**owner_browser.headers, **cookie}) as replay:
-                reused = await replay.post("/connections/login", data={**wrong, "password": password})
-                assert reused.status_code == 403 and "Start again" in reused.text
-            async with AsyncClient(transport=ASGITransport(private_app), base_url=owner_browser.base_url,
-                                   headers={**owner_browser.headers, "Cookie": f"{auth.cookie_prefix}notes-signin=forged"}) as forger:
-                forged = await forger.post("/connections/login", data={**wrong, "password": password, "csrf": "forged"})
-                assert forged.status_code == 403 and "Sign-in expired" in forged.text
-            page = await owner_browser.get("/")
-            correct = {"owner": owner, "password": password, "csrf": hidden(page, "csrf")}
-            throttled = await owner_browser.post("/connections/login", data=correct)
-            assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4"
-            now[0] += 4
-            assert (await owner_browser.post("/connections/login", data=correct)).status_code == 303
+                page = await visitor.get("/")
+                nonce = hidden(page, "csrf")
+                wrong = {"owner": owner, "password": "incorrect", "csrf": nonce}
+                for _ in range(1, MAX_SIGN_IN_FAILURES):
+                    failed = await visitor.post("/connections/login", data=wrong)
+                    assert failed.status_code == 403 and hidden(failed, "csrf") == nonce
+                    now[0] += 120
+                retired = await visitor.post("/connections/login", data=wrong)
+                assert retired.status_code == 403 and "Start again" in retired.text and 'name="csrf"' not in retired.text
+                async with stranger(headers={"Cookie": f"{auth.cookie_prefix}notes-signin={nonce}"}) as replay:
+                    reused = await replay.post("/connections/login", data={**wrong, "password": password})
+                    assert reused.status_code == 403 and "Start again" in reused.text
+                async with stranger(headers={"Cookie": f"{auth.cookie_prefix}notes-signin=forged"}) as forger:
+                    forged = await forger.post("/connections/login", data={**wrong, "password": password, "csrf": "forged"})
+                    assert forged.status_code == 403 and "Sign-in expired" in forged.text
+                throttled = await dashboard_sign_in(visitor, password)
+                assert throttled.status_code == 429 and throttled.headers["retry-after"] == "4"
+                now[0] += 4
+                assert (await dashboard_sign_in(visitor, password)).status_code == 303
 
-            with patch.object(auth, "address_header", "CF-Connecting-IP"):
-                guesser, owner_address = {"CF-Connecting-IP": "203.0.113.7"}, {"CF-Connecting-IP": "2001:db8::7"}
-                login, form = await open_sign_in(client, uri, guesser)
-                for _ in range(3):
-                    assert (await owner_browser.post(login, headers=guesser, data={**form, "password": "incorrect"})).status_code == 403
-                assert (await owner_browser.post(login, headers=guesser, data={**form, "password": password})).status_code == 429
-                assert (await owner_browser.post(login, headers=owner_address, data={**form, "password": password})).status_code == 303
-        set_password()
+                auth.backoff = SignInBackoff()
+                with patch.object(auth, "address_header", "CF-Connecting-IP"):
+                    guesser, owner_address = {"CF-Connecting-IP": "203.0.113.7"}, {"CF-Connecting-IP": "2001:db8::7"}
+                    async with stranger() as guessing, stranger() as newcomer:
+                        login, form = await open_sign_in(client, uri, guesser, guessing)
+                        for _ in range(3):
+                            assert (await guessing.post(login, headers=guesser, data={**form, "password": "incorrect"})).status_code == 403
+                        assert (await guessing.post(login, headers=guesser, data={**form, "password": password})).status_code == 429
+                        login, form = await open_sign_in(client, uri, owner_address, newcomer)
+                        assert (await newcomer.post(login, headers=owner_address, data={**form, "password": password})).status_code == 303
+                set_password()
+                assert not auth.known_device(visitor.cookies)
+
+    async def check_known_device_under_attack():
+        now = [100_000]
+        auth.backoff = SignInBackoff()
+        session = auth.cookie_prefix + "notes-owner"
+        with patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            async with stranger() as known, stranger() as attacker:
+                assert (await dashboard_sign_in(known, password)).status_code == 303
+                known.cookies.delete(session)
+                ready, newcomers, start = now[0], [], failed_checks()
+                for tick in range(180):
+                    for _ in range(FREE_SIGN_IN_FAILURES + 2):
+                        if now[0] < ready:
+                            break
+                        guess = await dashboard_sign_in(attacker, "incorrect")
+                        ready = now[0] + int(guess.headers.get("retry-after", 0))
+                    async with stranger() as newcomer:
+                        newcomers.append((await dashboard_sign_in(newcomer, password)).status_code)
+                    if tick % 30 == 29:
+                        signed = await dashboard_sign_in(known, password)
+                        assert signed.status_code == 303, signed.text
+                        known.cookies.delete(session)
+                    now[0] += 10
+                guesses = failed_checks() - start
+        assert guesses <= 40, guesses
+        assert set(newcomers) == {429}, newcomers
+
+    async def count_guesses(client, uri, header, start):
+        now = [start]
+        auth.backoff = SignInBackoff()
+        end, ready, index, checked = now[0] + 1200, now[0], 0, failed_checks()
+        with patch.object(auth, "address_header", header), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
+            while now[0] < end and failed_checks() - checked <= 120:
+                if now[0] >= ready:
+                    index += 1
+                    address = {"CF-Connecting-IP": f"2001:db8:0:ab{index % 256:02x}::1"}
+                    async with stranger(headers=address) as guesser:
+                        if index % 2:
+                            login, form = await open_sign_in(client, uri, visitor=guesser)
+                            guess = await guesser.post(login, data={**form, "password": "incorrect"})
+                        else:
+                            guess = await dashboard_sign_in(guesser, "incorrect")
+                    ready = now[0] + int(guess.headers.get("retry-after", 0))
+                now[0] += 1
+        return failed_checks() - checked
+
+    async def check_guessing_rates(client, uri):
+        shared = await count_guesses(client, uri, "", 300_000)
+        by_address = await count_guesses(client, uri, "CF-Connecting-IP", 302_000)
+        assert shared <= 30 and by_address <= shared + FREE_SHARED_SIGN_IN_FAILURES - FREE_SIGN_IN_FAILURES, (shared, by_address)
+
+    async def check_parallel_page_cap():
+        auth.backoff = SignInBackoff()
+        with patch.object(auth, "address_header", "CF-Connecting-IP"):
+            async with stranger() as visitor:
+                nonce = hidden(await visitor.get("/"), "csrf")
+                start = failed_checks()
+
+                async def guess(index):
+                    return (await visitor.post("/connections/login", headers={"CF-Connecting-IP": f"198.51.100.{index}"},
+                                               data={"owner": owner, "password": "incorrect", "csrf": nonce})).status_code
+
+                statuses = await asyncio.gather(*(guess(index) for index in range(1, 21)))
+                assert set(statuses) == {403} and failed_checks() - start == MAX_SIGN_IN_FAILURES, (statuses, failed_checks() - start)
+
+    async def check_known_device_route_budget(client, uri):
+        from private_owner import owner_app
+
+        auth.backoff = SignInBackoff()
+        now = [400_000]
+        header = "CF-Connecting-IP"
+        with (patch.dict(os.environ, OAUTH_CLIENT_IP_HEADER=header), patch.object(auth, "address_header", header),
+              patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0]))):
+            public = server.mcp.http_app(stateless_http=True, middleware=server.HTTP_MIDDLEWARE)
+            owner_side = owner_app(auth, server.oauth_middleware()) if auth.owner_origin else public
+            async with (AsyncClient(transport=ASGITransport(public), base_url=origin) as connector,
+                        stranger(owner_side) as known, stranger(owner_side) as newcomer, stranger(owner_side) as attacker):
+                assert (await dashboard_sign_in(known, password, {header: "192.0.2.50"})).status_code == 303
+
+                async def login_page():
+                    start = await connector.get("/authorize", params={
+                        "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
+                        "resource": auth.resource, "state": "route", "code_challenge": challenge, "code_challenge_method": "S256"})
+                    return start.headers["location"]
+
+                junk = (await login_page()).split("?")[0] + "?request=junk"
+                flood = [(await attacker.post(junk, headers={header: f"2001:db8:0:{block}::1"})).status_code
+                         for block in range(1, 5) for _ in range(16)]
+                assert flood.count(429) >= 48, flood
+                assert (await newcomer.get(await login_page(), headers={header: "192.0.2.60"})).status_code == 429
+                login = await login_page()
+                page = await known.get(login, headers={header: "192.0.2.50"})
+                assert page.status_code == 200, page.text
+                csrf = re.search("name=csrf value='([^']+)'", page.text)[1]
+                approved = await known.post(login, headers={header: "192.0.2.50"},
+                                            data={"action": "approve", "owner": owner, "password": password, "csrf": csrf})
+                assert approved.status_code == 303, approved.text
 
     async def check_token_budgets(client, other, pair, other_pair, victim):
         now = [50_000]
@@ -336,6 +453,7 @@ async def exercise(directory):
                     assert db.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
                     assert db.execute("SELECT subject FROM grants WHERE id='kept'").fetchone()[0] == owner
                     assert db.execute("SELECT failures FROM pending WHERE id='waiting'").fetchone()[0] == 0
+                    assert len(db.execute("SELECT value FROM signing_keys WHERE name='device'").fetchone()[0]) == 32
             with closing(sqlite3.connect(Path(old_state) / "local-oauth.sqlite")) as db:
                 db.execute(f"PRAGMA user_version={len(SCHEMA) + 1}")
             try:
@@ -422,8 +540,13 @@ async def exercise(directory):
             await tools(new_pair,401)
             await check_portal(client, first_uri, other, second_uri)
             await check_sign_in_limits(client, first_uri)
+            await check_known_device_under_attack()
+            await check_guessing_rates(client, first_uri)
+            await check_parallel_page_cap()
+            auth.backoff = SignInBackoff()
             budget_pairs = [await connect(client, first_uri), await connect(other, second_uri), await connect(client, first_uri)]
     await check_token_budgets(client, other, *budget_pairs)
+    await check_known_device_route_budget(client, first_uri)
 
     joined = "\n".join(audit.lines)
     for event in ("sign_in", "sign_in_failed", "sign_in_throttled", "grant_created", "grant_revoked"):
@@ -432,6 +555,7 @@ async def exercise(directory):
     assert 'route="/local-login"' in joined and 'route="/connections/login"' in joined
     assert f'owner="{owner}"' in joined and "owner=null" in joined
     assert 'address="203.0.113.7"' in joined and 'address="2001:db8::7"' in joined
+    assert "known_device=true" in joined and "known_device=false" in joined
     assert password not in joined and "incorrect" not in joined and "notes_" not in joined and "typed-into" not in joined
 
     await browser.aclose()
@@ -443,4 +567,4 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=directory, MCP_PUBLIC_URL="https://notes.invalid",
                       VAULT_OWNER="test-owner")
     asyncio.run(exercise(Path(directory)))
-print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, audit lines, per-client token budgets, replay under flood, schema adoption and legacy cleanup.")
+print("Passed local owner setup/recovery, browser binding, approval/denial, PKCE, resource, three grants, restart persistence, rotation, revocation authenticated MCP discovery, owner portal login/logout/expiry/reset, private grant labels and activity, individual revocation, confirmed bulk revocation, owner isolation, sign-in attempt caps and backoff, known devices under attack, guessing rates, serialized page caps, known-device route budgets, audit lines, per-client token budgets, replay under flood, schema adoption and legacy cleanup.")

@@ -32,8 +32,10 @@ MAX_ADDRESS_CHARS = 45
 REJECTION_LOG_SECONDS = 60
 MAX_SIGN_IN_FAILURES = 5
 FREE_SIGN_IN_FAILURES = 3
+FREE_SHARED_SIGN_IN_FAILURES = 10
 MAX_SIGN_IN_DELAY_SECONDS = 60
 SIGN_IN_MEMORY_SECONDS = 15 * 60
+SIGN_IN_ROUTES = {"/local-login", "/connections/login"}
 UNIDENTIFIED = "unidentified"
 GRANT_FIELDS = {"authorization_code": "code", "refresh_token": "refresh_token"}
 
@@ -106,32 +108,45 @@ async def proxy_holds_grant(provider, client_id, grant_type, secret):
     return bool(code) and code.client_id == client_id
 
 
+def sign_in_delay(count, free):
+    return min(MAX_SIGN_IN_DELAY_SECONDS, 2 ** min(count - free, MAX_SIGN_IN_DELAY_SECONDS.bit_length()))
+
+
 class SignInBackoff:
     def __init__(self):
-        self.failures = OrderedDict()
+        self.devices, self.addresses, self.everyone = OrderedDict(), OrderedDict(), OrderedDict()
         self.lock = threading.Lock()
 
-    def recent(self, key, now):
-        count, last = self.failures.get(key, (0, now))
+    def counters(self, device, address, by_address):
+        if device:
+            return [(self.devices, device, FREE_SIGN_IN_FAILURES)]
+        if by_address:
+            return [(self.addresses, address_key(address), FREE_SIGN_IN_FAILURES),
+                    (self.everyone, None, FREE_SHARED_SIGN_IN_FAILURES)]
+        return [(self.everyone, None, FREE_SIGN_IN_FAILURES)]
+
+    def recent(self, table, key, now):
+        count, last = table.get(key, (0, now))
         return (count, last) if now - last < SIGN_IN_MEMORY_SECONDS else (0, now)
 
-    def retry_after(self, key):
+    def retry_after(self, counters):
         now = time.monotonic()
         with self.lock:
-            count, last = self.recent(key, now)
-        if count < FREE_SIGN_IN_FAILURES:
-            return 0
-        return max(0, math.ceil(last + min(MAX_SIGN_IN_DELAY_SECONDS, 2 ** (count - FREE_SIGN_IN_FAILURES)) - now))
+            levels = [(*self.recent(table, key, now), free) for table, key, free in counters]
+        return max([0, *(math.ceil(last + sign_in_delay(count, free) - now) for count, last, free in levels if count >= free)])
 
-    def failed(self, key):
+    def failed(self, counters):
         now = time.monotonic()
         with self.lock:
-            count, _ = self.recent(key, now)
-            remember(self.failures, key, (count + 1, now))
+            for table, key, _ in counters:
+                count, _ = self.recent(table, key, now)
+                remember(table, key, (count + 1, now))
 
-    def succeeded(self, key):
+    def succeeded(self, counters):
         with self.lock:
-            self.failures.pop(key, None)
+            for table, key, _ in counters:
+                if table is not self.everyone:
+                    table.pop(key, None)
 
 
 class OAuthLimits:
@@ -148,7 +163,8 @@ class OAuthLimits:
         self.address_header = address_header()
         self.holds_grant = None if provider is None else getattr(
             provider, "holds_grant", partial(proxy_holds_grant, provider))
-        self.shared, self.addresses, self.clients = OrderedDict(), OrderedDict(), OrderedDict()
+        self.known_device = getattr(provider, "known_device", None)
+        self.shared, self.addresses, self.clients, self.devices = OrderedDict(), OrderedDict(), OrderedDict(), OrderedDict()
         self.rejections, self.logged = {}, {}
 
     def retry_after(self, charges):
@@ -167,8 +183,13 @@ class OAuthLimits:
     def anonymous(self, path, address, burst, refill_seconds):
         if not self.address_header:
             return [(self.shared, path, burst, refill_seconds)]
+        factor = 1 if path in SIGN_IN_ROUTES else SHARED_CEILING_FACTOR
         return [(self.addresses, (path, address_key(address)), burst, refill_seconds),
-                (self.shared, path, burst * SHARED_CEILING_FACTOR, refill_seconds / SHARED_CEILING_FACTOR)]
+                (self.shared, path, burst * factor, refill_seconds / factor)]
+
+    def device(self, scope, path, burst, refill_seconds):
+        device = path in SIGN_IN_ROUTES and self.known_device and self.known_device(Request(scope).cookies)
+        return [(self.devices, (path, device), burst, refill_seconds)] if device else None
 
     async def token_client(self, form):
         client_id, grant_type = (form.get(name, [""])[-1] for name in ("client_id", "grant_type"))
@@ -230,7 +251,8 @@ class OAuthLimits:
 
         address = client_address(headers, self.address_header)
         if path != "/token":
-            retry = self.retry_after(self.anonymous(path, address, burst, refill_seconds))
+            retry = self.retry_after(self.device(scope, path, burst, refill_seconds)
+                                     or self.anonymous(path, address, burst, refill_seconds))
             if retry:
                 return await self.limited(scope, receive, send, path, address, retry)
         if path not in {"/token", "/connections/login", "/connections/manage"}:

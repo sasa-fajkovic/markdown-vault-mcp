@@ -299,6 +299,9 @@ async def test_address_budgets():
             async def register(*headers):
                 return (await client.post("/register", headers=list(headers), content=b"{}")).status_code
 
+            async def sign_in(value):
+                return (await client.post("/connections/login", headers=[address(value)], content=b"")).status_code
+
             def address(value):
                 return "CF-Connecting-IP", value
 
@@ -309,6 +312,7 @@ async def test_address_budgets():
             assert [await register(*values) for values in ((), [address("not-an-address")],
                     [address("203.0.113.9, 198.51.100.1")], [address("192.0.2.1"), address("192.0.2.2")])] == [200, 200, 429, 429]
             assert await register(address("192.0.2.10")) == 429
+            assert [await sign_in(value) for value in ("203.0.113.7", "203.0.113.7", "198.51.100.20")] == [200, 200, 429]
         limits = gate()
         async with AsyncClient(transport=ASGITransport(limits), base_url="https://gateway.example.test") as client:
             scoped = address("fe80::1%" + "x" * 16_000)
@@ -365,7 +369,7 @@ async def main():
             await test_client_budgets(server)
             await test_address_budgets()
     print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, ingress limits, per-client token budgets, "
-          "code-checked exchanges, per-address budgets with a shared ceiling, scoped address rejection, "
+          "code-checked exchanges, per-address budgets with a shared ceiling, sign-in ceilings, scoped address rejection, "
           "and bounded budget tables.")
 
 

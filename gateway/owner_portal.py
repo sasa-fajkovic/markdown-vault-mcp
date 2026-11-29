@@ -178,10 +178,10 @@ class OwnerPortal:
             nonce = request.cookies.get(self.login_cookie, "")
             if not valid_csrf(nonce, form.get("csrf")) or not self.issued_nonce(nonce):
                 return self.sign_in_page(403, "<p>Sign-in expired. Try again.</p>")
-            failures = self.sign_in_failures(nonce)
-            if failures >= MAX_SIGN_IN_FAILURES:
-                return self.sign_in_retired()
             with self.auth.db() as db:
+                failures = self.sign_in_failures(nonce)
+                if failures >= MAX_SIGN_IN_FAILURES:
+                    return self.sign_in_retired()
                 owner, retry = self.auth.sign_in(db, request, form, "/connections/login", failures + 1)
                 if retry:
                     return self.sign_in_page(429, f"<p>Too many failed sign-ins. Wait {retry} seconds and try again.</p>",
@@ -190,6 +190,7 @@ class OwnerPortal:
                     return self.sign_in_page(403, "<p>Sign-in failed. Try again.</p>", nonce)
                 if not owner:
                     return self.sign_in_retired()
+                device = self.auth.new_device(db)
                 db.execute("DELETE FROM owner_sessions WHERE hash=? OR expires<=?", (digest(token), int(time.time())))
                 token = secrets.token_urlsafe(32)
                 db.execute("INSERT INTO owner_sessions VALUES (?,?,?)",
@@ -197,6 +198,7 @@ class OwnerPortal:
             response = self.redirect_home()
             self.session_cookie(response, self.session, token, SESSION_SECONDS)
             self.session_cookie(response, self.login_cookie, "", 0)
+            self.auth.remember_device(response, device)
             return response
         csrf = digest("csrf:" + token)
         with self.auth.db() as db:
