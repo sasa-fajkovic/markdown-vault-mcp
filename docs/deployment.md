@@ -20,7 +20,7 @@ The gateway limits OAuth traffic and reserves space on its state volume. [OAuth 
 
 ## Vault storage on Unraid
 
-Set `VAULT_DIR` to the share's path on its pool or array disk, such as `/mnt/cache/notes/vault` or `/mnt/disk1/notes/vault`, not the user share path `/mnt/user/notes/vault`. On Unraid 7.4.1, the gateway's start-up write check failed through a user share path because the user share does not support renaming a file without replacing another, even though the folder was on a Btrfs pool. The same folder passed through its `/mnt/cache/...` pool path. An array disk path was not tested.
+Set `VAULT_DIR` to the share's path on its pool or array disk, such as `/mnt/cache/notes/vault` or `/mnt/disk1/notes/vault`, not the user share path `/mnt/user/notes/vault`. On Unraid 7.4.1, the gateway's start-up write check failed through a user share path served by the FUSE user share layer (`fuse.shfs`), which does not support renaming a file without replacing another, even though the folder was on a Btrfs pool. The same folder passed through its `/mnt/cache/...` pool path. An array disk path was not tested. An exclusive share was not tested.
 
 Keep that share on a single pool or disk, with no mover between the pool and the array for it. The mover relocates files between them, so a file it moves would disappear from the pool or disk path that the mirror and gateway use.
 

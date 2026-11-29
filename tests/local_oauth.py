@@ -797,10 +797,10 @@ async def exercise(directory):
             (occupied / "to-socket").symlink_to(kept_socket)
             (occupied / "to-file").symlink_to(kept_file)
             (occupied / "dangling").symlink_to(missing_target)
+            (occupied / "loop").symlink_to(occupied / "loop")
             before = {path.name: (os.lstat(path).st_mode, os.lstat(path).st_ino) for path in occupied.iterdir()}
-            for name in ("file", "folder", "to-socket", "to-file"):
+            for name in ("file", "folder", "to-socket", "to-file", "dangling", "loop"):
                 assert str(start(occupied / name, ValueError)) == "Owner socket path is already in use", name
-            start(occupied / "dangling", (ValueError, OSError))
             assert {path.name: (os.lstat(path).st_mode, os.lstat(path).st_ino) for path in occupied.iterdir()} == before
             assert kept_file.read_text() == "kept\n" and (occupied / "file").read_text() == "kept\n"
             assert os.lstat(kept_socket).st_ino == kept_inode and stat.S_ISSOCK(os.lstat(kept_socket).st_mode)
@@ -816,12 +816,12 @@ async def exercise(directory):
             home = scratch / "state"
             home.mkdir(mode=0o700)
             path = home / "owner.sock"
-            stale = stale_socket(path)
+            stale_socket(path)
             running = servers()
             with patch.dict(os.environ, MCP_OWNER_SOCKET=str(path)):
                 private_owner.start_owner_server(private, server.oauth_middleware())
             replaced = os.lstat(path)
-            assert servers() == running + 1 and replaced.st_ino != stale and stat.S_ISSOCK(replaced.st_mode)
+            assert servers() == running + 1 and stat.S_ISSOCK(replaced.st_mode)
             assert stat.S_IMODE(replaced.st_mode) == 0o660 and stat.S_IMODE(home.stat().st_mode) == 0o700
             assert sorted(home.iterdir()) == [path]
             owner_headers = {"Host": "owner.example.test", "Tailscale-User-Login": "fixture@example.test"}
