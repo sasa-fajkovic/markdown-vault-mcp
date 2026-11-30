@@ -28,6 +28,7 @@ UID_COPIES = (
     ("README.md", r"Host directory of the vault files, owned by UID (\d+)\."),
     ("docs/deployment.md", r"The mirror and gateway continued using UID (\d+) when"),
     ("docs/deployment.md", r"The observer recreates the socket under UID (\d+)\."),
+    ("tests/provision.cjs", r"^const MIRROR_UID = (\d+);$"),
 )
 SETTING_DEFAULTS = {
     "MCP_EDIT_RETENTION_DAYS": ("EDIT_RETENTION_DAYS", config.EDIT_RETENTION_DAYS),
@@ -203,7 +204,8 @@ def check_uid():
          *((at(name, f'user: "{service(name)["user"]}"'), service(name)["user"]) for name in ("mirror", "observer")),
          *inside("observer-socket-init", "entrypoint", r"chown (\d+:\d+)"),
          *((where, f"{owner}:{group}") for where, (owner, group) in every(r"chownSync\(\w+, (\d+), (\d+)\)", "sync/provision.cjs")),
-         *((where, f"{owner}:{group}") for where, (owner, group) in every(r"install -d -m 0700 -o (\d+) -g (\d+)", "README.md")),
+         *((where, f"{owner}:{group}") for path in ("README.md", ".github/workflows/ci.yml")
+           for where, (owner, group) in every(r"install -d -m 0700 -o (\d+) -g (\d+)", path)),
          *every(r"docker run --rm --network none --user (\d+:\d+)", ".github/workflows/ci.yml"))
     same("Vault UID", (user[0], user[1].split(":")[0] if user[1] else None),
          *(found for path, pattern in UID_COPIES for found in every(pattern, path)))
@@ -266,6 +268,15 @@ def check_bundle():
     same("LiveSync image", *((at(name, service(name)["image"]), service(name)["image"]) for name in ("observer", "provision", "mirror")))
 
 
+def check_conflict_scan():
+    query = r"_changes\?style=all_docs&limit=(\d+)&seq_interval=(\d+)&since="
+    observer = one(query, "sync/observer.cjs")
+    same("Conflict scan query", observer,
+         *(found for path in ("tests/conflict_listing.py", "tests/conflict_listing.sh") for found in every(query, path)))
+    same("Conflict scan batch", (observer[0], observer[1][0] if observer[1] else None),
+         one(r"^BATCH = (\d+)$", "tests/conflict_listing.py"))
+
+
 def check_settings():
     read = set(re.findall(r'"((?:MCP|OIDC|OAUTH|VAULT)_[A-Z_]+)"', text("gateway/config.py")))
     interpolated = set(re.findall(r"\$\{([A-Z_]+)", text("compose.yaml")))
@@ -310,7 +321,8 @@ def check_settings():
 
 compose = json.load(sys.stdin)
 for check in (check_file_limit, check_path_rules, check_observer_socket, check_deadlines, check_gateway_port, check_uid,
-              check_state, check_vault, check_mirror_settings, check_couchdb, check_pairing, check_bundle, check_settings):
+              check_state, check_vault, check_mirror_settings, check_couchdb, check_pairing, check_bundle, check_conflict_scan,
+              check_settings):
     check()
 if problems:
     print("\n".join(problems))

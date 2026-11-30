@@ -1,0 +1,5 @@
+services:
+  couchdb:
+    ports: !reset []
+  gateway:
+    ports: !reset []
