@@ -23,6 +23,16 @@ def encode(scope, **state):
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
+def position(cursor):
+    try:
+        state = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    except (ValueError, binascii.Error):
+        return cursor
+    if not isinstance(state, dict) or state.get("v") != 1 or "scope" not in state:
+        return cursor
+    return {name: value for name, value in state.items() if name not in ("v", "scope")}
+
+
 def invalid():
     return refuse("invalid_argument", INVALID)
 

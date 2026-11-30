@@ -226,6 +226,7 @@ def parent(path, create=False):
 def addressable(name):
     try:
         path_parts(name)
+        name.encode()
     except ValueError:
         return False
     return True
@@ -334,7 +335,7 @@ def capped_rules(rules, cap):
 
 def bounded_rules(rules, cap, used):
     kept = []
-    for rule in capped_rules(rules, cap):
+    for rule in reversed(capped_rules(rules, cap)):
         size = len(rule["content"] or "")
         if cap and used + size > cap:
             rule = {"path": rule["path"], "content": None, "revision": rule["revision"],
@@ -343,7 +344,7 @@ def bounded_rules(rules, cap, used):
             size = 0
         kept.append(rule)
         used += size
-    return kept
+    return kept[::-1]
 
 
 def revision(info, data):
@@ -587,7 +588,7 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None, 
                 pass
 
 
-def vault_files(fd, prefix, after):
+def sorted_children(fd):
     children = []
     try:
         with os.scandir(fd) as entries:
@@ -602,23 +603,42 @@ def vault_files(fd, prefix, after):
                 except OSError:
                     continue
     except OSError:
-        return
-    for key, name, folder in sorted(children):
-        path = prefix + key
-        if not folder:
-            if after is None or path > after:
-                yield path, fd, name
-            continue
-        if after is not None and after > path and not after.startswith(path):
-            continue
-        try:
-            child = os.open(name, DIRECTORY, dir_fd=fd)
-        except OSError:
-            continue
-        try:
-            yield from vault_files(child, path, after)
-        finally:
-            os.close(child)
+        return iter(())
+    return iter(sorted(children))
+
+
+def vault_files(root, after):
+    stack = [(root, "", sorted_children(root))]
+    try:
+        while stack:
+            fd, prefix, pending = stack[-1]
+            child = next(pending, None)
+            if child is None:
+                stack.pop()
+                if stack:
+                    os.close(fd)
+                continue
+            key, name, folder = child
+            path = prefix + key
+            if not folder:
+                if after is None or path > after:
+                    yield path, fd, name
+                continue
+            if after is not None and after > path and not after.startswith(path):
+                continue
+            try:
+                opened = os.open(name, DIRECTORY, dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                listing = sorted_children(opened)
+            except BaseException:
+                os.close(opened)
+                raise
+            stack.append((opened, path, listing))
+    finally:
+        for fd, _, _ in stack[1:]:
+            os.close(fd)
 
 
 def note_contains(fd, name, folded):
@@ -638,7 +658,7 @@ def scan(query=None, after=None):
     except OSError:
         return
     try:
-        with closing(vault_files(root, "", after)) as found:
+        with closing(vault_files(root, after)) as found:
             for path, fd, name in found:
                 if folded is None or folded in path.casefold() or note_contains(fd, name, folded):
                     yield path

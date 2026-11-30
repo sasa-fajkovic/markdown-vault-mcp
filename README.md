@@ -148,7 +148,7 @@ Run `docker compose exec -T gateway python policy.py clients` to list the agent 
 
 Agents that can create or edit files can write any content into your notes, so a plugin on your devices that runs code from note content, such as Dataview JavaScript or Templater, would run what an agent wrote.
 
-An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. A decline also stays in force for an identical retry for the same ten minutes. You approve one specific change. The full arguments, including any note body, are bound to the approval by a fingerprint, so a retry with different content needs a new approval. `policy.py pending` does not show the note text. It shows the path and other arguments, with the size and SHA-256 of the UTF-8 text the agent sent as `content_bytes` and `content_sha256`. For a base64 write, shown as `"encoding": "base64"`, both describe the base64 text, not the decoded file bytes. Before you approve, read the proposed text in the agent conversation, or compare the SHA-256 of that exact text with `content_sha256`. Expired rows are removed on authorized operations or policy administration. Keep gateway state and earlier backups private.
+An approval applies to one identical retry within ten minutes. Use `decline REQUEST_ID` to decline. A decline also stays in force for an identical retry for the same ten minutes. You approve one specific change. The full arguments, including any note body, are bound to the approval by a fingerprint, so a retry with different content needs a new approval. `policy.py pending` does not show the note text. It shows the path and other arguments, with the size and SHA-256 of the UTF-8 text the agent sent as `content_bytes` and `content_sha256`. For a base64 write, shown as `"encoding": "base64"`, both describe the base64 text, not the decoded file bytes. Before you approve, read the proposed text in the agent conversation, or compare the SHA-256 of that exact text with `content_sha256`. Each further page of a list or long read is a separate call that needs its own approval. For such a call, `cursor` shows the position the page starts from, such as `{"after": "Projects/Garden/Plan.md"}` or a line, column and revision, instead of the opaque string the agent sent, which the fingerprint still binds. Expired rows are removed on authorized operations or policy administration. Keep gateway state and earlier backups private.
 
 On first use after upgrade, the gateway removes old approval bodies, rebuilds the policy database to clear deleted approval data from SQLite pages, and retains live approval fingerprints. The rebuild needs free space on the policy volume. If interrupted, the next access retries it. Earlier backups may still contain note bodies.
 
@@ -176,7 +176,7 @@ Each tool needs one [policy operation](#agent-permissions). A change to an `AGEN
 | `delete` | `delete_file` |
 | `restore` | `restore_file` |
 
-Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. `list_files` and `search` leave out file and folder names that are not valid UTF-8. The LiveSync mirror cannot read such names either, so they never sync. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
 
 By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
 
@@ -188,7 +188,7 @@ New names must stay distinct on every device. Creating, moving, restoring or log
 
 When two variant folders both hold files, neither accepts new files or log entries. A deleted file can still be restored to its original path in either folder, and a file from either folder can be moved to a new name in either one. A restore or move is refused when a variant folder already holds that name. Moving a file to the same name in the other folder is a case-only rename and is also refused. To merge the folders, move every file out of one of them to a distinct name, wait until `sync_status` reports the old paths deleted, then move the files to their final names.
 
-For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. A page holds at most `limit` lines and 12,000 characters, or `MCP_READ_MAX_CHARS` when that is lower. To continue, pass `next` as `cursor` without `start_line`, `start_column` or `revision`.
+For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. A page holds at most `limit` lines and 12,000 characters, or `MCP_READ_MAX_CHARS` when that is lower. To continue, pass `next` as `cursor` without `start_line`, `start_column` or `revision`. For a Markdown note, a call without `cursor` also returns `folder_instructions`, as `read_file` does.
 
 ### Pages and the read limit
 
@@ -196,7 +196,7 @@ Lists and long reads come in pages. `list_files`, `search`, `list_sections`, `ge
 
 | Tool | A page holds at most | When the data changes between pages |
 | --- | --- | --- |
-| `list_files`, `search` | `limit` entries, 1 to 200 and 100 by default, and `MCP_READ_MAX_CHARS` characters | The next page starts after the last path returned. A path added after it appears, and paths added or removed before it do not shift later pages |
+| `list_files`, `search` | `limit` entries, 1 to 200 and 100 by default, and `MCP_READ_MAX_CHARS` characters | The next page starts after the last path returned. A path added after it appears, and paths added or removed before it do not shift later pages. A file renamed during paging to a path before the last one returned is missed, and a file already returned that is renamed to a path after it is returned again |
 | `list_sections` | `limit` sections and `MCP_READ_MAX_CHARS` characters | `stale_revision`. List the sections again |
 | `read_lines` | `limit` lines and 12,000 characters, or `MCP_READ_MAX_CHARS` when lower | `stale_revision`. Start a new read |
 | `read_file` with base64 | `MCP_READ_MAX_CHARS` characters of base64 | `stale_revision`. Read again without `cursor` |
@@ -204,14 +204,21 @@ Lists and long reads come in pages. `list_files`, `search`, `list_sections`, `ge
 | `read_conflict_versions` | `MCP_READ_MAX_CHARS` characters of version text. Every page lists all `revisions` | `sync_changed`. Read the versions again without `cursor` |
 | `list_conflicts` | 50 conflicts. A page can be empty before the end | CouchDB continues from its bookmark |
 
-`MCP_READ_MAX_CHARS` in `.env` limits the text one read or page returns, 100,000 characters by default: file or section text together with its folder instructions, a page of entries, lines, base64 or version text. It counts characters, not bytes or tokens, and leaves out JSON quoting and the other result fields. 100,000 characters is roughly 25,000 tokens of English prose, and more for scripts such as Chinese or Japanese. That leaves most of a model's context free for other reads and reasoning. Above it:
+`MCP_READ_MAX_CHARS` in `.env` limits how much text one read or page returns, 100,000 characters by default. It counts one character per Unicode code point, so an emoji counts as one:
 
-- `read_file` refuses text with `read_limit` and names `read_lines`, and for Markdown also `list_sections` and `read_section`.
-- `read_section` refuses a longer section with `read_limit` and names its line range for `read_lines`.
-- `read_conflict_versions` refuses when one competing version is longer, since a merge needs each version whole. Merge such a conflict in Obsidian, or raise the limit.
-- A Markdown read returns its `folder_instructions` within the same total as the text. An `AGENTS.md` that does not fit comes back with null `content` and an `error` that names `get_folder_instructions`. One longer than the limit on its own names `read_lines`. The gateway never leaves a rule out without such an entry, and the server instructions tell agents to read it before acting.
+- For text, it counts the text itself: a file or section together with the `content` of its folder instructions, a page of lines together with its folder instructions on a call without `cursor`, or a page of base64, of `AGENTS.md` content or of competing version text.
+- For `list_files`, `search` and `list_sections`, it counts each entry written as JSON, with its quotes, escapes, key names and separators. A page always holds at least one entry, so a single entry longer than the limit, such as a heading line of more than 100,000 characters, comes back alone.
 
-Whole-file edits stay possible above the limit. Read the file with `read_lines`, then send the new content to `edit_file` with the revision those pages returned. `replace_section` still replaces a long section. The 4 MiB per-file limit still applies. Set `0` for no read limit. The gateway does not start with a value that is not a whole number, or with one from 1 to 999. Run `docker compose up -d gateway` after changing it.
+Other result fields, such as `path`, `revision`, `sync_status`, `next` and the `error` of a folder instruction entry, are not counted. The limit is not a size on the wire or in tokens. The HTTP response carries a result twice, as `structuredContent` and as JSON text, and JSON escapes quotes, backslashes and control characters, so heavily escaped content is several times larger than its character count. In one measurement, a `read_file` of 100,000 characters took 200,518 bytes of HTTP response for ASCII letters, 800,518 bytes for emoji and 1,300,518 bytes for the control character U+0001. How many tokens a model spends on a result depends on the model, the client and the text: roughly 25,000 for 100,000 characters of English prose by the common estimate of four characters per token, and more for scripts such as Chinese or Japanese and for escaped text.
+
+Above the limit:
+
+- `read_file` refuses text with `read_limit` and names `read_lines`. For Markdown it also names `list_sections` and `read_section`, and tells the agent to read the folder instructions with `get_folder_instructions` for that path before acting.
+- `read_section` refuses a longer section with `read_limit`, names its line range for `read_lines`, and also tells the agent to read the folder instructions with `get_folder_instructions` first.
+- `read_conflict_versions` refuses when one competing version is longer, since a merge needs each version whole. Its sentence says to merge the conflict in Obsidian on a device, or to ask the owner to raise the limit.
+- A Markdown `read_file` or `read_section`, and a `read_lines` call without `cursor` on a Markdown note, return `folder_instructions` within the same total as the text. The closest folder's `AGENTS.md` takes precedence, so it is fitted first, then each folder up to the vault root, and the list keeps its order from the root down. An `AGENTS.md` that does not fit comes back with null `content` and an `error` that names `get_folder_instructions`. One longer than the limit on its own names `read_lines`. The gateway never leaves a rule out without such an entry, and the server instructions tell agents to read it before acting.
+
+For a note longer than the limit, change one heading at a time with `replace_section`, which keeps the rest of the note as it is. The gateway has no tool that edits a range of lines. `edit_file` replaces the whole note with exactly the content it receives, and accepts any content whose revision matches. Content rebuilt from only some `read_lines` pages therefore deletes the rest of the note. Use `edit_file` on such a note only with its complete new text, after reading every page with the same revision. The 4 MiB per-file limit still applies. Set `0` for no read limit. The gateway does not start with a value that is not a whole number, or with one from 1 to 999. Run `docker compose up -d gateway` after changing it.
 
 ### Tool errors
 
@@ -244,7 +251,7 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `not_utf8` | The file is not UTF-8 text. Read it as base64 |
 | `invalid_base64` | Content sent as base64 does not decode |
 | `too_large` | A file, merged note or conflict exceeds a size limit |
-| `read_limit` | A whole-file text read, a section or a competing version is longer than `MCP_READ_MAX_CHARS`. Read it in pages with `read_lines` |
+| `read_limit` | A whole-file text read, a section or a competing version is longer than `MCP_READ_MAX_CHARS`. Read a file or section in pages with `read_lines`. Merge such a conflict in Obsidian, or raise the limit |
 | `section_boundary` | A section replacement would change headings outside that section |
 | `stale_revision` | The file changed after the revision the agent sent. Read it again |
 | `entry_id_in_use` | The log entry ID is already used with different content |

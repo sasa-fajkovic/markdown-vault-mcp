@@ -9,9 +9,11 @@ import json
 import logging
 import os
 import re
+import shutil
+import sys
 import tempfile
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -176,6 +178,9 @@ def check_paging_surface(instructions, tools):
     assert "A section longer than 100,000 characters is refused" in tools["read_section"]["description"]
     assert "at most limit lines and 12,000 characters" in tools["read_lines"]["description"]
     assert "without start_line, start_column or revision" in tools["read_lines"]["description"]
+    assert ("A call without cursor on a Markdown note also returns its folder_instructions, as read_file does."
+            in tools["read_lines"]["description"])
+    assert tools["read_lines"]["outputSchema"]["properties"]["folder_instructions"]["type"] == "array"
 
 
 def check_cull():
@@ -943,7 +948,8 @@ async def check_error_codes(vault):
                 (codes / "Long.md").write_text("é" * 1001)
                 await refused("read_limit", "read_file", {"path": "Codes/Long.md"}, "This file has 1,001 characters, "
                               "more than the 1,000 one read returns. Read it in pages with read_lines, or use "
-                              "list_sections and read_section to read one heading.", "refused", "ValueError")
+                              "list_sections and read_section to read one heading. Read the folder instructions with "
+                              "get_folder_instructions for this path before acting.", "refused", "ValueError")
             entry = {"folder": "Codes/Log", "entry_id": str(uuid.uuid4()), "content": "# Entry\n"}
             assert not (await send("create_log_entry", entry))["isError"]
             await refused("entry_id_in_use", "create_log_entry", {**entry, "content": "# Other\n"},
@@ -1381,10 +1387,11 @@ def check_read_pages(vault):
 def check_read_cap(vault):
     (vault / "Cap").mkdir()
     over = "more than the 1,000 one read returns."
+    rules_first = " Read the folder instructions with get_folder_instructions for this path before acting."
     with patch.object(server, "READ_CAP", 1000):
         for unit in ("x", "é", "\U0001F4D7"):
             for name, advice in (("Cap/note.md", " Read it in pages with read_lines, or use list_sections and "
-                                                  "read_section to read one heading."),
+                                                  "read_section to read one heading." + rules_first),
                                  ("Cap/note.txt", " Read it in pages with read_lines.")):
                 (vault / name).write_text(unit * 1000)
                 assert server.read_file(name)["content"] == unit * 1000
@@ -1403,7 +1410,7 @@ def check_read_cap(vault):
         assert len(server.read_section("Cap/sections.md", 1, outline["revision"])["content"]) == 1000
         assert refusal(server.read_section, "Cap/sections.md", 3, outline["revision"]) == (
             "read_limit", f"This section has 1,001 characters, {over} Read lines 3 to 4 in pages with read_lines and "
-            "this revision, or read its subsections from list_sections.")
+            "this revision, or read its subsections from list_sections." + rules_first)
 
         (vault / "Cap/AGENTS.md").write_text("r" * 1000)
         assert server.get_folder_instructions("Cap/x.md")["items"][0]["content"] == "r" * 1000
@@ -1413,14 +1420,35 @@ def check_read_cap(vault):
             "revision"], "error": "These folder instructions have 1,001 characters, more than the 1,000 one read "
                                   "returns. Read them in pages with read_lines on this path before acting."}, rule
         (vault / "Cap/AGENTS.md").write_text("r" * 400)
+        pointer = {"path": "Cap/AGENTS.md", "content": None,
+                   "revision": files.folder_instructions("Cap/x.md")[0]["revision"],
+                   "error": "These folder instructions did not fit in this response. Read them with "
+                            "get_folder_instructions for the same path before acting."}
         (vault / "Cap/fits.md").write_text("f" * 600)
         assert server.read_file("Cap/fits.md")["folder_instructions"][0]["content"] == "r" * 400
         (vault / "Cap/fits.md").write_text("f" * 601)
         rule, = server.read_file("Cap/fits.md")["folder_instructions"]
-        assert rule["content"] is None and rule["error"] == (
-            "These folder instructions did not fit in this response. Read them with get_folder_instructions for the "
-            "same path before acting."), rule
+        assert rule == pointer, rule
         assert server.get_folder_instructions("Cap/fits.md")["items"][0]["content"] == "r" * 400
+
+        (vault / "Cap/fits.md").write_text("# F\n" + "f" * 595 + "\n")
+        revision = server.read_lines("Cap/fits.md")["revision"]
+        section = server.read_section("Cap/fits.md", 1, revision)
+        assert len(section["content"]) == 600 and section["folder_instructions"][0]["content"] == "r" * 400
+        (vault / "Cap/fits.md").write_text("# F\n" + "f" * 596 + "\n")
+        revision = server.read_lines("Cap/fits.md")["revision"]
+        section = server.read_section("Cap/fits.md", 1, revision)
+        assert len(section["content"]) == 601 and section["folder_instructions"] == [pointer], section
+
+        (vault / "Cap/lines.md").write_text("l" * 599 + "\n" + "m" * 999 + "\n")
+        first = server.read_lines("Cap/lines.md", limit=1)
+        assert first["content"] == "l" * 599 + "\n" and first["folder_instructions"][0]["content"] == "r" * 400
+        assert "folder_instructions" not in server.read_lines("Cap/lines.md", cursor=first["next"])
+        assert server.read_lines("Cap/lines.md", start_line=2)["folder_instructions"] == [pointer]
+        assert server.read_lines("Cap/lines.md", limit=1, start_column=2)["folder_instructions"][0]["content"] == (
+            "r" * 400)
+        (vault / "Cap/lines.txt").write_text("plain\n")
+        assert "folder_instructions" not in server.read_lines("Cap/lines.txt")
 
     with patch.object(server, "READ_CAP", 0):
         (vault / "Cap/huge.md").write_text("h" * 150_000)
@@ -1442,6 +1470,146 @@ def check_read_cap(vault):
 
 def joined_content(call, *args):
     return "".join(page["content"] for page in paged(call, *args, "base64"))
+
+
+RULES_FIRST = " Read the folder instructions with get_folder_instructions for this path before acting."
+
+
+def check_long_note_rules(vault):
+    (vault / "AGENTS.md").write_text("Root rule.\n")
+    (vault / "Long").mkdir()
+    (vault / "Long/AGENTS.md").write_text("Folder rule.\n")
+    (vault / "Long/Big.md").write_text("b" * 100_001)
+    assert refusal(server.read_file, "Long/Big.md") == (
+        "read_limit", "This file has 100,001 characters, more than the 100,000 one read returns. Read it in pages with "
+        "read_lines, or use list_sections and read_section to read one heading." + RULES_FIRST)
+    first = server.read_lines("Long/Big.md")
+    assert first["folder_instructions"] == files.folder_instructions("Long/Big.md")
+    assert [rule["content"] for rule in first["folder_instructions"]] == ["Root rule.\n", "Folder rule.\n"]
+    (vault / "Long/Big.md").write_text("# Big\n" + "b" * 100_001 + "\n")
+    code, sentence = refusal(server.read_section, "Long/Big.md", 1, server.list_sections("Long/Big.md")["revision"])
+    assert code == "read_limit" and sentence.endswith(RULES_FIRST), sentence
+
+    (vault / "AGENTS.md").write_text("r" * 99_000)
+    (vault / "Long/AGENTS.md").write_text("s" * 500)
+    (vault / "Long/Note.md").write_text("# N\n" + "n" * 595 + "\n")
+    note = server.read_file("Long/Note.md")
+    for rules in (note["folder_instructions"], server.read_lines("Long/Note.md")["folder_instructions"],
+                  server.read_section("Long/Note.md", 1, note["revision"])["folder_instructions"]):
+        assert [(rule["path"], rule["content"]) for rule in rules] == [("AGENTS.md", None),
+                                                                      ("Long/AGENTS.md", "s" * 500)], rules
+        assert "get_folder_instructions" in rules[0]["error"]
+    (vault / "Long/Note.md").write_text("# N\n" + "n" * 495 + "\n")
+    assert [rule["content"] for rule in server.read_file("Long/Note.md")["folder_instructions"]] == [
+        "r" * 99_000, "s" * 500]
+    (vault / "AGENTS.md").unlink()
+
+
+def pending_requests():
+    shown = io.StringIO()
+    with patch.object(sys, "argv", ["policy.py", "pending"]), redirect_stdout(shown):
+        policy.main()
+    return {row["id"]: row for row in map(json.loads, shown.getvalue().splitlines())}
+
+
+def approval_request(call, *args, **kwargs):
+    code, sentence = refusal(call, *args, **kwargs)
+    assert code == "approval_required", (code, sentence)
+    return re.fullmatch(r"Owner approval required for ([a-f0-9]{32})\. Retry the identical call after approval\.",
+                        sentence).group(1)
+
+
+def check_paged_permissions(vault):
+    (vault / "Perm/Sub").mkdir(parents=True)
+    for name in ("a.md", "b.md", "c.md"):
+        (vault / "Perm" / name).write_text(f"# {name}\n\npermneedle\n\n# Two\n")
+    (vault / "Perm/AGENTS.md").write_text("p" * 600)
+    (vault / "Perm/Sub/AGENTS.md").write_text("q" * 600)
+    (vault / "Perm/blob.bin").write_bytes(bytes(range(256)) * 8)
+
+    def observed(endpoint, **params):
+        if endpoint == "/versions":
+            return {"path": params["path"], "revisions": ["3-a", "3-b"], "versions": [
+                {"revision": name, "deleted": False, "content": name[-1] * 600, "ctime": 1, "mtime": 1}
+                for name in ("3-a", "3-b")]}
+        assert endpoint == "/conflicts", endpoint
+        return {"conflicts": [{"path": "Perm/a.md", "branches": 2}], "unclassified": 0,
+                "next": None if params["bookmark"] else "fixture-bookmark"}
+
+    calls = [
+        ("list", server.list_files, (), {"folder": "Perm", "limit": 1}),
+        ("list", server.list_files, (), {"limit": 1}),
+        ("list", server.list_files, (), {"folder": "Perm", "recursive": True, "limit": 1}),
+        ("search", server.search, ("permneedle",), {"limit": 1}),
+        ("read", server.list_sections, ("Perm/a.md",), {"limit": 1}),
+        ("read", server.read_lines, ("Perm/a.md",), {"limit": 1}),
+        ("read", server.read_file, ("Perm/blob.bin", "base64"), {}),
+        ("read", server.get_folder_instructions, ("Perm/Sub/x.md",), {}),
+        ("read", server.read_conflict_versions, ("Perm/a.md",), {}),
+        ("list", server.list_conflicts, (), {}),
+    ]
+    with patch.object(server, "READ_CAP", 1000), patch.object(server.conflicts, "request", side_effect=observed):
+        for operation, call, args, kwargs in calls:
+            first = call(*args, **kwargs)
+            cursor = first["next"]
+            assert cursor, (call.__name__, first)
+            following = call(*args, **kwargs, cursor=cursor)
+            set_rule(operation, "deny")
+            assert refusal(call, *args, **kwargs, cursor=cursor) == (
+                "denied", "Denied by your rule for this operation"), call.__name__
+            set_rule(operation, "ask")
+            request = approval_request(call, *args, **kwargs, cursor=cursor)
+            shown = json.loads(pending_requests()[request]["arguments"])
+            assert shown["cursor"] == server.paging.position(cursor), (call.__name__, shown)
+            if call is server.list_conflicts:
+                assert shown["cursor"] == "fixture-bookmark", shown
+            else:
+                assert isinstance(shown["cursor"], dict) and cursor not in json.dumps(shown), (call.__name__, shown)
+            with patch.object(sys, "argv", ["policy.py", "approve", request]):
+                policy.main()
+            assert approval_request(call, *args, **kwargs) != request, call.__name__
+            assert call(*args, **kwargs, cursor=cursor) == following, call.__name__
+            assert approval_request(call, *args, **kwargs, cursor=cursor) != request, call.__name__
+            set_rule(operation, "allow")
+            with policy.database() as db:
+                db.execute("DELETE FROM requests")
+    shown = server.paging.position(server.list_files(folder="Perm", limit=1)["next"])
+    assert shown == {"after": "Perm/AGENTS.md"}, shown
+
+
+def check_deep_tree(vault):
+    deep = "/".join(["Deep", *["d"] * 1100, "deepneedle.md"])
+    server.create_file(deep, "deep\n")
+    (vault / "Deep/a.md").write_text("deep\n")
+    (vault / "Deep/z.md").write_text("deep\n")
+    opened = descriptors()
+    assert server.search("deepneedle") == {"items": [deep], "next": None}
+    pages = paged(server.search, "deep", limit=1)
+    assert joined(pages) == matching(vault, "deep"), pages
+    assert [path for path in joined(pages) if path.startswith("Deep/")] == ["Deep/a.md", deep, "Deep/z.md"]
+    assert joined(paged(server.list_files, limit=200)) == walked(vault)
+    assert deep in walked(vault)
+    assert descriptors() == opened, (opened, descriptors())
+    shutil.rmtree(vault / "Deep")
+
+
+def check_unreadable_names(vault):
+    folder = vault / "Names"
+    (folder / "Inner").mkdir(parents=True)
+    raw = os.fsencode(folder)
+    os.mkdir(raw + b"/bad\xfe")
+    for name in (b"a.md", b"b\xff.md", b"c.md", b"bad\xfe/inner.md", b"Inner/d\xff.md", b"Inner/e.md"):
+        with open(raw + b"/" + name, "w") as stream:
+            stream.write("namesneedle\n")
+    readable = ["Names/Inner/e.md", "Names/a.md", "Names/c.md"]
+    assert server.list_files(folder="Names") == {"items": ["Names/Inner/", "Names/a.md", "Names/c.md"], "next": None}
+    tree_pages = paged(server.list_files, folder="Names", recursive=True, limit=1)
+    assert [item["path"] for item in joined(tree_pages)] == ["Names/Inner", *readable], tree_pages
+    assert joined(paged(server.search, "namesneedle", limit=1)) == readable
+    everything = joined(paged(server.list_files, limit=200))
+    assert [path for path in everything if path.startswith("Names/")] == readable
+    json.dumps(everything, ensure_ascii=False).encode()
+    shutil.rmtree(folder)
 
 
 def check_read_setting():
@@ -1494,6 +1662,10 @@ def main():
             check_listing_pages(vault)
             check_read_pages(vault)
             check_read_cap(vault)
+            check_long_note_rules(vault)
+            check_paged_permissions(vault)
+            check_deep_tree(vault)
+            check_unreadable_names(vault)
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         vault = root / "vault"
@@ -1532,8 +1704,9 @@ def main():
                 set_rule(operation, "allow")
             asyncio.run(check_internal_faults(vault))
     print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
-          "errors, listing and read pages, the read limit and its setting, the OIDC cull fallback, the tool call audit "
-          "log, coded tool errors and internal faults passed.")
+          "errors, listing and read pages, the read limit and its setting, folder instructions on long reads, policy "
+          "checks on every page, deep and unreadable folders, the OIDC cull fallback, the tool call audit log, coded "
+          "tool errors and internal faults passed.")
 
 
 if __name__ == "__main__":

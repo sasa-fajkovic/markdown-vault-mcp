@@ -446,6 +446,7 @@ class LinePage(TypedDict):
     start_column: int
     next: str | None
     sync_status: dict
+    folder_instructions: NotRequired[list[Rule]]
 
 
 class Heading(TypedDict):
@@ -485,6 +486,9 @@ def listing_page(found, limit, scope, key):
 def too_long(subject, count, advice):
     return refuse("read_limit", f"{subject} has {count:,} characters, more than the {READ_CAP:,} one read returns. "
                   f"{advice}")
+
+
+FOLDER_RULES_FIRST = " Read the folder instructions with get_folder_instructions for this path before acting."
 
 
 def entry_uuid(entry_id):
@@ -618,7 +622,8 @@ def read_file(path: str, encoding: Encoding = "text", cursor: str | None = None)
         markdown = path.lower().endswith(".md")
         if READ_CAP and len(content) > READ_CAP:
             raise too_long("This file", len(content), "Read it in pages with read_lines"
-                           + (", or use list_sections and read_section to read one heading." if markdown else "."))
+                           + (", or use list_sections and read_section to read one heading." + FOLDER_RULES_FIRST
+                              if markdown else "."))
         result = {"content": content, "revision": revision, "path": path, "sync_status": status, "next": None}
         if markdown:
             result["folder_instructions"] = files.bounded_rules(files.folder_instructions(path), READ_CAP, len(content))
@@ -636,7 +641,7 @@ def read_file(path: str, encoding: Encoding = "text", cursor: str | None = None)
             "sync_status": status, "next": following}
 
 
-@tool(annotations=READS, description=f"Read a bounded page of text from any visible UTF-8 file, including lines before the first heading. Starts at line 1 by default. Lines and columns are one-based. A page holds at most limit lines and {line_page_chars():,} characters. Pass revision to read from a known revision, such as one from list_sections. While next is not null, call again with the same path and cursor set to next, without start_line, start_column or revision; the cursor keeps every page on the same revision. Use get_folder_instructions for local guidance.")
+@tool(annotations=READS, description=f"Read a bounded page of text from any visible UTF-8 file, including lines before the first heading. Starts at line 1 by default. Lines and columns are one-based. A page holds at most limit lines and {line_page_chars():,} characters. Pass revision to read from a known revision, such as one from list_sections. While next is not null, call again with the same path and cursor set to next, without start_line, start_column or revision; the cursor keeps every page on the same revision. A call without cursor on a Markdown note also returns its folder_instructions, as read_file does. Use get_folder_instructions for other files.")
 def read_lines(path: str, start_line: int | None = None, limit: int = 50, start_column: int | None = None,
                revision: str | None = None, cursor: str | None = None) -> LinePage:
     permission("read", {"tool": "read_lines", **locals()})
@@ -658,8 +663,11 @@ def read_lines(path: str, start_line: int | None = None, limit: int = 50, start_
     content, position = sections.line_page(files.utf8_text(data), start_line, start_column, limit, line_page_chars())
     following = paging.encode(scope, revision=current, line=position["start_line"],
                               column=position["start_column"]) if position else None
-    return {"path": path, "revision": current, "content": content, "start_line": start_line,
-            "start_column": start_column, "next": following, "sync_status": conflicts.status(path)}
+    result = {"path": path, "revision": current, "content": content, "start_line": start_line,
+              "start_column": start_column, "next": following, "sync_status": conflicts.status(path)}
+    if not state and path.lower().endswith(".md"):
+        result["folder_instructions"] = files.bounded_rules(files.folder_instructions(path), READ_CAP, len(content))
+    return result
 
 
 @tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the vault root. Returns sources as items, root first, with the closest folder taking precedence, in pages" + PAGE_SIZE + ". While next is not null, call again with the same path and cursor set to next, and read every page before acting. Empty items with a null next mean no local rules apply. An entry with null content and an error names instructions that could not be read, or that are too long for one read and says how to read them.")
@@ -710,7 +718,8 @@ def read_section(path: str, section_id: int, revision: str) -> dict:
     content = "".join(note.lines[section.start:section.stop])
     if READ_CAP and len(content) > READ_CAP:
         raise too_long("This section", len(content), f"Read lines {section.start + 1} to {section.stop} in pages with "
-                       "read_lines and this revision, or read its subsections from list_sections.")
+                       "read_lines and this revision, or read its subsections from list_sections."
+                       + FOLDER_RULES_FIRST)
     return {"path": path, "revision": revision, **section.describe(), "content": content,
             "sync_status": conflicts.status(path),
             "folder_instructions": files.bounded_rules(files.folder_instructions(path), READ_CAP, len(content))}
