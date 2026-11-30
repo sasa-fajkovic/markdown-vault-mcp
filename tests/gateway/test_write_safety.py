@@ -19,10 +19,11 @@ import zipfile
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
+from fastmcp.server.auth import AccessToken
+from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 
 ISSUER = "https://oidc.example.test"
 os.environ.update(OIDC_ID="fixture", OIDC_SECRET="fixture", OIDC_SUBJECT="fixture",
@@ -1251,10 +1252,33 @@ def scratch():
             yield SimpleNamespace(root=root, state=state, vault=vault)
 
 
+def signed_in_as(subject, callback):
+    async def upstream(self, token):
+        return AccessToken(token=token, client_id="upstream-client", scopes=[],
+                           claims={"sub": subject, "notes_grant": "fixture-grant"})
+
+    with (
+        patch.object(OIDCProxy, "load_access_token", upstream),
+        patch.object(server.VaultAuth, "jwt_issuer", SimpleNamespace(
+            verify_token=lambda token: {"client_id": "fixture-client"})),
+        patch.object(server.auth, "get_client", AsyncMock(return_value=SimpleNamespace(redirect_uris=[callback]))),
+    ):
+        return asyncio.run(server.auth.load_access_token("fixture-token"))
+
+
 def test_external_auth():
     assert type(server.auth) is server.VaultAuth and server.mode == "oidc"
     assert server.mcp.auth is server.auth and server.HTTP_MIDDLEWARE[0].kwargs["provider"] is server.auth
     assert asyncio.run(server.auth.load_access_token("not-a-token")) is None
+
+
+def test_external_auth_owner_only():
+    callback, agent = next(iter(server.CALLBACK_AGENTS.items()))
+    assert signed_in_as("intruder", callback) is None
+    accepted = signed_in_as(OWNER, callback)
+    assert accepted.client_id == "fixture-client"
+    assert accepted.claims == {"sub": OWNER, "notes_client": agent}
+    assert signed_in_as(OWNER, "https://callback.example.test/other") is None
 
 
 @pytest.mark.incremental
