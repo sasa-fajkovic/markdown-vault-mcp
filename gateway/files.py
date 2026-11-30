@@ -578,7 +578,7 @@ def trash(path, expected, observer):
                 try:
                     write_bytes(archive, ticket + ".base", base_revision.encode())
                 except FileExistsError:
-                    base_revision = read_bytes(archive, ticket + ".base").decode()
+                    write_bytes(archive, ticket + ".base", base_revision.encode(), snapshot(archive, ticket + ".base")[1])
                 os.fsync(archive)
                 write_bytes(archive, metadata, json.dumps(path).encode())
                 os.fsync(archive)

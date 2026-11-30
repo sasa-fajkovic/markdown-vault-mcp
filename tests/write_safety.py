@@ -880,6 +880,28 @@ def check_delete_retries(root):
         assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
         assert [call for call in calls if call[0] == "/delete"] == [("/delete", "2-resaved")] * 2
 
+        path = "Retry/Crashed.md"
+        version = server.create_file(path, "crash before metadata\n")["revision"]
+        remote.clear()
+        remote.update(revision="1-first", digest=hashlib.sha256(b"crash before metadata\n").hexdigest(), deleted=False,
+                      extends=())
+        write = files.write_bytes
+
+        def crash(fd, name, *args, **kwargs):
+            if name.endswith(".json"):
+                raise OSError("fixture crash before metadata")
+            return write(fd, name, *args, **kwargs)
+
+        with patch.object(files, "write_bytes", side_effect=crash):
+            rejected(OSError, "fixture crash before metadata", server.delete_file, path, version)
+        base, = [item for item in (root / ".brain-mcp-trash").glob("*.base") if not item.with_suffix(".json").exists()]
+        assert base.read_text() == "1-first" and not remote["deleted"]
+        remote.update(revision="2-resaved", extends=("1-first",))
+        calls.clear()
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert base.read_text() == "2-resaved" and calls == [("/delete-base", None), ("/delete", "2-resaved")]
+
 
 def check_instruction_race(root):
     note = "Topic/Note.md"

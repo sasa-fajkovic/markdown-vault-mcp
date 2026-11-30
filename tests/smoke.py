@@ -42,6 +42,8 @@ def check_deletion_bases(folder, request):
     changed = server.edit_file(note, first, "other bytes\n")["revision"]
     eventually(lambda: request("/delete-base", path=note, digest=hashlib.sha256(b"other bytes\n").hexdigest()),
                lambda r: r["ready"], "The edit did not replicate")
+    check(request("/delete-base", path=note, digest=digest, base=base) == {"ready": False},
+          "Refuse a later revision whose bytes differ from the archived file")
     server.edit_file(note, changed, "same bytes\n")
     later = eventually(lambda: request("/delete-base", path=note, digest=digest, base=base), lambda r: r["ready"],
                        "A later revision with the same bytes was not accepted as a deletion base")
