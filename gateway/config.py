@@ -5,8 +5,6 @@ import unicodedata
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl
-
 AUTH_MODES = ("local", "oidc", "migration")
 OIDC_PROVIDERS = ("discovery", "nextcloud")
 OIDC_CLIENT = ("OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET")
@@ -84,6 +82,7 @@ def hostname(url):
 
 
 def http_url(url):
+    from pydantic import AnyHttpUrl
     try:
         AnyHttpUrl(url)
     except ValueError:
