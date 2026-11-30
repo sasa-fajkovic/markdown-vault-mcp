@@ -1254,7 +1254,7 @@ def scratch():
             yield SimpleNamespace(root=root, state=state, vault=vault)
 
 
-def signed_in_as(subject, callback):
+def signed_in_as(subject, *callbacks):
     async def upstream(self, token):
         return AccessToken(token=token, client_id="upstream-client", scopes=[],
                            claims={"sub": subject, "notes_grant": "fixture-grant"})
@@ -1263,7 +1263,7 @@ def signed_in_as(subject, callback):
         patch.object(OIDCProxy, "load_access_token", upstream),
         patch.object(server.VaultAuth, "jwt_issuer", SimpleNamespace(
             verify_token=lambda token: {"client_id": "fixture-client"})),
-        patch.object(server.auth, "get_client", AsyncMock(return_value=SimpleNamespace(redirect_uris=[callback]))),
+        patch.object(server.auth, "get_client", AsyncMock(return_value=SimpleNamespace(redirect_uris=list(callbacks)))),
     ):
         return asyncio.run(server.auth.load_access_token("fixture-token"))
 
@@ -1281,6 +1281,7 @@ def test_external_auth_owner_only():
     assert accepted.client_id == "fixture-client"
     assert accepted.claims == {"sub": OWNER, "notes_client": agent}
     assert signed_in_as(OWNER, "https://callback.example.test/other") is None
+    assert signed_in_as(OWNER, *server.CALLBACK_AGENTS) is None and signed_in_as(OWNER) is None
 
 
 @pytest.mark.incremental

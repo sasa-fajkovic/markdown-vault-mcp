@@ -1040,6 +1040,10 @@ class TestServing:
             refused = await other.get(login)
         assert refused.status_code == 403 and refused.text == "Open the original browser session."
         signed = {**form, "password": password}
+        cookie = auth.cookie_prefix + "notes-" + digest(parse_qs(urlsplit(login).query)["request"][0])[:16]
+        async with stranger(headers={"Cookie": f"{cookie}={form['csrf']}x"}) as other:
+            response = await other.post(login, data=signed)
+        assert response.status_code == 403 and response.text == "Browser verification failed."
         for csrf in (None, "", form["csrf"] + "x"):
             fields = {name: value for name, value in signed.items() if name != "csrf"}
             if csrf is not None:

@@ -246,6 +246,30 @@ def test_trash_refuses_a_receipt_for_another_path(vault):
     refused(None, "Trash receipt does not match this path", files.trash, PATH, revision, Remote(vault, TEXT.encode()))
 
 
+def test_trash_uses_the_receipt_key_another_request_wrote_first(vault):
+    (vault / ".brain-mcp-trash").mkdir(mode=0o700)
+    theirs = bytes(range(32))
+    real = files.write_bytes
+
+    def racing(fd, name, data, *args, **kwargs):
+        if name == ".receipt-key":
+            real(fd, name, theirs)
+        return real(fd, name, data, *args, **kwargs)
+
+    with patch.object(files, "write_bytes", racing):
+        ticket = ticket_for(vault, "1-first")
+    assert (vault / ".brain-mcp-trash" / ".receipt-key").read_bytes() == theirs
+    assert ticket == ticket_for(vault, "1-first")
+
+
+def test_trash_refuses_a_receipt_key_of_the_wrong_length(vault):
+    revision = saved(vault, PATH, TEXT)
+    (vault / ".brain-mcp-trash").mkdir(mode=0o700)
+    (vault / ".brain-mcp-trash" / ".receipt-key").write_bytes(bytes(31))
+    refused(None, "Invalid trash receipt key", files.trash, PATH, revision, Remote(vault, TEXT.encode()))
+    assert (vault / PATH).read_text() == TEXT
+
+
 def deleted(vault):
     revision = saved(vault, PATH, TEXT)
     receipt = files.trash(PATH, revision, Remote(vault, TEXT.encode()))
