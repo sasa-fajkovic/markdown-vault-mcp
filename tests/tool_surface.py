@@ -226,6 +226,38 @@ def check_binary_reads():
     assert rejected(ValueError, unreadable, server.replace_section, note, 1, revision, "# Title\n") == unreadable
 
 
+def check_observer_errors():
+    class Connection:
+        reason = None
+
+        def __init__(self, host, timeout):
+            self.status = 503
+
+        def request(self, *args):
+            pass
+
+        def getresponse(self):
+            if Connection.reason == "observer_timeout":
+                raise TimeoutError("fixture observer timeout")
+            return self
+
+        def read(self, size=-1):
+            return json.dumps({"reason": Connection.reason}).encode()
+
+        def close(self):
+            pass
+
+    listing = "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later."
+    reconnect = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
+    with patch.object(server.conflicts, "ObserverConnection", Connection):
+        for reason in ("couchdb_timeout", "deadline_exceeded", "observer_timeout"):
+            Connection.reason = reason
+            assert rejected(RuntimeError, listing, server.list_conflicts).endswith("check single paths with sync_status.")
+            assert rejected(RuntimeError, reconnect, server.conflicts.request, "/status", path="Plan.md") == reconnect
+        Connection.reason = "couchdb_unreachable"
+        assert rejected(RuntimeError, reconnect, server.list_conflicts) == reconnect
+
+
 class AuditRecords(logging.Handler):
     def __init__(self):
         super().__init__()
@@ -925,10 +957,20 @@ async def check_error_codes(vault):
             FakeObserver.replies = {"/versions": (422, "Choose a visible Markdown note")}
             await refused("sync_refused", "read_conflict_versions", plan, "Choose a visible Markdown note",
                           "refused", "ObserverRefused")
+            FakeObserver.replies = {"/conflicts": (422, "Invalid bookmark")}
+            await refused("invalid_argument", "list_conflicts", {"bookmark": "YQ=="}, "Invalid bookmark",
+                          "invalid_argument", "ObserverRefused")
+            await refused("invalid_argument", "list_conflicts", {"bookmark": "x" * 4097}, "Invalid bookmark",
+                          "invalid_argument", "ValueError")
             transient = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
             FakeObserver.replies = {"/status": (503, ""), "/conflicts": (503, "")}
             await refused("sync_unavailable", "list_conflicts", {}, transient, "unavailable", "ObserverUnavailable")
             await refused("sync_unavailable", "edit_file", edit, transient, "unavailable", "ObserverUnavailable")
+            FakeObserver.replies = {"/conflicts": (503, json.dumps({"reason": "deadline_exceeded"}))}
+            await refused("sync_unavailable", "list_conflicts", {}, "LiveSync conflict status unavailable: listing "
+                          "conflicts did not finish in time. Retry later. If it keeps failing, the vault database may "
+                          "be too large to list, so check single paths with sync_status.", "unavailable",
+                          "ObserverUnavailable")
             FakeObserver.replies = {"/status": (503, json.dumps({"reason": "couchdb_auth"}))}
             await refused("sync_needs_owner", "edit_file", edit, "LiveSync conflict status unavailable: the sync "
                           "setup needs the owner's attention (couchdb_auth). Retrying will not help until the owner "
@@ -1080,6 +1122,7 @@ def main():
                                [(policy.OWNER, CLIENT, operation, "allow") for operation in policy.OPERATIONS])
             check_placement(vault)
             check_binary_reads()
+            check_observer_errors()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         vault = root / "vault"
@@ -1118,7 +1161,8 @@ def main():
                 set_rule(operation, "allow")
             asyncio.run(check_internal_faults(vault))
     print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
-          "errors, the OIDC cull fallback, the tool call audit log, coded tool errors and internal faults passed.")
+          "errors, conflict listing timeout hints, the OIDC cull fallback, the tool call audit log, coded tool errors and "
+          "internal faults passed.")
 
 
 if __name__ == "__main__":

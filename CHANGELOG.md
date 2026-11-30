@@ -30,6 +30,7 @@ All notable changes to this project are documented in this file. The format is b
 - Creating a name is refused, retryably, while the sync server still holds a live file under it.
 - An edit that leaves the bytes unchanged writes nothing and creates no archive. New edit archives are Deflate-compressed.
 - Upgrade note: on the first archived agent edit after the upgraded gateway starts, edit archives whose file modification time is more than 30 days old are deleted, including those kept by an earlier version. Add `MCP_EDIT_RETENTION_DAYS=0` to `.env` before `docker compose up -d --build` to keep them.
+- Upgrade note: run `docker compose restart observer` after `docker compose up -d --build`. Compose does not restart the observer when only `sync/observer.cjs` changes, so it keeps running the previous script until then.
 - Upgrade note: the gateway now stops at start-up, with a message naming the folder and the fix, when it cannot create, rename without replacing or hard-link a file in the vault, so a read-only vault that used to serve reads, or a filesystem without hard links where only restores used to fail, now keeps it from starting. Before `docker compose up -d --build`, check that the vault is mounted read-write, is writable by UID 16842, has free space and inodes, and is on a filesystem with hard links such as ext4, XFS or Btrfs.
 - Edit archives no longer have a limit of 256 files, and their size cap is 10 GB instead of 256 MiB. An edit that would exceed the cap is refused and removes nothing. The gateway no longer deletes the oldest week-old archives to make room.
 - Edits list the archive directory on the first archived edit after start, then hourly, or when an edit would reach the cap, instead of every time.
@@ -54,7 +55,7 @@ All notable changes to this project are documented in this file. The format is b
   | `The restore path changed` | `refused` | `stale_revision` |
   | `The remote path changed after deletion` on restore | `refused` | `conflict` |
   | Any call the observer answers with 409, such as `list_conflicts`, `read_conflict_versions`, `merge_conflict` or `delete_file` | `error` | `conflict` |
-  | Any call the observer answers with 413 or 422 | `error` | `refused` |
+  | Any call the observer answers with 413 or 422, except an invalid `list_conflicts` bookmark, which is `invalid_argument` | `error` | `refused` |
   | The observer or CouchDB cannot answer, including the check before a write | `error` | `unavailable` |
   | A missing vault root, archived bytes missing for an older delete receipt, or a file or symbolic link in place of a hidden gateway folder, except as in the next row | `not_found` | `error` |
   | A file or a symbolic link to a file in place of the trash folder | `conflict` | `error` |
@@ -76,6 +77,8 @@ All notable changes to this project are documented in this file. The format is b
 - `list_sections`, `read_section` and `replace_section` on a Markdown file that is not UTF-8 say to read it as base64 instead of returning a raw decoding error.
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
+- A `delete_file` retry after an interrupted request no longer fails until the file is edited when another device has saved the same bytes again, including after the gateway stopped between archiving the file and writing its receipt. The retry deletes the newer CouchDB revision only when its bytes still match the archived file, it was not saved after the earlier deletion reached CouchDB, and CouchDB still stores the revision saved directly after the one the deletion was based on. A device that changed the file and changed it back before syncing, or a database compaction, removes that revision, and the retry then fails as before. The README says how to delete the file in that case.
+- `list_conflicts` reads the CouchDB changes feed instead of an unindexed query and adds nothing to the synced database. With CouchDB on one CPU, the old query was cut off at 3.5 seconds from somewhere above 50,000 documents and took 6 to 9 seconds at 100,000 in two measurements, depending on document sizes. One call now took about 2 seconds per page at 100,000 documents, 4.1 seconds at 200,000 and 6.3 seconds at 300,000, counting deleted documents, and a page fails when it passes the observer's 7-second limit, as it did at 300,000 documents with 2,000 resolved conflicts. Calls that arrive while a listing runs share its scan. A timeout on this listing says to retry later or check single paths with `sync_status`. An invalid bookmark, including one returned before this change, is refused as `[invalid_argument] Invalid bookmark` instead of as unavailable conflict status.
 - When the vault cannot take a lock, an exclusive rename or a hard link, the start-up message also says, on Unraid, to point `VAULT_DIR` at the pool or disk path instead of `/mnt/user/...`. On Unraid 7.4.1 a user share path failed the check even with its folder on a Btrfs pool. The README and the deployment guide describe where to keep the vault on Unraid.
 
 ### Security

@@ -7,15 +7,16 @@ const first = mkdtempSync("/tmp/first-");
 const second = mkdtempSync("/tmp/second-");
 
 function cli(database, command, input) {
-    execFileSync("node", ["/app/dist/index.cjs", database, "--settings", "/data/settings.json", ...command],
-        { input, stdio: ["pipe", "ignore", "inherit"], timeout: 120000 });
+    return execFileSync("node", ["/app/dist/index.cjs", database, "--settings", "/data/settings.json", ...command],
+        { input, stdio: ["pipe", command[0] === "info" ? "pipe" : "ignore", "inherit"], timeout: 120000 });
 }
 
 cli(first, ["put", note], "# Conflict test\n\nstatus: base\n");
 cli(first, ["sync"]);
+const base = JSON.parse(cli(first, ["info", note])).revision;
 cli(second, ["sync"]);
 cli(second, ["put", note], "# Conflict test\n\nstatus: second writer\n");
 cli(first, ["put", note], "# Conflict test\n\nstatus: first writer\n");
 cli(first, ["sync"]);
 cli(second, ["sync"]);
-console.log(note);
+console.log(note + "\n" + base);

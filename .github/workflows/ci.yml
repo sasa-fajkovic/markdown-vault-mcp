@@ -54,9 +54,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check observer and provisioner syntax
+      - name: Check observer, provisioner and test script syntax
         run: |
-          for file in sync/*.cjs; do
+          for file in sync/*.cjs tests/*.cjs; do
             node --check "$file"
           done
       - name: Lint history capture script

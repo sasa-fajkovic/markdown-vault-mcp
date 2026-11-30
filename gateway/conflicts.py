@@ -14,6 +14,7 @@ from refusals import refuse
 
 TIMEOUTS = {"/delete": 20, "/delete-base": 65, "/merge": 65, "/versions": 65}
 OPERATOR_REASONS = {"couchdb_auth", "couchdb_forbidden", "couchdb_locked", "database_missing", "decrypt_failed"}
+TIMEOUT_REASONS = {"couchdb_timeout", "deadline_exceeded", "observer_timeout"}
 OBSERVER_REFUSALS = {409: "sync_changed", 413: "too_large", 422: "sync_refused"}
 
 
@@ -25,18 +26,21 @@ class ObserverConnection(http.client.HTTPConnection):
 
 
 class ObserverUnavailable(RuntimeError):
-    def __init__(self, reason):
+    def __init__(self, reason, endpoint=None):
         self.reason = reason
         self.refusal_code = "sync_needs_owner" if reason in OPERATOR_REASONS else "sync_unavailable"
         super().__init__(
             f"LiveSync conflict status unavailable: the sync setup needs the owner's attention ({reason}). "
             "Retrying will not help until the owner fixes it." if reason in OPERATOR_REASONS else
+            "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later. "
+            "If it keeps failing, the vault database may be too large to list, so check single paths with sync_status."
+            if endpoint == "/conflicts" and reason in TIMEOUT_REASONS else
             "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
 
 
 class ObserverRefused(RuntimeError):
-    def __init__(self, status, message):
-        self.refusal_code = OBSERVER_REFUSALS[status]
+    def __init__(self, status, message, endpoint=None):
+        self.refusal_code = "invalid_argument" if (endpoint, status) == ("/conflicts", 422) else OBSERVER_REFUSALS[status]
         super().__init__(message)
 
 
@@ -60,7 +64,7 @@ def request(endpoint, *, payload=None, **params):
 
         response = conn.getresponse()
         if response.status in OBSERVER_REFUSALS:
-            raise ObserverRefused(response.status, response.read(512).decode())
+            raise ObserverRefused(response.status, response.read(512).decode(), endpoint)
         if response.status == 200:
             return json.loads(response.read())
         reason = failure_reason(response)
@@ -74,7 +78,7 @@ def request(endpoint, *, payload=None, **params):
         conn.close()
     logging.getLogger("notes.observer").warning(
         "observer endpoint=%s reason=%s%s", endpoint, reason, f" error={type(error).__name__}" if error else "")
-    raise ObserverUnavailable(reason) from error
+    raise ObserverUnavailable(reason, endpoint) from error
 
 
 def status(path):
