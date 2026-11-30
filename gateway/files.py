@@ -23,6 +23,7 @@ import vaults
 from refusals import refuse
 
 LIMIT = 4 * 1024 * 1024
+MAX_PATH_BYTES = 4088
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
 EDIT_ARCHIVE_MIN_AGE = 7 * 86400
@@ -85,6 +86,8 @@ def path_parts(path):
     parts = path.split("/")
     if any(not p or p.startswith(".") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
         raise refuse("invalid_path", "Use a relative vault path with visible file and folder names")
+    if len(path.encode(errors="surrogatepass")) > MAX_PATH_BYTES:
+        raise refuse("invalid_path", f"Use a vault path of at most {MAX_PATH_BYTES} bytes in UTF-8")
     return parts
 
 

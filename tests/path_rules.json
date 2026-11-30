@@ -18,6 +18,7 @@
     "a\u0085b.md",
     "a​b.md",
     "a b.md",
+    "a\udcffb.md",
     "AGENTS.md",
     "README"
   ],
@@ -48,5 +49,12 @@
     "a\u001fb.md",
     "Projects/\u0001/x.md"
   ],
+  "rejected_repeats": [
+    ["a/", 2047, "bc"],
+    ["é", 2048, ""],
+    ["😀", 1024, ""],
+    ["x", 4097, ""]
+  ],
+  "gateway_max_path_bytes": 4088,
   "observer_max_path_bytes": 4095
 }

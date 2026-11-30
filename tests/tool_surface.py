@@ -784,6 +784,9 @@ async def check_error_codes(vault):
                           "NotFoundError", decision=None)
             await refused("invalid_path", "read_file", {"path": ".obsidian/Plan.md"},
                           "Use a relative vault path with visible file and folder names", "refused", "ValueError")
+            for tool, arguments, decision in (("read_file", {}, "allow"), ("create_file", {"content": "x"}, None)):
+                await refused("invalid_path", tool, {"path": "Codes/" + "x/" * 2038 + "Plan.md", **arguments},
+                              "Use a vault path of at most 4088 bytes in UTF-8", "refused", "ValueError", decision=decision)
             await refused("not_found", "read_file", {"path": "Codes/Missing.md"},
                           "Nothing exists at this path. Check the name with list_files or search.", "not_found",
                           "FileNotFoundError")

@@ -64,15 +64,24 @@ def owner(mode):
         raise ValueError("Set VAULT_OWNER to the existing OIDC_SUBJECT to preserve grants and operation policy")
     name = (subject or local_owner) if mode == "local" else subject
     if not name or not name.strip():
+        if mode == "local" and subject:
+            raise ValueError(f"Set OIDC_SUBJECT to the owner name, or leave it empty to use VAULT_OWNER, for {mode_name(mode)}")
         if mode == "local":
             raise ValueError(f"Set VAULT_OWNER to the owner name, which cannot be blank, for {mode_name(mode)}")
         raise ValueError(f"Set OIDC_SUBJECT to the owner's verified sub from the identity provider for {mode_name(mode)}")
     return name
 
 
+def hostname(url):
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
 def public_url():
     url = read("MCP_PUBLIC_URL").rstrip("/")
-    if not url.startswith("https://"):
+    if not url.startswith("https://") or not hostname(url):
         raise ValueError("Set MCP_PUBLIC_URL to the gateway's public HTTPS origin, such as https://notes.example.org")
     return url
 
@@ -110,18 +119,22 @@ def private_owner(origin, subjects):
     login, subject = read("MCP_OWNER_TAILSCALE_LOGIN"), read("MCP_OWNER_SUBJECT")
     if not (url or login or subject):
         return url, login, subject
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        parts = urlsplit("")
     problems = []
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None
             or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)?", parts.path) or parts.query or parts.fragment):
         problems.append("Set MCP_OWNER_URL to a distinct private HTTPS origin with at most one path segment of letters, "
                         "digits, hyphens and underscores, such as https://your-server.your-tailnet.ts.net:8445/notes-owner")
-    elif parts.hostname.rstrip(".") == (urlsplit(origin).hostname or "").rstrip("."):
+    elif parts.hostname.rstrip(".") == (hostname(origin) or "").rstrip("."):
         problems.append("Set MCP_OWNER_URL to a distinct private HTTPS origin on a hostname other than MCP_PUBLIC_URL's")
     if not login:
         problems.append("Set MCP_OWNER_TAILSCALE_LOGIN to the owner's Tailscale login name, such as you@example.org")
-    if subject not in subjects:
-        problems.append(f"Set MCP_OWNER_SUBJECT to the gateway owner from VAULT_OWNER, {' or '.join(map(repr, sorted(subjects)))}")
+    if subjects is not None and subject not in subjects:
+        source = "OIDC_SUBJECT" if read("OIDC_SUBJECT") else "VAULT_OWNER"
+        problems.append(f"Set MCP_OWNER_SUBJECT to the gateway owner from {source}, {' or '.join(map(repr, sorted(subjects)))}")
     stop(problems)
     return url, login, subject
 
@@ -137,7 +150,7 @@ def client_ip_header():
 def extra_instructions():
     text = read("MCP_EXTRA_INSTRUCTIONS").strip()
     if len(text) > MAX_INSTRUCTION_CHARS or any(unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in text):
-        raise ValueError("Set MCP_EXTRA_INSTRUCTIONS to at most 2000 characters of plain text on one line")
+        raise ValueError(f"Set MCP_EXTRA_INSTRUCTIONS to at most {MAX_INSTRUCTION_CHARS} characters of plain text on one line")
     return text
 
 
@@ -207,8 +220,8 @@ def survey():
         client = attempt(problems, oidc_client, mode)
         provider = attempt(problems, oidc_provider)
         attempt(problems, no_private_owner, mode)
-    elif mode == "local" and name and public:
-        attempt(problems, private_owner, public, [name])
+    elif mode == "local":
+        attempt(problems, private_owner, public, [name] if name else None)
     for reader in (client_ip_header, extra_instructions, rejected_folders, edit_archive_limits, oauth_free_space):
         attempt(problems, reader)
     oidc_id, oidc_secret = client or (None, None)

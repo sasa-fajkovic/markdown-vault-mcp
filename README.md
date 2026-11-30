@@ -89,7 +89,7 @@ These steps use the default gateway password. For an existing identity provider,
 
 ## Settings
 
-Set these in `.env` and run `docker compose up -d` after a change. The gateway checks all of its settings when it starts. If any value is invalid, it does not start, and `docker compose logs gateway` lists every problem, one line per setting to change, with an invalid `MCP_AUTH_MODE` first.
+Set these in `.env` and run `docker compose up -d` after a change. The gateway checks all of its settings when it starts. If any value is invalid, it does not start, and `docker compose logs gateway` lists the problems, one line each, naming the variable to change. An invalid `MCP_AUTH_MODE` comes first, and the settings that depend on the mode are checked once it is valid. `MCP_OWNER_SUBJECT` is compared with the owner, and `MCP_OWNER_URL` with `MCP_PUBLIC_URL`, once those are valid.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ Each tool needs one [policy operation](#agent-permissions). A change to an `AGEN
 | `delete` | `delete_file` |
 | `restore` | `restore_file` |
 
-Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. A path can be at most 4088 bytes in UTF-8. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
 
 By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
 
@@ -234,7 +234,7 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `approval_declined` | The owner declined this exact call. A decline lasts ten minutes from the owner's decision |
 | `invalid_argument` | An argument is missing, has the wrong type or is out of range |
 | `unknown_tool` | No tool has this name |
-| `invalid_path` | The path is not a relative vault path with visible file and folder names |
+| `invalid_path` | The path is not a relative vault path with visible file and folder names, or is longer than 4088 bytes |
 | `not_found` | Nothing exists at the path, a folder in the path is a file or a symbolic link, or no deleted file has the restore ID |
 | `not_a_file` | The path is a folder, a symbolic link or another file that is not a regular file, such as a FIFO or a device |
 | `already_exists` | A file or folder already exists at the target path |
