@@ -148,7 +148,7 @@ def check_path_rules():
         except ValueError:
             refused = True
         if refused == accepted:
-            shown = repr(path) if len(path) <= 60 else f"{path[:40]!r}... of {len(path.encode())} bytes"
+            shown = repr(path) if len(path) <= 60 else f"{path[:40]!r}... of {len(path.encode(errors='surrogatepass'))} bytes"
             problems.append(f"Path rule: gateway/files.py path_parts {'refuses' if refused else 'accepts'} {shown}, "
                             f"which tests/path_rules.json {'accepts' if accepted else 'rejects'}.")
     vault_where, vault = option("mirror", "--vault")
@@ -160,6 +160,9 @@ def check_path_rules():
            for where, value in every(pattern, "README.md")))
     same("Observer path length limit in bytes", one(r'"observer_max_path_bytes": (\d+)', "tests/path_rules.json"),
          one(r"Buffer\.byteLength\(path\) <= (\d+)", "sync/observer.cjs"))
+    same("Longest file or folder name in bytes on ext4, XFS and Btrfs", (defined("gateway/files.py", "MAX_NAME_BYTES"), files.MAX_NAME_BYTES),
+         *((where, int(value)) for pattern in (r"Each file or folder name can be at most (\d+) bytes", r"longer than the vault's filesystem allows, (\d+) bytes")
+           for where, value in every(pattern, "README.md")))
 
 
 def check_observer_socket():
@@ -301,6 +304,8 @@ def check_settings():
         same(f"Default of {name}", reference, *(copy for copy in copies if copy is not reference))
     same("Longest MCP_EXTRA_INSTRUCTIONS in characters", (defined("gateway/config.py", "MAX_INSTRUCTION_CHARS"), config.MAX_INSTRUCTION_CHARS),
          *((where, int(value)) for where, value in every(r"\| `MCP_EXTRA_INSTRUCTIONS` \| Empty \| Up to (\d+) characters", "README.md")))
+    same("Smallest MCP_READ_MAX_CHARS above 0 in characters", (defined("gateway/config.py", "READ_MIN_CHARS"), config.READ_MIN_CHARS),
+         *((where, int(value)) for where, value in every(r"\| `MCP_READ_MAX_CHARS` \| `\d+` \| .*at least `(\d+)`", "README.md")))
 
 
 compose = json.load(sys.stdin)

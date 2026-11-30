@@ -1047,6 +1047,10 @@ async def check_error_codes(vault):
             trash_receipt(vault, "b" * 32, "Codes/Unavailable.md", ".base", ".confirmed")
             await refused("restore_unavailable", "restore_file", {"restore_id": "b" * 32},
                           "Archived bytes are unavailable. Check vault history or a backup.", "refused", "ValueError")
+            trash_receipt(vault, "9" * 32, "Codes/" + "x/" * 2038 + "Plan.md", "", ".base", ".confirmed")
+            await refused("invalid_path", "restore_file", {"restore_id": "9" * 32},
+                          "The original path of this deleted file is longer than 4088 bytes in UTF-8, too long to restore",
+                          "refused", "ValueError")
             trash_receipt(vault, "d" * 32, "Codes/Plan.md", "", ".base", ".confirmed")
             await refused("already_exists", "restore_file", {"restore_id": "d" * 32}, files.EXISTS, "conflict",
                           "FileExistsError")
@@ -1213,7 +1217,7 @@ async def check_internal_faults(vault):
                 await fault("restore_file", {"restore_id": "f" * 32}, irregular, "ValueError")
                 with drifting("/" + "f" * 32 + ".json", grew_during_read):
                     await fault("restore_file", {"restore_id": "f" * 32}, "File exceeds 4 MiB", "ValueError")
-            for ticket, target in (("1" * 32, "../x.md"), ("2" * 32, 5)):
+            for ticket, target in (("1" * 32, "../x.md"), ("2" * 32, 5), ("3" * 32, "../" + "x/" * 2045 + "y.md")):
                 trash_receipt(vault, ticket, target)
                 await fault("restore_file", {"restore_id": ticket}, "Expected a vault path in the trash receipt",
                             "ValueError")

@@ -22,6 +22,7 @@ from refusals import refuse
 
 LIMIT = 4 * 1024 * 1024
 MAX_PATH_BYTES = 4088
+MAX_NAME_BYTES = 255
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
 EDIT_ARCHIVE_MIN_AGE = 7 * 86400
@@ -48,7 +49,7 @@ AGENT_PATH_REFUSALS = (
     (IsADirectoryError, "not_a_file", "This path is a folder, not a file."),
 )
 SYMBOLIC_LINK = "This path is a symbolic link, which the gateway does not follow."
-NAME_TOO_LONG = "Use file and folder names of at most 255 bytes in UTF-8"
+NAME_TOO_LONG = f"Use file and folder names of at most {MAX_NAME_BYTES} bytes in UTF-8"
 IRREGULAR = "Expected a regular file of at most 4 MiB"
 TOO_LARGE = "File exceeds 4 MiB"
 UNKNOWN_RESTORE = "No deleted file has this restore ID."
@@ -368,6 +369,9 @@ def read_bytes(fd, name):
 
 def receipt_path(fd, name):
     path = json.loads(read_bytes(fd, name))
+    if isinstance(path, str) and not addressable(path) and all(map(addressable, path.split("/"))):
+        raise refuse("invalid_path", f"The original path of this deleted file is longer than {MAX_PATH_BYTES} bytes in "
+                     "UTF-8, too long to restore")
     if not isinstance(path, str) or not addressable(path):
         raise ValueError("Expected a vault path in the trash receipt")
     return path

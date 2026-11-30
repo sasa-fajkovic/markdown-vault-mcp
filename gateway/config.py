@@ -5,6 +5,8 @@ import unicodedata
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from pydantic import AnyHttpUrl
+
 AUTH_MODES = ("local", "oidc", "migration")
 OIDC_PROVIDERS = ("discovery", "nextcloud")
 OIDC_CLIENT = ("OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET")
@@ -62,7 +64,7 @@ def mode_name(mode):
 
 def owner(mode):
     subject, local_owner = read("OIDC_SUBJECT"), read("VAULT_OWNER")
-    if mode in {"migration", "local"} and subject and local_owner and subject != local_owner:
+    if mode in {"migration", "local"} and subject.strip() and local_owner and subject != local_owner:
         raise ValueError("Set VAULT_OWNER to the existing OIDC_SUBJECT to preserve grants and operation policy")
     name = (subject or local_owner) if mode == "local" else subject
     if not name or not name.strip():
@@ -81,9 +83,17 @@ def hostname(url):
         return None
 
 
+def http_url(url):
+    try:
+        AnyHttpUrl(url)
+    except ValueError:
+        return False
+    return True
+
+
 def public_url():
     url = read("MCP_PUBLIC_URL").rstrip("/")
-    if not url.startswith("https://") or not hostname(url):
+    if not url.startswith("https://") or not hostname(url) or not http_url(url):
         raise ValueError("Set MCP_PUBLIC_URL to the gateway's public HTTPS origin, such as https://notes.example.org")
     return url
 
