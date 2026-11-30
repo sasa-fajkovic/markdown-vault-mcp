@@ -61,6 +61,8 @@ os.environ.update(MCP_AUTH_MODE="local", FASTMCP_HOME=str(directory), MCP_PUBLIC
 import policy
 import server
 from local_auth import SCHEMA, LocalAuth
+from mcp.server.auth.provider import TokenError
+from owner_portal import OwnerPortal, digest
 from oauth_limits import (
     FREE_SHARED_SIGN_IN_FAILURES, FREE_SIGN_IN_FAILURES, MAX_SIGN_IN_FAILURES, OAuthLimits, ROUTES, SignInBackoff,
 )
@@ -913,6 +915,37 @@ async def test_owner_origin():
     assert (await owner_browser.get("mcp")).status_code == 404
 
 
+def test_private_subject():
+    if not auth.owner_origin:
+        pytest.skip("Runs only when MCP_OWNER_URL is set")
+    second = "second-owner"
+    with tempfile.TemporaryDirectory() as home:
+        shared = LocalAuth(origin, home, [owner, second], auth.callbacks, auth.claim_key)
+        assert shared.private_subject == owner
+        with patch("getpass.getpass", return_value=password):
+            for subject in (owner, second):
+                shared.manage(Namespace(action="set-password", owner=subject))
+        portal = OwnerPortal(shared)
+        sessions = {subject: secrets.token_urlsafe(32) for subject in (owner, second)}
+        with shared.db() as db:
+            for subject, token in sessions.items():
+                db.execute("INSERT INTO owner_sessions VALUES (?,?,?)", (digest(token), subject, int(time.time()) + 600))
+            assert shared.verify_owner(db, owner, password)
+            assert not shared.verify_owner(db, second, password)
+            assert portal.session_owner(db, sessions[owner]) == owner
+            assert portal.session_owner(db, sessions[second]) is None
+
+
+def pending_requests():
+    with auth.db(write=False) as db:
+        return db.execute("SELECT count(*) FROM pending").fetchone()[0]
+
+
+def grant_count():
+    with auth.db(write=False) as db:
+        return db.execute("SELECT count(*) FROM grants").fetchone()[0]
+
+
 def test_schema_adoption():
     check_schema_adoption()
 
@@ -987,6 +1020,58 @@ class TestServing:
     async def test_denial(self):
         client = flow.client
         await connect(client, first_uri, action="deny")
+
+    async def test_pkce_required(self):
+        waiting = pending_requests()
+        rejected = await browser.get("/authorize", params={
+            "client_id": flow.client, "redirect_uri": first_uri, "response_type": "code", "scope": "openid offline_access",
+            "resource": auth.resource, "state": "pkce", "code_challenge": "", "code_challenge_method": "S256"})
+        location = urlsplit(rejected.headers.get("location", ""))
+        error = parse_qs(location.query)
+        assert rejected.is_redirect and location._replace(query="").geturl() == first_uri, rejected.text
+        assert error["error"] == ["invalid_request"] and error["state"] == ["pkce"]
+        assert pending_requests() == waiting
+
+    async def test_consent_browser(self):
+        login, form = await open_sign_in(flow.client, first_uri)
+        async with stranger() as other:
+            refused = await other.get(login)
+        assert refused.status_code == 403 and refused.text == "Open the original browser session."
+        signed = {**form, "password": password}
+        for csrf in (None, "", form["csrf"] + "x"):
+            fields = {name: value for name, value in signed.items() if name != "csrf"}
+            if csrf is not None:
+                fields["csrf"] = csrf
+            response = await owner_browser.post(login, data=fields)
+            assert response.status_code == 403 and response.text == "Browser verification failed.", csrf
+        assert (await owner_browser.post(login, data=signed)).status_code == 303
+
+    async def test_connection_label(self):
+        login, form = await open_sign_in(flow.client, first_uri)
+        grants = grant_count()
+        for label in ("Work\x00laptop", "Work\nlaptop", "\N{RIGHT-TO-LEFT OVERRIDE}Work", "x" * 81):
+            response = await owner_browser.post(login, data={**form, "password": password, "label": label})
+            assert response.status_code == 400, ascii(label)
+            assert response.text == "Use up to 80 printable characters for the label."
+        assert grant_count() == grants
+        response = await owner_browser.post(login, data={**form, "password": password, "label": "  Work laptop  "})
+        assert response.status_code == 303, response.text
+        code = parse_qs(urlsplit(response.headers["location"]).query)["code"][0]
+        with auth.db(write=False) as db:
+            grant = auth.lookup(db, code, "code")["id"]
+            assert db.execute("SELECT label FROM grant_activity WHERE grant_id=?", (grant,)).fetchone()[0] == "Work laptop"
+
+    async def test_code_exchange(self):
+        client, other = await auth.get_client(flow.client), await auth.get_client(flow.other)
+        data = await connect(client.client_id, first_uri, exchange=False)
+        code = await auth.load_authorization_code(client, data["code"])
+        with pytest.raises(TokenError):
+            await auth.exchange_authorization_code(other, code)
+        pair = (await auth.exchange_authorization_code(client, code)).model_dump()
+        await tools(pair, 200)
+        with pytest.raises(TokenError):
+            await auth.exchange_authorization_code(client, code)
+        await tools(pair, 401)
 
     async def test_three_grants(self):
         client, other = flow.client, flow.other
