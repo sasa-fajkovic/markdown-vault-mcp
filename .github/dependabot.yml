@@ -1,7 +1,9 @@
 version: 2
 updates:
   - package-ecosystem: pip
-    directory: /gateway
+    directories:
+      - /gateway
+      - /tests/gateway
     schedule:
       interval: weekly
     groups:
@@ -11,6 +13,11 @@ updates:
           - fastmcp-slim
           - mcp
           - mcp-types
+      test-runner:
+        patterns:
+          - iniconfig
+          - pluggy
+          - pytest
   - package-ecosystem: docker
     directory: /gateway
     schedule:

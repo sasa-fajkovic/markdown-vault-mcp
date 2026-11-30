@@ -34,7 +34,7 @@ Keep that share on a single pool or disk, with no mover between the pool and the
 
 ## Update dependencies
 
-Dependabot checks the gateway Python requirements, digest refreshes of the gateway base image, the CouchDB image in the root Compose file and the GitHub Actions used by CI. Keep image tags and digests together.
+Dependabot checks the gateway Python requirements, the test runner pins in `tests/gateway/requirements.txt`, digest refreshes of the gateway base image, the CouchDB image in the root Compose file and the GitHub Actions used by CI. Keep image tags and digests together.
 
 Two upgrades are manual, and Dependabot does not propose them. For a Python minor or major version, change the base image in `gateway/Dockerfile` and refresh the lock below in the same pull request, replacing 3.15 with the new version in the instructions and the `--python` flag. For LiveSync CLI, change the `x-sync` image in `compose.yaml` and the bundle SHA-256 in `sync/observer.cjs` and `sync/provision.cjs` together. Review the observer's and provisioner's private API calls against the new CLI, then rerun the disposable smoke check before upgrading. CI fails when the bundle in the pinned image does not match both hashes.
 
@@ -51,24 +51,33 @@ uv pip compile --python 3.15 --only-binary :all: --generate-hashes --no-header -
 
 Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, and rerun the gateway merge checks and disposable smoke check.
 
+`tests/gateway/requirements.txt` pins pytest, pluggy and iniconfig with wheel hashes for the test image. pytest's other dependencies, packaging and Pygments, come from the gateway lock, and the test image build fails when the installed packages do not fit together.
+
 ### Gateway merge checks
 
-Run these tests on Linux from the repository root before merging gateway changes or dependency updates. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin.
+Run these tests on Linux from the repository root before merging gateway changes or dependency updates. They run with pytest in a test image built on the gateway image, so the gateway image itself does not contain pytest. The five suites run in separate containers because each imports the gateway with different settings. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The second to last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin. The last run tests the policy command's `pending`, `approve` and `decline`, the section parser, and how delete, restore and log entries resume after a crash.
 
 ```sh
 (
   set -e
-  gateway_image=$(docker build -q gateway)
+  gateway_image=markdown-vault-gateway:check
+  docker build --quiet --tag "$gateway_image" gateway
+  test_image=$(docker build --quiet --build-arg GATEWAY_IMAGE="$gateway_image" tests/gateway)
   for test in local_oauth oauth_ingress write_safety tool_surface settings; do
-    docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
-      -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
+    docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+      -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$test_image" python -m pytest "/tests/test_$test.py"
   done
-  docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+  docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
     -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
     -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
-    "$gateway_image" python - < tests/local_oauth.py
+    "$test_image" python -m pytest /tests/test_local_oauth.py
+  docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+    -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$test_image" python -m pytest \
+    /tests/test_policy_cli.py /tests/test_sections.py /tests/test_recovery.py
 )
 ```
+
+Each check is a named pytest test, so a failure names the check that failed. Checks that share a vault or a running gateway run in order, and once one of them fails, the rest of that chain are reported as skipped with the name of the test that failed. Run pytest elsewhere than Linux and it skips every gateway test with a reason instead of running it.
 
 The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file, runs the path rule cases in `tests/path_rules.json` against both the observer and the gateway, checks that values repeated across files agree using `tests/shared_values.py`, and compares the LiveSync bundle with the pinned hash.
 
