@@ -17,6 +17,8 @@ import pytest
 from httpx2 import ASGITransport, AsyncClient
 from starlette.responses import PlainTextResponse
 
+pytestmark = pytest.mark.own_process
+
 
 class AuditLines(logging.Handler):
     def __init__(self):

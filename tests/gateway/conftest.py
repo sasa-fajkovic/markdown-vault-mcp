@@ -1,14 +1,12 @@
 """Pytest hooks for the gateway tests: a Linux guard, a guard for suites that need their own process, coroutine tests and chains of tests that share state."""
 import asyncio
 import inspect
-import re
 import sys
 
 import pytest
 
 LINUX_ONLY = ("The gateway needs Linux and its pinned dependencies, so run these tests in the gateway test "
               "image as docs/deployment.md describes")
-IMPORTS_GATEWAY = re.compile(r'^\s*import server$|import_module\("server"\)', re.M)
 FAILED = pytest.StashKey[set]()
 
 
@@ -24,13 +22,18 @@ def pytest_pycollect_makemodule(module_path, parent):
     return None
 
 
-def pytest_collection_modifyitems(items):
-    paths = {item.path for item in items}
-    gateway = sorted(path.name for path in paths if IMPORTS_GATEWAY.search(path.read_text()))
-    if gateway and len(paths) > 1:
-        pytest.exit("Run each suite that imports the gateway alone in its own pytest process, as docs/deployment.md "
-                    f"describes; this run collected {', '.join(gateway)} with other test files",
-                    pytest.ExitCode.USAGE_ERROR)
+def own_process(items):
+    return sorted({item.path.name for item in items if item.get_closest_marker("own_process")})
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_collection_modifyitems(config, items):
+    collected = own_process(items)
+    result = yield
+    if len(collected) > 1 and own_process(items) and not config.option.collectonly:
+        pytest.exit("Run each suite marked own_process in a pytest process of its own, as docs/deployment.md "
+                    f"describes; this run imports {', '.join(collected)} together", pytest.ExitCode.USAGE_ERROR)
+    return result
 
 
 @pytest.fixture(scope="module")

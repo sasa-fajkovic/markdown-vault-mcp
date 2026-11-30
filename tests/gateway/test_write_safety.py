@@ -25,6 +25,8 @@ import pytest
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 
+pytestmark = pytest.mark.own_process
+
 ISSUER = "https://oidc.example.test"
 os.environ.update(OIDC_ID="fixture", OIDC_SECRET="fixture", OIDC_SUBJECT="fixture",
                   MCP_PUBLIC_URL="https://gateway.example.test", OIDC_ISSUER=ISSUER)

@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
+pytestmark = pytest.mark.own_process
+
 os.environ.update(VAULT_OWNER="owner", MCP_PUBLIC_URL="https://notes.example.test")
 
 import policy

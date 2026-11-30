@@ -25,6 +25,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import pytest
 from httpx2 import ASGITransport, AsyncClient
 
+pytestmark = pytest.mark.own_process
+
 UNVERSIONED_SCHEMA = """
     CREATE TABLE clients(id TEXT PRIMARY KEY, record TEXT NOT NULL, expires INTEGER);
     CREATE TABLE owners(id TEXT PRIMARY KEY, salt BLOB, verifier BLOB);
