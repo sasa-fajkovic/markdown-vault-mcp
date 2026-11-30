@@ -71,8 +71,10 @@ jobs:
           for file in sync/*.cjs tests/*.cjs; do
             node --check "$file"
           done
-      - name: Lint history capture script
-        run: shellcheck history/capture.sh
+      - name: Lint shell scripts
+        run: shellcheck history/capture.sh tests/*.sh
+      - name: Test the history capture script
+        run: tests/history_capture.sh
       - name: Compile gateway and tests with the gateway's Python
         run: |
           python_image=$(awk '$1 == "FROM" {print $2; exit}' gateway/Dockerfile)
@@ -139,9 +141,78 @@ jobs:
           done
           exit "$status"
 
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: compose.yaml:tests/no_host_ports.yaml
+      COUCHDB_USER: ci-admin
+      MCP_PUBLIC_URL: https://notes.example.test
+      DEVICE_URL: https://sync.example.test
+      MCP_AUTH_MODE: local
+      VAULT_OWNER: owner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate a throwaway CouchDB password and vault folders
+        run: |
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          {
+            echo "COUCHDB_PASSWORD=$password"
+            echo "VAULT_DIR=$RUNNER_TEMP/vault"
+            echo "PAIRING_DIR=$RUNNER_TEMP/pairing"
+          } >> "$GITHUB_ENV"
+          install -d -m 0700 "$RUNNER_TEMP/pairing"
+          sudo install -d -m 0700 -o 16842 -g 16842 "$RUNNER_TEMP/vault"
+      - name: Pull and build the images
+        run: |
+          docker compose --profile setup pull --quiet --ignore-buildable
+          docker compose --profile setup build --quiet
+      - name: Test the provisioner against a throwaway CouchDB
+        run: tests/provision.sh
+      - name: Provision the vault
+        run: docker compose --profile setup run --rm provision
+      - name: Mask the generated pairing secrets
+        if: always()
+        shell: bash
+        run: |
+          if sudo test -f "$PAIRING_DIR/keys.json"; then
+            sudo jq -r '.idKey, .passphrase, .ownership, (.people[] | .password, .wrap)' "$PAIRING_DIR/keys.json" |
+              while IFS= read -r value; do echo "::add-mask::$value"; done
+          fi
+      - name: Start the stack
+        run: docker compose up -d --wait --wait-timeout 120
+      - name: Smoke test
+        run: docker compose exec -T gateway python - < tests/smoke.py
+      - name: Conflict merge
+        run: |
+          conflict=$(docker compose run --rm --no-deps -T -v /tmp -v "$PWD/tests/conflict_writers.cjs:/conflict.cjs:ro" \
+            --entrypoint node observer /conflict.cjs)
+          docker compose exec -T gateway python - "$conflict" < tests/conflict_merge.py
+      - name: Delete retry after a device changed the note and changed it back
+        run: |
+          retry=$(docker compose exec -T gateway python - start < tests/delete_retry.py)
+          docker compose run --rm --no-deps -T -v /tmp -v "$PWD/tests/delete_retry.cjs:/retry.cjs:ro" \
+            --entrypoint node observer /retry.cjs "$retry"
+          docker compose exec -T gateway python - finish "$retry" < tests/delete_retry.py
+      - name: Conflict listing past 10,000 changes rows
+        run: tests/conflict_listing.sh
+      - name: Show the services and their logs
+        if: failure() || cancelled()
+        timeout-minutes: 2
+        run: |
+          docker compose --profile setup ps --all
+          for service in $(docker compose --profile setup config --services); do
+            echo "::group::$service"
+            docker compose --profile setup logs --no-color --timestamps --tail 300 "$service"
+            echo "::endgroup::"
+          done
+
   ci:
     if: always()
-    needs: [gateway, static, livesync-bundle]
+    needs: [gateway, static, livesync-bundle, stack]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

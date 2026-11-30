@@ -1,0 +1,6 @@
+services:
+  provision:
+    volumes:
+      - pairing:/pairing
+volumes:
+  pairing:
