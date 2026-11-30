@@ -47,6 +47,8 @@ jobs:
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_settings.py
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e VAULT_OWNER=owner -e MCP_PUBLIC_URL=https://notes.example.test "$TEST_IMAGE" python -m pytest /tests/test_metrics.py
       - name: local_oauth with private owner approval
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \

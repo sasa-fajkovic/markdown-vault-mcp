@@ -20,6 +20,7 @@ import config
 import conflicts
 import files
 import log_entries
+import metrics
 import paging
 from local_auth import LocalAuth
 from private_owner import start_owner_server
@@ -188,6 +189,7 @@ def tool(**options):
                     raise
                 raise CodedToolError(code, str(error)) from error
         mcp.tool(**options)(coded)
+        metrics.tool_names.add(function.__name__)
         return function
     return register
 
@@ -348,9 +350,13 @@ def report_unrecorded(message, failure):
 
 
 def write_audit(message, call, started, result=None, error=None):
+    elapsed = time.perf_counter() - started
+    if metrics.active is not None:
+        with suppress(Exception):
+            code = error_code(error) if isinstance(error, Exception) else None
+            metrics.active.record(message.name, audit_outcome(error, code), elapsed)
     try:
-        tool_audit.info(event_line("tool_call", audit_fields(message, call, time.perf_counter() - started, result,
-                                                             error)))
+        tool_audit.info(event_line("tool_call", audit_fields(message, call, elapsed, result, error)))
     except Exception as failure:
         with suppress(Exception):
             report_unrecorded(message, failure)
@@ -789,6 +795,7 @@ def restore_file(restore_id: str) -> dict:
 
 if __name__ == "__main__":
     files.check_write_support()
+    metrics.start()
     if isinstance(auth, LocalAuth) and auth.owner_origin:
         start_owner_server(auth, oauth_middleware())
     mcp.run(transport="http", host="0.0.0.0", port=8080,
