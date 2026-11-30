@@ -214,11 +214,11 @@ def delete_note(note, text=None):
         try:
             current = server.read_file(note)
         except FileNotFoundError:
-            return
+            return False
         if (text is None or current["content"] == text) and current["sync_status"]["state"] != "conflict":
             try:
                 server.delete_file(note, current["revision"])
-                return
+                return True
             except ValueError as error:
                 if getattr(error, "refusal_code", None) not in ("sync_pending", "stale_revision"):
                     raise
@@ -231,9 +231,9 @@ def remove_note(note):
         versions = server.read_conflict_versions(note)
         text = versions["items"][0]["content"]
         server.merge_conflict(note, versions["revisions"], text)
-        delete_note(note, text)
+        removed = delete_note(note, text)
     else:
-        delete_note(note)
+        removed = delete_note(note)
     status = server.sync_status(note)
     check(not status.get("remote_document") or status.get("remote_deleted"),
           f"{note} is in CouchDB but the mirror has not written it yet")
@@ -242,7 +242,7 @@ def remove_note(note):
             os.rmdir(note.split("/")[1], dir_fd=examples)
     except FileNotFoundError:
         pass
-    print(f"Removed {note} and its folder.")
+    print(f"Removed {note} and its folder." if removed else f"Found no {note} to remove.")
 
 
 def clean(seed, note):
