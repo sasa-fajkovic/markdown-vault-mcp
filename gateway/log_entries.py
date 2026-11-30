@@ -111,7 +111,7 @@ def create(folder, event, content, guard, claim):
                 claim(path, state)
             with files.parent(path, create=True) as (parent, name):
                 if existing:
-                    if files.read_bytes(parent, name) != data:
+                    if files.snapshot(parent, name, agent=True)[0] != data:
                         raise refuse("entry_id_in_use", IN_USE)
                 else:
                     try:
@@ -143,7 +143,7 @@ def create(folder, event, content, guard, claim):
                 try:
                     files.move_exclusive(fd, pending, parent, name)
                 except FileExistsError:
-                    if files.read_bytes(parent, name) != data:
+                    if files.snapshot(parent, name, agent=True)[0] != data:
                         raise refuse("entry_id_in_use", IN_USE)
                     os.unlink(pending, dir_fd=fd)
                 os.fsync(parent)

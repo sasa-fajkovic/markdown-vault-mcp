@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import errno
+import hashlib
 import hmac
 import importlib.util
 import io
@@ -654,6 +655,36 @@ async def failed(send, logs, audit, tool, arguments, detail, error):
     assert shown not in line, line
 
 
+@contextmanager
+def drifting(suffix, change):
+    real = os.fstat
+    calls = []
+
+    def fstat(descriptor):
+        info = real(descriptor)
+        if not os.readlink(f"/proc/self/fd/{descriptor}").endswith(suffix):
+            return info
+        calls.append(descriptor)
+        return change(info, len(calls))
+
+    with patch.object(files.os, "fstat", side_effect=fstat):
+        yield
+    assert calls, suffix
+
+
+def moved_during_read(info, call):
+    return info if call == 1 else SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                                                  st_mtime_ns=info.st_mtime_ns + 1)
+
+
+def grew_during_read(info, call):
+    return SimpleNamespace(st_mode=info.st_mode, st_size=1, st_mtime_ns=info.st_mtime_ns) if call == 1 else info
+
+
+def descriptors():
+    return len(os.listdir("/proc/self/fd"))
+
+
 def raised(call, *args, **kwargs):
     try:
         call(*args, **kwargs)
@@ -764,16 +795,30 @@ async def check_error_codes(vault):
                           "NotADirectoryError")
             await refused("not_found", "create_file", {"path": "Codes/FolderLink/z.md", "content": "x"}, linked,
                           "not_found", "NotADirectoryError")
+            for instructions in ("Codes/Plan.md/x.md", "Codes/FolderLink/x.md"):
+                await refused("not_found", "get_folder_instructions", {"path": instructions}, linked, "not_found",
+                              "NotADirectoryError")
             await refused("not_found", "restore_file", {"restore_id": "0" * 32}, "No deleted file has this restore ID.",
                           "not_found", "FileNotFoundError")
             await refused("not_a_file", "read_file", {"path": "Codes/Folder"}, "This path is a folder, not a file.",
                           "refused", "IsADirectoryError")
+            opened_before = descriptors()
+            for _ in range(50):
+                assert (await send("read_file", {"path": "Codes/Folder"}))["isError"]
+            assert descriptors() == opened_before, (opened_before, descriptors())
             await refused("not_a_file", "read_file", {"path": "Codes/Link.md"}, "This path is a symbolic link, which "
                           "the gateway does not follow.", "refused", "OSError")
             await refused("not_a_file", "read_file", {"path": "Codes/Pipe.md"}, "This path is not a regular file.",
                           "refused", "ValueError")
             await refused("already_exists", "create_file", {**plan, "content": "x"},
                           "A file or folder already exists at the target path.", "conflict", "FileExistsError")
+            (codes / "Mover.md").write_text("mover\n")
+            mover = {"path": "Codes/Mover.md",
+                     "revision": (await send("read_file", {"path": "Codes/Mover.md"}))["structuredContent"]["revision"]}
+            for occupied in ("Codes/Plan.md", "Codes/Folder", "Codes/Link.md", "Codes/Pipe.md"):
+                await refused("already_exists", "move_file", {**mover, "destination": occupied}, files.EXISTS,
+                              "conflict", "FileExistsError")
+            assert (codes / "Mover.md").read_text() == "mover\n" and (codes / "Folder/inner.md").exists()
             await refused("rejected_folder", "create_file", {"path": "Codes/Inbox/Note.md", "content": "x"},
                           "Use a descriptive project or topic folder instead of a generic Inbox folder.", "refused",
                           "ValueError")
@@ -810,12 +855,56 @@ async def check_error_codes(vault):
             assert not (await send("create_log_entry", entry))["isError"]
             await refused("entry_id_in_use", "create_log_entry", {**entry, "content": "# Other\n"},
                           "This log entry ID is already in use with different content.", "refused", "ValueError")
+            log = codes / "Log"
+            events = [str(uuid.uuid4()) for _ in range(6)]
+            (log / f"{events[0]}.md").mkdir()
+            os.symlink("../Plan.md", log / f"Linked - {events[1]}.md")
+            os.mkfifo(log / f"{events[2]}.md")
+            (log / f"{events[3]}.md").write_text("x" * 9)
+            (log / f"{events[4]}.md").write_text("# E\n")
+            for event, code, sentence, error in (
+                    (events[0], "not_a_file", "This path is a folder, not a file.", "IsADirectoryError"),
+                    (events[1], "not_a_file", files.SYMBOLIC_LINK, "OSError"),
+                    (events[2], "not_a_file", "This path is not a regular file.", "ValueError")):
+                await refused(code, "create_log_entry", {"folder": "Codes/Log", "entry_id": event, "content": "# E\n"},
+                              sentence, "refused", error)
+            with patch.object(files, "LIMIT", 8):
+                await refused("too_large", "create_log_entry", {"folder": "Codes/Log", "entry_id": events[3],
+                                                                "content": "# E\n"},
+                              "File exceeds 4 MiB", "refused", "ValueError")
+            with drifting(f"/{events[4]}.md", moved_during_read):
+                await refused("stale_revision", "create_log_entry", {"folder": "Codes/Log", "entry_id": events[4],
+                                                                     "content": "# E\n"},
+                              "The file changed. Read the latest revision first.", "stale_revision", "FileChanged")
+            staged = {"folder": "Codes/Log", "entry_id": events[5], "content": "# Staged\n"}
+            recorded = vault / (await send("create_log_entry", staged))["structuredContent"]["path"]
+            recorded.unlink()
+            recorded.mkdir()
+            store = vault / server.log_entries.STORE
+            (store / (server.log_entries.key_for("Codes/Log", events[5]) + ".pending")).write_bytes(b"# Staged\n")
+            await refused("not_a_file", "create_log_entry", staged, "This path is a folder, not a file.", "refused",
+                          "IsADirectoryError")
             trash_receipt(vault, "a" * 32, "Codes/Unconfirmed.md", "", ".base")
             await refused("delete_unconfirmed", "restore_file", {"restore_id": "a" * 32},
                           "Deletion has not been confirmed. Retry the original delete first.", "refused", "ValueError")
             trash_receipt(vault, "b" * 32, "Codes/Unavailable.md", ".base", ".confirmed")
             await refused("restore_unavailable", "restore_file", {"restore_id": "b" * 32},
                           "Archived bytes are unavailable. Check vault history or a backup.", "refused", "ValueError")
+            trash_receipt(vault, "d" * 32, "Codes/Plan.md", "", ".base", ".confirmed")
+            await refused("already_exists", "restore_file", {"restore_id": "d" * 32}, files.EXISTS, "conflict",
+                          "FileExistsError")
+            trash_receipt(vault, "e" * 32, "Codes/Late.md", "")
+            touched = os.utime
+
+            def late(*args, **kwargs):
+                (codes / "Late.md").write_text("late\n")
+                return touched(*args, **kwargs)
+
+            with patch.object(files.os, "utime", side_effect=late):
+                await refused("already_exists", "restore_file", {"restore_id": "e" * 32}, files.EXISTS, "conflict",
+                              "FileExistsError")
+            assert (codes / "Late.md").read_text() == "late\n"
+            assert (vault / ".brain-mcp-trash" / ("e" * 32)).read_bytes() == b"fixture"
             with patch.object(files, "BYTES_PER_GB", 1), patch.dict(os.environ, MCP_EDIT_ARCHIVE_MAX_GB="1"):
                 files.edit_archive_ledger.update(scope=None)
                 await refused("archive_full", "edit_file", edit, "Edit recovery storage is full. Archiving this edit "
@@ -851,6 +940,7 @@ async def check_error_codes(vault):
                           "a rename or deletion that has not finished syncing. Retry shortly.", "refused", "ValueError")
             FakeObserver.replies = {}
 
+            assert os.geteuid(), "Run this check as the unprivileged gateway user"
             locked = codes / "Locked.md"
             locked.write_text("locked\n")
             locked.chmod(0)
@@ -935,6 +1025,30 @@ async def check_internal_faults(vault):
             legacy = hmac.digest(secret, b"Notes/Plan.md\x00" + revision.encode(), "sha256").hex()[:32]
             (trash / (legacy + ".json")).write_text(json.dumps("Notes/Plan.md"))
             await fault("delete_file", remove, f"[Errno 2] No such file or directory: '{legacy}'", "FileNotFoundError")
+            with drifting("/.receipt-key", moved_during_read):
+                await fault("delete_file", remove, "The record changed while it was read", "ValueError")
+            irregular = "Expected a regular file of at most 4 MiB"
+            os.mkfifo(trash / ("e" * 32 + ".json"))
+            await fault("restore_file", {"restore_id": "e" * 32}, irregular, "ValueError")
+            trash_receipt(vault, "f" * 32, "Notes/Plan.md")
+            with patch.object(files, "LIMIT", 8):
+                await fault("restore_file", {"restore_id": "f" * 32}, irregular, "ValueError")
+                with drifting("/" + "f" * 32 + ".json", grew_during_read):
+                    await fault("restore_file", {"restore_id": "f" * 32}, "File exceeds 4 MiB", "ValueError")
+            for ticket, target in (("1" * 32, "../x.md"), ("2" * 32, 5)):
+                trash_receipt(vault, ticket, target)
+                await fault("restore_file", {"restore_id": ticket}, "Expected a vault path in the trash receipt",
+                            "ValueError")
+            store = vault / server.log_entries.STORE
+            store.mkdir(mode=0o700)
+            (store / "imported").write_bytes(b"1")
+            entry = "# Entry\n"
+            for target in (5, "../x.md"):
+                event = str(uuid.uuid4())
+                (store / server.log_entries.key_for("Notes/Log", event)).write_text(json.dumps(
+                    {"path": target, "sha256": hashlib.sha256(entry.encode()).hexdigest()}))
+                await fault("create_log_entry", {"folder": "Notes/Log", "entry_id": event, "content": entry},
+                            "Expected a vault path in the log entry record", "ValueError")
             missing = vault.parent / "missing"
             absent = raised(os.open, missing, files.DIRECTORY)
             with patch.object(vaults, "root", return_value=missing):

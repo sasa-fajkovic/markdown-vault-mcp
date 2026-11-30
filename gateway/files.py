@@ -312,7 +312,7 @@ def revision(info, data):
 
 def snapshot(fd, name, agent=False):
     with agent_path(agent):
-        stream = os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb")
+        stream = reader(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd))
     with stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
@@ -328,6 +328,14 @@ def snapshot(fd, name, agent=False):
         if (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
             raise FileChanged() if agent else ValueError("The record changed while it was read")
         return data, revision(after, data)
+
+
+def reader(descriptor):
+    try:
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def read_bytes(fd, name):
