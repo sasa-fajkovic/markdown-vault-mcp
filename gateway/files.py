@@ -1,4 +1,5 @@
 import base64
+import binascii
 import ctypes
 import errno
 import fcntl
@@ -18,6 +19,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import vaults
+from refusals import refuse
+
 LIMIT = 4 * 1024 * 1024
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
@@ -38,11 +41,39 @@ WRITE_PROBE_STEPS = {
 }
 UNSUPPORTED_ERRORS = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK,
                       errno.ENOLCK}
+EXISTS = "A file or folder already exists at the target path."
+AGENT_PATH_REFUSALS = (
+    (FileNotFoundError, "not_found", "Nothing exists at this path. Check the name with list_files or search."),
+    (NotADirectoryError, "not_found", "A folder in this path is a file or a symbolic link."),
+    (FileExistsError, "already_exists", EXISTS),
+    (IsADirectoryError, "not_a_file", "This path is a folder, not a file."),
+)
+SYMBOLIC_LINK = "This path is a symbolic link, which the gateway does not follow."
+IRREGULAR = "Expected a regular file of at most 4 MiB"
+TOO_LARGE = "File exceeds 4 MiB"
+UNKNOWN_RESTORE = "No deleted file has this restore ID."
 
 
 class FileChanged(ValueError):
+    refusal_code = "stale_revision"
+
     def __init__(self):
         super().__init__("The file changed. Read the latest revision first.")
+
+
+@contextmanager
+def agent_path(active=True):
+    try:
+        yield
+    except OSError as error:
+        if not active or getattr(error, "refusal_code", None):
+            raise
+        for kind, code, sentence in AGENT_PATH_REFUSALS:
+            if isinstance(error, kind):
+                raise refuse(code, sentence, kind) from error
+        if error.errno == errno.ELOOP:
+            raise refuse("not_a_file", SYMBOLIC_LINK, OSError) from error
+        raise
 
 
 def move_exclusive(source_fd, source, destination_fd, destination):
@@ -54,7 +85,7 @@ def move_exclusive(source_fd, source, destination_fd, destination):
 def path_parts(path):
     parts = path.split("/")
     if any(not p or p.startswith(".") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
-        raise ValueError("Use a relative vault path with visible file and folder names")
+        raise refuse("invalid_path", "Use a relative vault path with visible file and folder names")
     return parts
 
 
@@ -148,7 +179,7 @@ def check_placement(path):
     for folder in path_parts(path)[:-1]:
         name = rejected.get(folder_key(folder))
         if name:
-            raise ValueError(f"Use a descriptive project or topic folder instead of a generic {name} folder.")
+            raise refuse("rejected_folder", f"Use a descriptive project or topic folder instead of a generic {name} folder.")
 
 
 def changes_instructions(*paths):
@@ -156,20 +187,21 @@ def changes_instructions(*paths):
 
 
 @contextmanager
-def directory(parts, create=False):
+def directory(parts, create=False, agent=False):
     fd = os.open(vaults.root(), DIRECTORY)
     try:
-        for folder in parts:
-            if create:
-                try:
-                    os.mkdir(folder, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                else:
-                    os.fsync(fd)
-            child = os.open(folder, DIRECTORY, dir_fd=fd)
-            os.close(fd)
-            fd = child
+        with agent_path(agent):
+            for folder in parts:
+                if create:
+                    try:
+                        os.mkdir(folder, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.fsync(fd)
+                child = os.open(folder, DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = child
         yield fd
     finally:
         os.close(fd)
@@ -178,7 +210,7 @@ def directory(parts, create=False):
 @contextmanager
 def parent(path, create=False):
     parts = path_parts(path)
-    with directory(parts[:-1], create) as fd:
+    with directory(parts[:-1], create, agent=True) as fd:
         yield fd, parts[-1]
 
 
@@ -194,7 +226,7 @@ def list_folder(folder, offset, limit):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
-    with directory(parts) as fd, os.scandir(fd) as children:
+    with directory(parts, agent=True) as fd, os.scandir(fd) as children:
         for child in children:
             if not addressable(child.name):
                 continue
@@ -209,7 +241,7 @@ def folder_tree(folder, recursive, offset, limit):
     parts = path_parts(folder.removesuffix("/")) if folder else []
 
     def children(parts):
-        with directory(parts) as fd, os.scandir(fd) as entries:
+        with directory(parts, agent=True) as fd, os.scandir(fd) as entries:
             result = []
             for entry in entries:
                 if not addressable(entry.name):
@@ -251,9 +283,9 @@ def folder_instructions(path):
     for depth in range(len(parts) + 1):
         source = "/".join([*parts[:depth], "AGENTS.md"])
         try:
-            with directory(parts[:depth]) as fd:
+            with directory(parts[:depth], agent=True) as fd:
                 try:
-                    data, version = snapshot(fd, "AGENTS.md")
+                    data, version = snapshot(fd, "AGENTS.md", agent=True)
                     rules.append({"path": source, "content": data.decode(), "revision": version})
                 except FileNotFoundError:
                     continue
@@ -278,22 +310,51 @@ def revision(info, data):
     return "v2-" + digest.hexdigest()
 
 
-def snapshot(fd, name):
-    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+def snapshot(fd, name, agent=False):
+    with agent_path(agent):
+        stream = reader(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd))
+    with stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
-            raise ValueError("Expected a regular file of at most 4 MiB")
+            if not agent:
+                raise ValueError(IRREGULAR)
+            if not stat.S_ISREG(info.st_mode):
+                raise refuse("not_a_file", "This path is not a regular file.")
+            raise refuse("too_large", TOO_LARGE)
         data = stream.read(LIMIT + 1)
         if len(data) > LIMIT:
-            raise ValueError("File exceeds 4 MiB")
+            raise refuse("too_large", TOO_LARGE) if agent else ValueError(TOO_LARGE)
         after = os.fstat(stream.fileno())
         if (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
-            raise FileChanged()
+            raise FileChanged() if agent else ValueError("The record changed while it was read")
         return data, revision(after, data)
+
+
+def reader(descriptor):
+    try:
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def read_bytes(fd, name):
     return snapshot(fd, name)[0]
+
+
+def receipt_path(fd, name):
+    path = json.loads(read_bytes(fd, name))
+    if not isinstance(path, str) or not addressable(path):
+        raise ValueError("Expected a vault path in the trash receipt")
+    return path
+
+
+def utf8_text(data):
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        raise refuse("not_utf8", "The file is not UTF-8 text. Call read_file with encoding base64 to read its "
+                     "bytes.") from None
 
 
 def log_entry_title(content):
@@ -315,28 +376,37 @@ def find_log_entry(legacy_path):
     except FileNotFoundError:
         return None
     if len(entries) > 1:
-        raise ValueError("This log entry ID is already in use by multiple files.")
+        raise refuse("entry_id_in_use", "This log entry ID is already in use by multiple files.")
     return entries[0] if entries else None
 
 
-def check(fd, name, expected):
-    if snapshot(fd, name)[1] != expected:
+def check(fd, name, expected, agent=False):
+    if snapshot(fd, name, agent)[1] != expected:
         raise FileChanged()
 
 
+def decoded(content, encoding):
+    if encoding == "text":
+        return content.encode()
+    try:
+        return base64.b64decode(content, validate=True)
+    except binascii.Error:
+        raise refuse("invalid_base64", "The content is not valid base64.", binascii.Error) from None
+
+
 def save(path, content, encoding, expected=None):
-    data = content.encode() if encoding == "text" else base64.b64decode(content, validate=True)
+    data = decoded(content, encoding)
     if len(data) > LIMIT:
-        raise ValueError("File exceeds 4 MiB")
+        raise refuse("too_large", "File exceeds 4 MiB")
     with parent(path, create=expected is None) as (fd, name):
         if expected is not None:
-            current, version = snapshot(fd, name)
+            current, version = snapshot(fd, name, agent=True)
             if version != expected:
                 raise FileChanged()
             if current == data:
                 return {"path": path, "revision": version}
         saved = write_bytes(fd, name, data, expected, 0o660,
-                            before_replace=lambda previous: archive_edit(path, expected, previous))
+                            before_replace=lambda previous: archive_edit(path, expected, previous), agent=True)
         os.fsync(fd)
     return {"path": path, "revision": saved}
 
@@ -369,7 +439,7 @@ def archive_edit(path, expected, data):
                 or (cap and ledger["total"] + size > cap)):
             expired, total = scan_edit_archives(fd, retention_days)
             if cap and total + size > cap:
-                raise ValueError(f"Edit recovery storage is full. Archiving this edit would take the archives that "
+                raise refuse("archive_full", f"Edit recovery storage is full. Archiving this edit would take the archives that "
                                  f"MCP_EDIT_RETENTION_DAYS={retention_days} keeps past MCP_EDIT_ARCHIVE_MAX_GB={max_gb}. "
                                  "The owner can raise MCP_EDIT_ARCHIVE_MAX_GB or shorten MCP_EDIT_RETENTION_DAYS in .env and run "
                                  f"`docker compose up -d gateway`, or back up the vault's {EDIT_ARCHIVE} directory, preview removal with "
@@ -447,7 +517,7 @@ def purge_edits(days, apply=False, allow_recent=False):
             os.close(fd)
 
 
-def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
+def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None, agent=False):
     temp = ".brain-write-" + uuid.uuid4().hex
     with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=fd), "wb") as stream:
         try:
@@ -455,15 +525,17 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None):
             stream.flush()
             os.fsync(stream.fileno())
             if expected is None:
-                move_exclusive(fd, temp, fd, name)
+                with agent_path(agent):
+                    move_exclusive(fd, temp, fd, name)
             else:
                 if before_replace is not None:
-                    previous, current = snapshot(fd, name)
+                    previous, current = snapshot(fd, name, agent)
                     if current != expected:
                         raise FileChanged()
                     before_replace(previous)
-                check(fd, name, expected)
-                os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+                check(fd, name, expected, agent)
+                with agent_path(agent):
+                    os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
             return revision(os.fstat(stream.fileno()), data)
         finally:
             try:
@@ -499,12 +571,13 @@ def scan(query=None, offset=0, limit=100):
 
 def move(path, destination, expected):
     with parent(path) as (source_fd, name):
-        check(source_fd, name, expected)
+        check(source_fd, name, expected, agent=True)
         with parent(destination, create=True) as (dest_fd, dest):
-            move_exclusive(source_fd, name, dest_fd, dest)
+            with agent_path():
+                move_exclusive(source_fd, name, dest_fd, dest)
             os.fsync(dest_fd)
             os.fsync(source_fd)
-            _, moved = snapshot(dest_fd, dest)
+            _, moved = snapshot(dest_fd, dest, agent=True)
     return {"path": destination, "revision": moved}
 
 
@@ -545,7 +618,7 @@ def trash(path, expected, observer):
                 return {**receipt, "sync_status": "legacy_unverified"}
         if record is None:
             with parent(path) as (fd, name):
-                data, current = snapshot(fd, name)
+                data, current = snapshot(fd, name, agent=True)
                 if current != expected:
                     raise FileChanged()
                 digest = hashlib.sha256(data).hexdigest()
@@ -555,9 +628,9 @@ def trash(path, expected, observer):
                     if base["ready"]:
                         break
                     if time.monotonic() >= deadline:
-                        raise ValueError("The sync server does not yet match this file. Retry after sync.")
+                        raise refuse("sync_pending", "The sync server does not yet match this file. Retry after sync.")
                     time.sleep(0.1)
-                check(fd, name, expected)
+                check(fd, name, expected, agent=True)
                 base_revision = base["revision"]
                 try:
                     write_bytes(archive, ticket, data)
@@ -576,7 +649,8 @@ def trash(path, expected, observer):
         except FileNotFoundError:
             try:
                 with parent(path) as (fd, name):
-                    if snapshot(fd, name)[1] != expected and not observer("/status", path=path).get("remote_deleted"):
+                    changed = snapshot(fd, name, agent=True)[1] != expected
+                    if changed and not observer("/status", path=path).get("remote_deleted"):
                         raise FileChanged()
             except FileNotFoundError:
                 pass
@@ -587,7 +661,7 @@ def trash(path, expected, observer):
         while True:
             try:
                 with parent(path) as (fd, name):
-                    _, current = snapshot(fd, name)
+                    _, current = snapshot(fd, name, agent=True)
             except FileNotFoundError:
                 return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
             if current != expected or time.monotonic() >= deadline:
@@ -597,36 +671,43 @@ def trash(path, expected, observer):
 
 def restore_path(ticket):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
-        raise ValueError("Invalid restore ID")
-    with directory([".brain-mcp-trash"]) as fd:
+        raise refuse("invalid_argument", "Invalid restore ID")
+    with directory([]) as root:
         try:
-            return json.loads(read_bytes(fd, ticket + ".restored"))
+            os.stat(".brain-mcp-trash", dir_fd=root, follow_symlinks=False)
         except FileNotFoundError:
-            return json.loads(read_bytes(fd, ticket + ".json"))
+            raise refuse("not_found", UNKNOWN_RESTORE, FileNotFoundError) from None
+    with directory([".brain-mcp-trash"]) as fd:
+        for name in (ticket + ".restored", ticket + ".json"):
+            try:
+                return receipt_path(fd, name)
+            except FileNotFoundError:
+                pass
+    raise refuse("not_found", UNKNOWN_RESTORE, FileNotFoundError)
 
 
 def restore(ticket, guard, expected_path, claim):
     if not re.fullmatch("[a-f0-9]{32}", ticket):
-        raise ValueError("Invalid restore ID")
+        raise refuse("invalid_argument", "Invalid restore ID")
     metadata = ticket + ".json"
     completed = ticket + ".restored"
     witness = ticket + ".restoring"
     with directory([".brain-mcp-trash"]) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            path = json.loads(read_bytes(fd, completed))
+            path = receipt_path(fd, completed)
         except FileNotFoundError:
             pass
         else:
             path_parts(path)
             if expected_path is not None and expected_path != path:
-                raise ValueError("The restore path changed. Retry the restore.")
+                raise refuse("stale_revision", "The restore path changed. Retry the restore.")
             guard(path)
             remove_restore_markers(fd, ticket)
             return {"path": path, "status": "already_restored"}
-        path = json.loads(read_bytes(fd, metadata))
+        path = receipt_path(fd, metadata)
         if expected_path is not None and expected_path != path:
-            raise ValueError("The restore path changed. Retry the restore.")
+            raise refuse("stale_revision", "The restore path changed. Retry the restore.")
         try:
             read_bytes(fd, ticket + ".base")
         except FileNotFoundError:
@@ -635,7 +716,7 @@ def restore(ticket, guard, expected_path, claim):
             try:
                 deletion = read_bytes(fd, ticket + ".confirmed").decode()
             except FileNotFoundError:
-                raise ValueError("Deletion has not been confirmed. Retry the original delete first.") from None
+                raise refuse("delete_unconfirmed", "Deletion has not been confirmed. Retry the original delete first.") from None
         path_parts(path)
         state = guard(path)
         try:
@@ -644,16 +725,16 @@ def restore(ticket, guard, expected_path, claim):
             try:
                 original = os.stat(witness, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                raise ValueError("Archived bytes are unavailable. Check vault history or a backup.") from None
+                raise refuse("restore_unavailable", "Archived bytes are unavailable. Check vault history or a backup.") from None
             uncertain = "Restore was interrupted. Check the original path and vault history."
             try:
                 with parent(path) as (dest_fd, name):
                     current = os.stat(name, dir_fd=dest_fd, follow_symlinks=False)
                     if not stat.S_ISREG(original.st_mode) or not os.path.samestat(original, current):
-                        raise ValueError(uncertain)
+                        raise refuse("restore_unavailable", uncertain)
                     os.fsync(dest_fd)
             except (FileNotFoundError, NotADirectoryError):
-                raise ValueError(uncertain) from None
+                raise refuse("restore_unavailable", uncertain) from None
             status = "already_restored"
         else:
             if not stat.S_ISREG(stored.st_mode):
@@ -665,9 +746,10 @@ def restore(ticket, guard, expected_path, claim):
                 except FileNotFoundError:
                     pass
                 else:
-                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+                    raise refuse("already_exists", EXISTS, FileExistsError)
                 if deletion and not state.get("remote_deleted"):
-                    raise ValueError("The remote path changed after deletion. Inspect its current version before restoring.")
+                    raise refuse("sync_changed", "The remote path changed after deletion. Inspect its current version "
+                                 "before restoring.")
                 try:
                     os.link(ticket, witness, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
@@ -675,7 +757,10 @@ def restore(ticket, guard, expected_path, claim):
                         raise ValueError("Restore witness does not match the deleted file")
                 os.fsync(fd)
                 os.utime(ticket, dir_fd=fd, follow_symlinks=False)
-                move_exclusive(fd, ticket, dest_fd, name)
+                try:
+                    move_exclusive(fd, ticket, dest_fd, name)
+                except FileExistsError:
+                    raise refuse("already_exists", EXISTS, FileExistsError) from None
                 os.fsync(dest_fd)
             status = "restored"
         os.fsync(fd)

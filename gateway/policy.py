@@ -10,6 +10,8 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from refusals import refuse
+
 DATABASE_PATH = Path("/state/policy.sqlite")
 call_record = ContextVar("call_record")
 OPERATIONS = ("list", "search", "read", "create", "edit", "move", "delete", "restore")
@@ -85,7 +87,7 @@ def mode_for(db, person, client, operation):
 
 def authorize(person, client, operation, arguments, *, instructions=False):
     if person != OWNER or not client or operation not in OPERATIONS:
-        raise PermissionError("Access denied")
+        raise refuse("access_denied", "Access denied", PermissionError)
     bound_arguments = {**arguments, "instructions": True} if instructions else arguments
     encoded = json.dumps(bound_arguments, ensure_ascii=False, sort_keys=True)
     signature = hashlib.sha256(encoded.encode()).hexdigest()
@@ -106,10 +108,11 @@ def authorize(person, client, operation, arguments, *, instructions=False):
             rules = [rule_for(db, person, client, name) for name in governing]
             if "deny" in rules or None not in rules:
                 record(decision="deny")
-                raise PermissionError("Denied by your rule for this operation")
+                raise refuse("denied", "Denied by your rule for this operation", PermissionError)
             ungranted = governing[rules.index(None)]
             record(decision="no_rule")
-            raise PermissionError(f"The owner has not granted the {ungranted} operation to this agent")
+            raise refuse("no_rule", f"The owner has not granted the {ungranted} operation to this agent. No rule is "
+                         "configured for this operation, so ask the owner to add one.", PermissionError)
         db.execute("DELETE FROM requests WHERE expires < ?", (now,))
         row = db.execute("""SELECT id,status FROM requests WHERE
                          person=? AND client=? AND operation=? AND fingerprint=?""",
@@ -120,7 +123,7 @@ def authorize(person, client, operation, arguments, *, instructions=False):
             return
         if row and row["status"] == "declined":
             record(decision="ask_declined", request=row["id"])
-            message = "The owner declined this request"
+            refusal = refuse("approval_declined", "The owner declined this request", PermissionError)
         else:
             ticket = row["id"] if row else uuid.uuid4().hex
             record(decision="ask_pending", request=ticket)
@@ -133,8 +136,9 @@ def authorize(person, client, operation, arguments, *, instructions=False):
                 db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
                            (ticket, person, client, operation, json.dumps(summary), signature, "pending",
                             now + APPROVAL_SECONDS))
-            message = f"Owner approval required for {ticket}. Retry the identical call after approval."
-    raise PermissionError(message)
+            refusal = refuse("approval_required", f"Owner approval required for {ticket}. Retry the identical call "
+                             "after approval.", PermissionError)
+    raise refusal
 
 
 def main():
