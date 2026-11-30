@@ -183,9 +183,14 @@ def present(ids):
     return found
 
 
+def written(revisions):
+    return [row for batch in changes() for row in batch if row["id"] in revisions]
+
+
 def purge(seed):
     deleted, branched = synthetic(seed)
     revisions = deleted | branched
+    before, rows = couch("GET", ""), written(revisions)
     remaining = present(list(revisions))
     for _ in range(3):
         if not remaining:
@@ -193,7 +198,13 @@ def purge(seed):
         for start in range(0, len(remaining), 100):
             couch("POST", "_purge", {id: revisions[id] for id in remaining[start:start + 100]})
         remaining = present(list(revisions))
-    check(not remaining, f"{len(remaining)} synthetic documents with seed {seed} remain after purging")
+    after, left = couch("GET", ""), written(revisions)
+    check(not remaining and not left,
+          f"{max(len(remaining), len(left))} synthetic documents with seed {seed} remain after purging")
+    expected = [sum(not row.get("deleted") for row in rows), sum(bool(row.get("deleted")) for row in rows)]
+    fell = [before["doc_count"] - after["doc_count"], before["doc_del_count"] - after["doc_del_count"]]
+    check(fell == expected, f"The live and deleted document counts fell by {fell}, not by the {expected} synthetic "
+                            "documents the changes feed listed before purging")
     print(f"No synthetic documents with seed {seed} remain.")
 
 
