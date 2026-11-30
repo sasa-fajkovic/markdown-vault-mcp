@@ -18,6 +18,7 @@ All notable changes to this project are documented in this file. The format is b
 - `policy.py purge-edits --allow-recent` removes edit archives younger than seven days.
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
 - `tests/settings.py` checks every start-up problem, its order and text, and the defaults.
+- `tests/path_rules.json` lists vault paths that the observer and the gateway must both accept or both refuse, and CI runs it against each. CI also fails when a value repeated across the gateway, sync scripts, Compose, CI and docs differs between copies, such as the 4 MiB limit, UID 16842, the observer socket and deadlines, the mount paths and the settings table.
 - `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
 - Tool errors start with a stable code in square brackets, such as `[stale_revision]` or `[no_rule]`, followed by the explanation, so agents and scripts can tell outcomes apart without parsing prose. The README lists the codes, the server instructions mention them, and the audit log records the code as `code`.
 
