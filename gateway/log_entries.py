@@ -7,6 +7,7 @@ import stat
 
 import files
 import vaults
+from refusals import refuse
 
 
 EVENT_NAME = re.compile(r"(?:.* - )?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.md", re.I)
@@ -86,7 +87,7 @@ def create(folder, event, content, guard, claim):
     files.check_placement(legacy_path)
     data = content.encode()
     if len(data) > files.LIMIT:
-        raise ValueError("File exceeds 4 MiB")
+        raise refuse("too_large", "File exceeds 4 MiB")
     guard(legacy_path)
     key = key_for(folder, event)
     pending = key + ".pending"
@@ -110,21 +111,24 @@ def create(folder, event, content, guard, claim):
                 claim(path, state)
             with files.parent(path, create=True) as (parent, name):
                 if existing:
-                    if files.read_bytes(parent, name) != data:
-                        raise ValueError(IN_USE)
+                    if files.snapshot(parent, name, agent=True)[0] != data:
+                        raise refuse("entry_id_in_use", IN_USE)
                 else:
                     try:
                         files.write_bytes(fd, pending, data, mode=0o660)
                     except FileExistsError:
                         if files.read_bytes(fd, pending) != data:
-                            raise ValueError(IN_USE)
+                            raise refuse("entry_id_in_use", IN_USE)
                 remember(fd, key, path, digest)
         else:
             path = record["path"]
+            if not isinstance(path, str) or not files.addressable(path):
+                raise ValueError("Expected a vault path in the log entry record")
             if record["sha256"] is None:
-                raise ValueError("This historical log ID has no verifiable original content. Inspect vault history before retrying.")
+                raise refuse("entry_id_in_use", "This historical log ID has no verifiable original content. Inspect vault "
+                             "history before retrying.")
             if record["sha256"] != digest:
-                raise ValueError(IN_USE)
+                raise refuse("entry_id_in_use", IN_USE)
             guard(path)
 
         try:
@@ -133,21 +137,21 @@ def create(folder, event, content, guard, claim):
             pass
         else:
             if staged != data:
-                raise ValueError(IN_USE)
+                raise refuse("entry_id_in_use", IN_USE)
             claim(path)
             with files.parent(path, create=True) as (parent, name):
                 try:
                     files.move_exclusive(fd, pending, parent, name)
                 except FileExistsError:
-                    if files.read_bytes(parent, name) != data:
-                        raise ValueError(IN_USE)
+                    if files.snapshot(parent, name, agent=True)[0] != data:
+                        raise refuse("entry_id_in_use", IN_USE)
                     os.unlink(pending, dir_fd=fd)
                 os.fsync(parent)
                 os.fsync(fd)
         try:
             with files.parent(path) as (parent, name):
                 try:
-                    current, revision = files.snapshot(parent, name)
+                    current, revision = files.snapshot(parent, name, agent=True)
                 except ValueError:
                     current = None
                 if current == data:

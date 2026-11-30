@@ -1092,7 +1092,7 @@ def check_syncing_names(root):
         rejected(ValueError, syncing, server.create_file, "Remote/PLAN.md", "x\n")
         rejected(ValueError, syncing, server.move_file, "Remote/Source.md", "Remote/PLAN.md", source)
         rejected(ValueError, syncing, server.create_log_entry, "Remote", str(uuid.uuid4()), "# Remote\n")
-        rejected(FileExistsError, "File exists", server.create_file, "Remote/Source.md", "x\n")
+        rejected(FileExistsError, files.EXISTS, server.create_file, "Remote/Source.md", "x\n")
     assert sorted(p.name for p in (root / "Remote").iterdir()) == ["Source.md"]
     server.create_file("Remote/PLAN.md", "x\n")
 

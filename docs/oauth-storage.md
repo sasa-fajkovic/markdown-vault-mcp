@@ -97,7 +97,7 @@ The gateway writes one line for every tool call an agent makes, under the logger
 
 ```text
 2026-11-29 22:08:33,373 INFO notes.audit event=tool_call tool="edit_file" operation="edit" agent="claude" grant="39d682fcbeb1f258bd62d696513ec874" client="55834d92-fe99-4e32-850e-118989d615f9" path="Projects/Plan.md" revision="v2-7ec03d3487605d50aae9ec71a2339c3a9f2d4a29c2578d613bdc0e9c6bc876c0" content_chars=7 decision="allow" outcome="ok" result_revision="v2-98a8ba283f09be5bfaad4ec0d07167b4663e1525a8d51b1ccc5bebce64e0664e" elapsed_ms=1
-2026-11-29 22:08:33,507 INFO notes.audit event=tool_call tool="delete_file" operation="delete" agent="claude" grant="39d682fcbeb1f258bd62d696513ec874" client="55834d92-fe99-4e32-850e-118989d615f9" path="Projects/Plan.md" revision="v2-98a8ba283f09be5bfaad4ec0d07167b4663e1525a8d51b1ccc5bebce64e0664e" decision="deny" outcome="denied" error="PermissionError" elapsed_ms=18
+2026-11-29 22:08:33,507 INFO notes.audit event=tool_call tool="delete_file" operation="delete" agent="claude" grant="39d682fcbeb1f258bd62d696513ec874" client="55834d92-fe99-4e32-850e-118989d615f9" path="Projects/Plan.md" revision="v2-98a8ba283f09be5bfaad4ec0d07167b4663e1525a8d51b1ccc5bebce64e0664e" decision="deny" outcome="denied" error="PermissionError" code="denied" elapsed_ms=18
 ```
 
 A line leaves out the fields for arguments the call did not send. Every value is JSON-encoded, so a path with a quote or a line break stays inside one line. Each string is cut to 512 characters as written in the line, where an escaped character such as an emoji takes up to 12, and each list to 16 items or 1,024 characters. `truncated` names the fields that were cut, and a line stays under 11 KB. A value of an unexpected type, such as an object sent as a path, is logged as its type name only.
@@ -115,15 +115,18 @@ A line leaves out the fields for arguments the call did not send. Every value is
 | `query_chars`, `content_chars` | Length only | The length in characters of the search text or the content sent |
 | `decision` | No | `allow`, `deny`, `no_rule`, `ask_pending`, `ask_approved` or `ask_declined`. `null` when no rule was checked |
 | `request` | No | The approval request ID, for `ask_` decisions |
-| `outcome` | No | `ok`, `denied`, `approval_required`, `invalid_argument`, `not_found`, `conflict`, `stale_revision`, `refused` for any other rejected request, `cancelled`, or `error` for an unexpected failure |
+| `outcome` | No | `ok`, `denied`, `approval_required`, `invalid_argument`, `not_found`, `conflict`, `stale_revision`, `unavailable` when the sync observer or CouchDB cannot answer, `refused` for any other rejected request, `cancelled`, or `error` for an unexpected failure |
 | `error` | No | The error class, such as `PermissionError`, `FileChanged` or `binascii.Error` for content that is not valid base64 |
+| `code` | No | The code at the start of the error text the agent received, listed under [Tool errors](../README.md#tool-errors). Omitted when the call succeeded or was cancelled |
 | `result_revision`, `status`, `sync_status` | No | The file revision and status the tool returned |
 | `remote_revision` | No | The sync server revision that `merge_conflict`, `delete_file` or `sync_status` returned |
 | `elapsed_ms` | No | Time spent on the call |
 
+`outcome` groups the codes. `denied` covers `access_denied`, `denied`, `no_rule` and `approval_declined`. `not_found` covers `not_found` and `unknown_tool`. `conflict` covers `already_exists`, `sync_conflict` and `sync_changed`. `unavailable` covers `sync_unavailable` and `sync_needs_owner`. `error` is `internal_error`. `approval_required`, `invalid_argument` and `stale_revision` match the code of the same name, and `refused` covers every other code.
+
 The audit log never contains note content, file bytes, section text, search text or results, folder instructions, error messages, OAuth tokens, authorization codes, client secrets, cookies or passwords. It does contain note paths, folder names and revisions, which can reveal what you write about. A log entry's file name comes from its first line: `create_log_entry` does not log it, but a later call that names the file does. Protect the container logs, and any copy you ship or back up, as you protect the vault.
 
-If the gateway cannot build or write a line, it writes `event=tool_call_unrecorded` at ERROR with `tool` and `error`, straight to standard error if the audit logger itself fails, and the call's result is unchanged. FastMCP also logs most failed calls at ERROR with a traceback ending in the error message, just before the audit line, and invalid arguments at WARNING. Treat the audit line as the record of the call and the traceback as debugging output.
+If the gateway cannot build or write a line, it writes `event=tool_call_unrecorded` at ERROR with `tool` and `error`, straight to standard error if the audit logger itself fails, and the call's result is unchanged. FastMCP logs an unexpected failure at ERROR with a traceback ending in the error message, just before the audit line, and the agent receives that message after `[internal_error]`. A call refused with any other code gets no FastMCP line at the default log level, and invalid arguments get a WARNING with the tool name, the number of errors and their types. Treat the audit line as the record of the call and the traceback as debugging output.
 
 The gateway keeps no copy of its own. Docker's log configuration sets retention: the Compose file keeps at most two files of 5 MB for each service, and removing or recreating the container discards them, as `docker compose up -d --build` does after an upgrade. Configure a logging driver if you need a longer history.
 
