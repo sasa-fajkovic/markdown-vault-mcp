@@ -89,6 +89,13 @@ def run(folder):
             raise AssertionError("The mirror did not replicate the note to CouchDB within 60 seconds")
         time.sleep(1)
     check(isinstance(server.list_conflicts()["conflicts"], list), "List conflicts")
+    for bookmark in ("g1AAAAA2eJzLYWBgYMpgSmHgKy5JLCrJTq2MT8lPzkzJBYozp1kZgqQ4YFIwwSwAhLwOXQ", "YQ==", "a*b"):
+        try:
+            server.list_conflicts(bookmark)
+        except RuntimeError as error:
+            check(str(error) == "Invalid bookmark", "Invalid bookmark: " + str(error))
+        else:
+            raise AssertionError("list_conflicts accepted the bookmark " + bookmark)
     asset = folder + "/Design/plot.bin"
     data = base64.b64encode(bytes(range(256))).decode()
     server.create_file(asset, data, "base64")

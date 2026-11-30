@@ -210,6 +210,38 @@ def check_binary_reads():
     assert base64.b64decode(server.read_file(path, "base64")["content"]) == data
 
 
+def check_observer_errors():
+    class Connection:
+        reason = None
+
+        def __init__(self, host, timeout):
+            self.status = 503
+
+        def request(self, *args):
+            pass
+
+        def getresponse(self):
+            if Connection.reason == "observer_timeout":
+                raise TimeoutError("fixture observer timeout")
+            return self
+
+        def read(self, size=-1):
+            return json.dumps({"reason": Connection.reason}).encode()
+
+        def close(self):
+            pass
+
+    listing = "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later."
+    reconnect = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
+    with patch.object(server.conflicts, "ObserverConnection", Connection):
+        for reason in ("couchdb_timeout", "deadline_exceeded", "observer_timeout"):
+            Connection.reason = reason
+            assert rejected(RuntimeError, listing, server.list_conflicts).endswith("check single paths with sync_status.")
+            assert rejected(RuntimeError, reconnect, server.conflicts.request, "/status", path="Plan.md") == reconnect
+        Connection.reason = "couchdb_unreachable"
+        assert rejected(RuntimeError, reconnect, server.list_conflicts) == reconnect
+
+
 class AuditRecords(logging.Handler):
     def __init__(self):
         super().__init__()
@@ -566,6 +598,7 @@ def main():
                                [(policy.OWNER, CLIENT, operation, "allow") for operation in policy.OPERATIONS])
             check_placement(vault)
             check_binary_reads()
+            check_observer_errors()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         vault = root / "vault"
@@ -580,7 +613,7 @@ def main():
                 set_rule(operation, "allow")
             asyncio.run(check_audit(vault))
     print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
-          "errors, the OIDC cull fallback and the tool call audit log passed.")
+          "errors, conflict listing timeout hints, the OIDC cull fallback and the tool call audit log passed.")
 
 
 if __name__ == "__main__":

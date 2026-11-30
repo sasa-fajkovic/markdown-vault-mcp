@@ -375,9 +375,9 @@ async function openVault() {
         return { path, remote_revision: rev, sha256: createHash("sha256").update(content).digest("hex"), branches: 1 };
     }
 
-    async function list(bookmark) {
-        const after = bookmark ? Buffer.from(bookmark, "base64url").toString() : "";
-        if (bookmark && Buffer.from(after).toString("base64url") !== bookmark) throw new RecoveryError(422, "Invalid bookmark");
+    let scanning = null;
+
+    async function branchedDocuments() {
         const candidates = new Set();
         for (let since = "0", more = true; more;) {
             const response = await request("_changes?style=all_docs&limit=10000&seq_interval=10000&since=" +
@@ -386,12 +386,18 @@ async function openVault() {
             if (!response.ok) throw failed(response, "Cannot list conflicts");
             const changes = await response.json();
             for (const row of changes.results)
-                if (!row.deleted && row.changes.length > 1 && row.id > after && !row.id.startsWith("_design/"))
-                    candidates.add(row.id);
+                if (!row.deleted && row.changes.length > 1 && !row.id.startsWith("_design/")) candidates.add(row.id);
             since = changes.last_seq;
             more = changes.results.length === 10000;
         }
-        const keys = [...candidates].sort();
+        return candidates;
+    }
+
+    async function list(bookmark) {
+        const after = bookmark ? Buffer.from(bookmark, "base64url").toString() : "";
+        if (bookmark && Buffer.from(after).toString("base64url") !== bookmark) throw new RecoveryError(422, "Invalid bookmark");
+        scanning ??= branchedDocuments().finally(() => { scanning = null; });
+        const keys = [...await scanning].filter(id => id > after).sort();
         const found = [];
         for (let start = 0; start < keys.length && found.length < 50; start += 50) {
             const response = await request("_all_docs?include_docs=true&conflicts=true", {

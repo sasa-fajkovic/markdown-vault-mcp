@@ -13,6 +13,7 @@ import vaults
 
 TIMEOUTS = {"/delete": 20, "/delete-base": 65, "/merge": 65, "/versions": 65}
 OPERATOR_REASONS = {"couchdb_auth", "couchdb_forbidden", "couchdb_locked", "database_missing", "decrypt_failed"}
+TIMEOUT_REASONS = {"couchdb_timeout", "deadline_exceeded", "observer_timeout"}
 
 
 class ObserverConnection(http.client.HTTPConnection):
@@ -23,11 +24,14 @@ class ObserverConnection(http.client.HTTPConnection):
 
 
 class ObserverUnavailable(RuntimeError):
-    def __init__(self, reason):
+    def __init__(self, reason, endpoint=None):
         self.reason = reason
         super().__init__(
             f"LiveSync conflict status unavailable: the sync setup needs the owner's attention ({reason}). "
             "Retrying will not help until the owner fixes it." if reason in OPERATOR_REASONS else
+            "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later. "
+            "If it keeps failing, the vault database may be too large to list, so check single paths with sync_status."
+            if endpoint == "/conflicts" and reason in TIMEOUT_REASONS else
             "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
 
 
@@ -65,7 +69,7 @@ def request(endpoint, *, payload=None, **params):
         conn.close()
     logging.getLogger("notes.observer").warning(
         "observer endpoint=%s reason=%s%s", endpoint, reason, f" error={type(error).__name__}" if error else "")
-    raise ObserverUnavailable(reason) from error
+    raise ObserverUnavailable(reason, endpoint) from error
 
 
 def status(path):
