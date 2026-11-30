@@ -923,6 +923,11 @@ async def check_error_codes(vault):
             for tool, arguments, decision in (("read_file", {}, "allow"), ("create_file", {"content": "x"}, None)):
                 await refused("invalid_path", tool, {"path": "Codes/" + "x/" * 2038 + "Plan.md", **arguments},
                               "Use a vault path of at most 4088 bytes in UTF-8", "refused", "ValueError", decision=decision)
+            for tool, path, arguments in (("read_file", "Codes/" + "n" * 256 + ".md", {}),
+                                          ("create_file", "Codes/" + "n" * 256 + ".md", {"content": "x"}),
+                                          ("create_file", "Codes/" + "n" * 256 + "/Plan.md", {"content": "x"})):
+                await refused("invalid_path", tool, {"path": path, **arguments},
+                              "Use file and folder names of at most 255 bytes in UTF-8", "refused", "OSError")
             await refused("not_found", "read_file", {"path": "Codes/Missing.md"},
                           "Nothing exists at this path. Check the name with list_files or search.", "not_found",
                           "FileNotFoundError")

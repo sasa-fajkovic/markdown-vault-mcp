@@ -121,7 +121,7 @@ def empty_folder(parts):
 
 def matching(folder, part):
     try:
-        with files.directory(folder) as fd, os.scandir(fd) as entries:
+        with files.directory(folder, agent=True) as fd, os.scandir(fd) as entries:
             return [folder + [entry.name] for entry in entries if folded(entry.name) == folded(part)]
     except (FileNotFoundError, NotADirectoryError):
         return []

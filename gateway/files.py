@@ -48,6 +48,7 @@ AGENT_PATH_REFUSALS = (
     (IsADirectoryError, "not_a_file", "This path is a folder, not a file."),
 )
 SYMBOLIC_LINK = "This path is a symbolic link, which the gateway does not follow."
+NAME_TOO_LONG = "Use file and folder names of at most 255 bytes in UTF-8"
 IRREGULAR = "Expected a regular file of at most 4 MiB"
 TOO_LARGE = "File exceeds 4 MiB"
 UNKNOWN_RESTORE = "No deleted file has this restore ID."
@@ -72,6 +73,8 @@ def agent_path(active=True):
                 raise refuse(code, sentence, kind) from error
         if error.errno == errno.ELOOP:
             raise refuse("not_a_file", SYMBOLIC_LINK, OSError) from error
+        if error.errno == errno.ENAMETOOLONG:
+            raise refuse("invalid_path", NAME_TOO_LONG, OSError) from error
         raise
 
 
