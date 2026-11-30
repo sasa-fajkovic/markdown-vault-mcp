@@ -72,7 +72,7 @@ Run these tests on Linux from the repository root before merging gateway changes
 
 The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file, runs the path rule cases in `tests/path_rules.json` against both the observer and the gateway, checks that values repeated across files agree using `tests/shared_values.py`, and compares the LiveSync bundle with the pinned hash.
 
-The `static` job also lints the test shell scripts and runs `tests/history_capture.sh`. The `stack` job builds the images, runs `tests/provision.sh`, provisions a vault in the runner's temporary folder and starts the stack without published host ports. It then runs the smoke, conflict merge, delete retry and conflict listing tests from [Test an installation](../README.md#test-an-installation). It generates its CouchDB password in the job, uses no repository secrets, and prints the last 300 log lines of every service when a step fails.
+The `static` job also lints the test shell scripts and runs `tests/history_capture.sh`. The `stack` job builds the images, runs `tests/provision.sh`, provisions a vault in the runner's temporary folder and starts the stack without published host ports. It then runs the smoke, conflict merge, delete retry and conflict listing tests from [Test an installation](../README.md#test-an-installation). It generates its CouchDB password in the job, uses no repository secrets, and prints the last 300 log lines of every service when a step fails or the run is cancelled.
 
 ## Recover the same installation
 
