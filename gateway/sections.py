@@ -15,9 +15,9 @@ MARKDOWN = MarkdownIt("commonmark").disable("inline")
 MARKDOWN.block.ruler.after("heading", "table_after_heading", table, {"alt": ["paragraph", "reference"]})
 
 
-def line_page(text, start_line, start_column, limit):
+def line_page(text, start_line, start_column, limit, page_chars=PAGE_CHARS):
     result = []
-    remaining = PAGE_CHARS
+    remaining = page_chars
     for number, match in enumerate(LINE.finditer(text), 1):
         if number < start_line:
             continue

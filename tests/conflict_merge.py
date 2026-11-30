@@ -42,15 +42,24 @@ def wait(read, accept, message):
 
 
 def listed(note):
-    bookmark = ""
+    cursor = None
     while True:
-        page = server.list_conflicts(bookmark)
-        for entry in page["conflicts"]:
+        page = server.list_conflicts(cursor)
+        for entry in page["items"]:
             if entry["path"] == note:
                 return entry
         if not page["next"]:
             return None
-        bookmark = page["next"]
+        cursor = page["next"]
+
+
+def all_versions(note):
+    page = server.read_conflict_versions(note)
+    items = page["items"]
+    while page["next"]:
+        page = server.read_conflict_versions(note, page["next"])
+        items += page["items"]
+    return page["revisions"], items
 
 
 def remote_matches(note, text):
@@ -69,7 +78,7 @@ def edit_merged(note, text):
         return None
 
 
-def run(note):
+def run(note, base):
     status = wait(lambda: server.sync_status(note), lambda s: s["state"] == "conflict",
                   "The two writers did not leave a conflict on the sync server")
     check(status["branches"] == 2 and not status["remote_deleted"], "Two live branches")
@@ -83,11 +92,11 @@ def run(note):
     expect(ValueError, REFUSED, server.delete_file, note, revision)
     check(server.read_file(note)["content"] == mirrored["content"], "Refused writes leave the mirror file alone")
 
-    versions = server.read_conflict_versions(note)
-    check(len(versions["revisions"]) == 2, "Both revisions")
-    check({item["content"] for item in versions["versions"]} == BRANCHES, "Both branch texts")
-    check(not any(item["deleted"] for item in versions["versions"]), "No deleted branch")
-    merged = server.merge_conflict(note, versions["revisions"], MERGED)
+    revisions, versions = all_versions(note)
+    check(len(revisions) == 2, "Both revisions")
+    check({item["content"] for item in versions} == BRANCHES, "Both branch texts")
+    check(not any(item["deleted"] for item in versions), "No deleted branch")
+    merged = server.merge_conflict(note, revisions, MERGED)
     check(merged["branches"] == 1 and merged["sha256"] == hashlib.sha256(MERGED.encode()).hexdigest(), "Merge result")
 
     status = server.sync_status(note)
@@ -97,6 +106,9 @@ def run(note):
     expect(RuntimeError, "no current conflict", server.read_conflict_versions, note)
     check(remote_matches(note, MERGED) == {"ready": True, "revision": merged["remote_revision"]},
           "Decrypted remote content equals the merged text")
+    check(server.conflicts.request("/delete-base", path=note, digest=hashlib.sha256(MERGED.encode()).hexdigest(),
+                                   base=base) == {"ready": False},
+          "Refuse a deletion base that the retired branch also descends from")
     wait(lambda: server.read_file(note), lambda r: r["content"] == MERGED, "The mirror did not apply the merged text")
 
     followup = MERGED + "\nEdited after the merge.\n"
@@ -108,21 +120,22 @@ def run(note):
 
 
 def main():
-    note = sys.argv[1] if len(sys.argv) > 1 else ""
-    if not re.fullmatch(r"Examples/Conflict-[0-9a-f]{32}/Note\.md", note):
-        raise SystemExit("Pass the note path printed by tests/conflict_writers.cjs")
+    note, _, base = (sys.argv[1] if len(sys.argv) > 1 else "").partition("\n")
+    if not re.fullmatch(r"Examples/Conflict-[0-9a-f]{32}/Note\.md", note) or not re.fullmatch(r"1-[0-9a-f]{32}", base):
+        raise SystemExit("Pass the note path and base revision printed by tests/conflict_writers.cjs")
     client = "conflict-" + uuid.uuid4().hex
     with patch.object(server, "identity", return_value=(policy.OWNER, client)):
         try:
             with policy.database() as db:
                 db.executemany("INSERT INTO rules VALUES (?,?,?,?)",
                                [(policy.OWNER, client, op, "allow") for op in policy.OPERATIONS])
-            run(note)
+            run(note, base)
         finally:
             with policy.database() as db:
                 for table in ("rules", "clients", "requests"):
                     db.execute(f"DELETE FROM {table} WHERE person=? AND client=?", (policy.OWNER, client))
-    print("Passed conflict detection, refused writes, branch reads, merge, single surviving revision, remote content and mirror match.")
+    print("Passed conflict detection, refused writes, branch reads, merge, single surviving revision, remote content, "
+          "the deletion base check and mirror match.")
     print("Synthetic files are in " + note.rsplit("/", 1)[0])
 
 

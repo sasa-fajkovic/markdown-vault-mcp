@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 import config
+import paging
 from refusals import refuse
 
 DATABASE_PATH = Path("/state/policy.sqlite")
@@ -125,6 +126,8 @@ def authorize(person, client, operation, arguments, *, instructions=False):
                     content = summary.pop("content").encode()
                     summary["content_bytes"] = len(content)
                     summary["content_sha256"] = hashlib.sha256(content).hexdigest()
+                if isinstance(summary.get("cursor"), str):
+                    summary["cursor"] = paging.position(summary["cursor"])
                 db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
                            (ticket, person, client, operation, json.dumps(summary), signature, "pending",
                             now + APPROVAL_SECONDS))

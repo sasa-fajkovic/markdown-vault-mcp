@@ -14,9 +14,7 @@ import time
 import unicodedata
 import uuid
 import zipfile
-from itertools import islice
-from contextlib import contextmanager
-from pathlib import Path
+from contextlib import closing, contextmanager
 
 import config
 import vaults
@@ -39,6 +37,7 @@ WRITE_PROBE_STEPS = {
     "rename": "rename a file without replacing another (renameat2 RENAME_NOREPLACE) in",
     "link": "create a hard link in",
 }
+DESCRIPTORS_EXHAUSTED = {errno.EMFILE, errno.ENFILE}
 UNSUPPORTED_ERRORS = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK,
                       errno.ENOLCK}
 EXISTS = "A file or folder already exists at the target path."
@@ -187,12 +186,13 @@ def parent(path, create=False):
 def addressable(name):
     try:
         path_parts(name)
+        name.encode()
     except ValueError:
         return False
     return True
 
 
-def list_folder(folder, offset, limit):
+def list_folder(folder, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
@@ -204,11 +204,12 @@ def list_folder(folder, offset, limit):
                 entries.append(prefix + child.name + "/")
             elif child.is_file(follow_symlinks=False):
                 entries.append(prefix + child.name)
-    return sorted(entries)[offset:offset + limit]
+    return [entry for entry in sorted(entries) if after is None or entry > after]
 
 
-def folder_tree(folder, recursive, offset, limit):
+def folder_tree(folder, recursive, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
+    cursor = after.split("/") if after is not None else None
 
     def children(parts):
         with directory(parts, agent=True) as fd, os.scandir(fd) as entries:
@@ -226,6 +227,10 @@ def folder_tree(folder, recursive, offset, limit):
         pending = [(parts + [name], kind) for name, kind in children(parts)]
         while pending:
             current, kind = pending.pop()
+            shown = cursor is None or current > cursor
+            holds_cursor = recursive and kind == "folder" and cursor is not None and cursor[:len(current)] == current
+            if not shown and not holds_cursor:
+                continue
             path = "/".join(current)
             item = {"path": path, "type": kind}
             nested = []
@@ -233,18 +238,20 @@ def folder_tree(folder, recursive, offset, limit):
                 try:
                     if recursive:
                         nested = children(current)
-                    with directory(current) as fd:
-                        readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
-                    if stat.S_ISREG(readme.st_mode):
-                        item["readme_path"] = path + "/README.md"
+                    if shown:
+                        with directory(current) as fd:
+                            readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISREG(readme.st_mode):
+                            item["readme_path"] = path + "/README.md"
                 except FileNotFoundError:
                     pass
                 except OSError:
                     item["error"] = "Could not read this folder."
-            yield item
+            if shown:
+                yield item
             pending.extend((current + [name], child_kind) for name, child_kind in nested)
 
-    return list(islice(walk(), offset, offset + limit))
+    return walk()
 
 
 def folder_instructions(path):
@@ -271,6 +278,45 @@ def folder_instructions(path):
                 break
             raise
     return rules
+
+
+def oversized_rule(rule, cap):
+    return {"path": rule["path"], "content": None, "revision": rule["revision"],
+            "error": f"These folder instructions have {len(rule['content']):,} characters, more than the {cap:,} one "
+                     "read returns. Read them in pages with read_lines on this path before acting."}
+
+
+def capped_rules(rules, cap):
+    if not cap:
+        return rules
+    return [oversized_rule(rule, cap) if rule["content"] is not None and len(rule["content"]) > cap else rule
+            for rule in rules]
+
+
+def rule_size(rule):
+    return len(json.dumps(rule, ensure_ascii=False))
+
+
+def bounded_rules(rules, cap, used):
+    rules = capped_rules(rules, cap)
+    if not cap:
+        return rules
+    kept = []
+    for index in range(len(rules) - 1, -1, -1):
+        rule = rules[index]
+        if used + rule_size(rule) > cap and rule["content"] is not None:
+            rule = {"path": rule["path"], "content": None, "revision": rule["revision"],
+                    "error": "These folder instructions did not fit in this response. Read them with "
+                             "get_folder_instructions for the same path before acting."}
+        if used + rule_size(rule) > cap and index:
+            kept.append({"path": rules[0]["path"], "content": None, "revision": None,
+                         "error": f"These folder instructions and the {index:,} after them did not fit in this "
+                                  "response. Read all of them with get_folder_instructions for the same path before "
+                                  "acting."})
+            break
+        kept.append(rule)
+        used += rule_size(rule)
+    return kept[::-1]
 
 
 def revision(info, data):
@@ -514,29 +560,92 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None, 
                 pass
 
 
-def scan(query=None, offset=0, limit=100):
-    hits = []
-    for folder, dirs, names in os.walk(vaults.root(), followlinks=False):
-        dirs[:] = sorted(d for d in dirs if addressable(d) and not (Path(folder) / d).is_symlink())
-        for name in sorted(names):
-            file = Path(folder) / name
-            if not addressable(name):
-                continue
-            path = file.relative_to(vaults.root()).as_posix()
-            try:
-                if not stat.S_ISREG(file.lstat().st_mode):
+def sorted_children(fd):
+    children = []
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if not addressable(entry.name):
                     continue
-                if query and query.casefold() not in path.casefold():
-                    if file.suffix.lower() != ".md":
-                        continue
-                    with parent(path) as (fd, entry):
-                        data = read_bytes(fd, entry)
-                    if query.casefold() not in data.decode(errors="replace").casefold():
-                        continue
-            except (OSError, ValueError):
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append((entry.name + "/", entry.name, True))
+                    elif entry.is_file(follow_symlinks=False):
+                        children.append((entry.name, entry.name, False))
+                except OSError:
+                    continue
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return iter(())
+    return iter(sorted(children))
+
+
+def vault_files(root, after):
+    stack = [(root, "", sorted_children(root))]
+    try:
+        while stack:
+            fd, prefix, pending = stack[-1]
+            child = next(pending, None)
+            if child is None:
+                stack.pop()
+                if stack:
+                    os.close(fd)
                 continue
-            hits.append(path)
-    return sorted(hits)[offset:offset + limit]
+            key, name, folder = child
+            path = prefix + key
+            if not folder:
+                if after is None or path > after:
+                    yield path, fd, name
+                continue
+            if after is not None and after > path and not after.startswith(path):
+                continue
+            try:
+                opened = os.open(name, DIRECTORY, dir_fd=fd)
+            except OSError as error:
+                if error.errno in DESCRIPTORS_EXHAUSTED:
+                    raise
+                continue
+            try:
+                listing = sorted_children(opened)
+            except BaseException:
+                os.close(opened)
+                raise
+            stack.append((opened, path, listing))
+    finally:
+        for fd, _, _ in stack[1:]:
+            os.close(fd)
+
+
+def note_contains(fd, name, folded):
+    if not name.lower().endswith(".md"):
+        return False
+    try:
+        data = read_bytes(fd, name)
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return False
+    except ValueError:
+        return False
+    return folded in data.decode(errors="replace").casefold()
+
+
+def scan(query=None, after=None):
+    folded = query.casefold() if query else None
+    try:
+        root = os.open(vaults.root(), DIRECTORY)
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return
+    try:
+        with closing(vault_files(root, after)) as found:
+            for path, fd, name in found:
+                if folded is None or folded in path.casefold() or note_contains(fd, name, folded):
+                    yield path
+    finally:
+        os.close(root)
 
 
 def move(path, destination, expected):
@@ -564,6 +673,17 @@ def delete_ticket(trash_fd, path, expected):
     if len(key) != 32:
         raise ValueError("Invalid trash receipt key")
     return hmac.digest(key, path.encode() + b"\x00" + expected.encode(), "sha256").hex()[:32]
+
+
+def refreshed_base(archive, ticket, path, base_revision, observer):
+    digest = hashlib.sha256(read_bytes(archive, ticket)).hexdigest()
+    base = observer("/delete-base", path=path, digest=digest, base=base_revision)
+    if not base["ready"] or base.get("base") != base_revision or base["revision"] == base_revision:
+        return base_revision
+    name = ticket + ".base"
+    write_bytes(archive, name, base["revision"].encode(), snapshot(archive, name)[1])
+    os.fsync(archive)
+    return base["revision"]
 
 
 def trash(path, expected, observer):
@@ -610,7 +730,7 @@ def trash(path, expected, observer):
                 try:
                     write_bytes(archive, ticket + ".base", base_revision.encode())
                 except FileExistsError:
-                    base_revision = read_bytes(archive, ticket + ".base").decode()
+                    write_bytes(archive, ticket + ".base", base_revision.encode(), snapshot(archive, ticket + ".base")[1])
                 os.fsync(archive)
                 write_bytes(archive, metadata, json.dumps(path).encode())
                 os.fsync(archive)
@@ -624,6 +744,8 @@ def trash(path, expected, observer):
                         raise FileChanged()
             except FileNotFoundError:
                 pass
+            if record is not None:
+                base_revision = refreshed_base(archive, ticket, path, base_revision, observer)
             remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
             write_bytes(archive, ticket + ".confirmed", remote.encode())
             os.fsync(archive)

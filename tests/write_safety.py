@@ -113,7 +113,7 @@ def check_instructions(root):
         rejected(PermissionError, "The owner has not granted the read operation to this agent", server.read_file, ordinary)
     (root / guidance).write_text("### Conventions\nUse dates.\n")
     version = server.read_file(guidance)["revision"]
-    sections = server.list_sections(guidance)["sections"]
+    sections = server.list_sections(guidance)["items"]
     ungranted = "The owner has not granted the instructions operation to this agent"
     rejected(PermissionError, ungranted, server.create_file, "AGENTS.md", "New rules.")
     rejected(PermissionError, ungranted, server.edit_file, guidance, version, "Replacement rules.")
@@ -192,7 +192,7 @@ def check_archives(root):
     original = b"# Planning\r\n\r\n## Details\r\nRecover this.\r\n"
     version = server.create_file(path, original.decode())["revision"]
     outline = server.list_sections(path)
-    section = outline["sections"][1]["section_id"]
+    section = outline["items"][1]["section_id"]
     revised = server.replace_section(path, section, version, "")["revision"]
     revised_bytes = (root / path).read_bytes()
     assert b"Recover this." not in revised_bytes
@@ -429,7 +429,7 @@ def check_unchanged_edits(root):
     unchanged = {"path": path, "revision": version}
     assert server.edit_file(path, version, original) == unchanged
     assert server.edit_file(path, version, base64.b64encode(original.encode()).decode(), "base64") == unchanged
-    section = server.list_sections(path)["sections"][1]
+    section = server.list_sections(path)["items"][1]
     body = server.read_section(path, section["section_id"], version)["content"]
     assert server.replace_section(path, section["section_id"], version, body) == unchanged
     after = (root / path).stat()
@@ -664,7 +664,7 @@ def check_outlines(root):
     marked = "Marked.md"
     server.create_file(marked, "\ufeff# Title\r\n\r\n## Part\r\nBody.\r\n")
     outline = server.list_sections(marked)
-    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["items"]] == [
         (1, "Title", 1, 4), (3, "Part", 2, 4)]
     assert server.read_section(marked, 1, outline["revision"])["content"] == "# Title\r\n\r\n## Part\r\nBody.\r\n"
     server.replace_section(marked, 3, outline["revision"], "## Part\r\nChanged.\r\n")
@@ -672,15 +672,15 @@ def check_outlines(root):
     copied = server.read_file(marked)
     server.replace_section(marked, 1, copied["revision"], copied["content"].replace("Changed.", "Again."))
     assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nAgain.\r\n".encode()
-    assert [item["heading"] for item in server.list_sections(marked)["sections"]] == ["Title", "Part"]
+    assert [item["heading"] for item in server.list_sections(marked)["items"]] == ["Title", "Part"]
     wrapped = "Wrapped.md"
     server.create_file(wrapped, "Line one\n  Line two\n===\nBody.\n")
-    assert [item["heading"] for item in server.list_sections(wrapped)["sections"]] == ["Line one Line two"]
+    assert [item["heading"] for item in server.list_sections(wrapped)["items"]] == ["Line one Line two"]
     setext = "Setext.md"
     server.create_file(setext, "---\ntitle: x\n---\n# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n\nPart\n----\nAlso kept.\n"
                                "\n```\n# fenced\nNot a title\n===\n```\n")
     outline = server.list_sections(setext)
-    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["items"]] == [
         (4, "Intro", 1, 7), (8, "Underlined", 1, 21), (13, "Part", 2, 21)]
     server.replace_section(setext, 4, outline["revision"], "# Intro\n\nRevised.\n\n")
     assert (root / setext).read_text() == ("---\ntitle: x\n---\n# Intro\n\nRevised.\n\nUnderlined\n==========\n\nKept.\n\n"
@@ -688,7 +688,7 @@ def check_outlines(root):
 
 
 def headings(path):
-    return [(item["heading"], item["level"]) for item in server.list_sections(path)["sections"]]
+    return [(item["heading"], item["level"]) for item in server.list_sections(path)["items"]]
 
 
 def check_section_boundaries(root):
@@ -750,7 +750,7 @@ def check_tables(root):
     path = "Tables.md"
     server.create_file(path, "# Data\n\n| a | b |\n|---|---|\n| 1 | 2 |\n---\nAfter the rule.\n\n| c | d |\n|---|---|\n"
                              "| 3 | 4 |\n## Totals\nSum.\n\nOption a | option b\n---\nChosen.\n")
-    assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["sections"]] == [
+    assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["items"]] == [
         (1, "Data", 1), (12, "Totals", 2), (15, "Option a | option b", 2)]
     for path, text, expected in (
             ("Piped.md", "# A\n## Q1 | Q2\n|---|---|\n| 1 | 2 |\n# B\n",
@@ -758,7 +758,7 @@ def check_tables(root):
             ("Trailing.md", "## Totals |\n|---|\n| 3 |\n# B\n", [(1, "Totals |", 2, 3), (4, "B", 1, 4)])):
         server.create_file(path, text)
         assert [(item["section_id"], item["heading"], item["level"], item["end_line"])
-                for item in server.list_sections(path)["sections"]] == expected, path
+                for item in server.list_sections(path)["items"]] == expected, path
 
 
 def check_stale_revisions(root):
@@ -801,6 +801,109 @@ def check_stale_revisions(root):
     assert (root / path).read_text() == "changed meanwhile\n" and archived(root) == recovered
 
 
+def check_delete_retries(root):
+    rule("delete", "allow")
+    remote = {}
+    calls = []
+
+    def observer(endpoint, *, payload=None, **params):
+        calls.append((endpoint, params.get("base")))
+        if endpoint == "/status":
+            return {"remote_deleted": remote["deleted"], "remote_revision": remote["revision"]}
+        if endpoint == "/delete-base":
+            matches = not remote["deleted"] and params["digest"] == remote["digest"]
+            if matches and params.get("base", remote["revision"]) in (remote["revision"], *remote["extends"]):
+                echo = {"base": params["base"]} if "base" in params and remote.get("echo", True) else {}
+                return {"ready": True, "revision": remote["revision"], **echo}
+            return {"ready": False}
+        if remote.pop("unreachable", False):
+            raise OSError("fixture connection lost")
+        calls[-1] = (endpoint, payload["revision"])
+        if remote["deleted"]:
+            if payload["revision"] == remote["parent"]:
+                return {"remote_revision": remote["revision"]}
+            raise RuntimeError("The remote deletion belongs to another revision.")
+        if payload["revision"] != remote["revision"]:
+            raise RuntimeError("The branches changed. Read the current versions again.")
+        generation = int(remote["revision"].split("-")[0]) + 1
+        remote.update(parent=remote["revision"], revision=f"{generation}-deleted", deleted=True)
+        (root / payload["path"]).unlink()
+        if remote.pop("lose_reply", False):
+            raise TimeoutError("fixture reply lost")
+        return {"remote_revision": remote["revision"]}
+
+    def interrupted(path, text):
+        version = server.create_file(path, text)["revision"]
+        remote.clear()
+        remote.update(revision="1-first", digest=hashlib.sha256(text.encode()).hexdigest(), deleted=False, extends=(),
+                      unreachable=True)
+        rejected(OSError, "fixture connection lost", server.delete_file, path, version)
+        base, = [item for item in (root / ".brain-mcp-trash").glob("*.base")
+                 if json.loads(item.with_suffix(".json").read_text()) == path]
+        assert base.read_text() == "1-first"
+        calls.clear()
+        return version, base
+
+    with patch.object(server.conflicts, "request", side_effect=observer):
+        path = "Retry/Resaved.md"
+        version, base = interrupted(path, "same bytes\n")
+        remote.update(revision="2-resaved", extends=("1-first",))
+        assert server.read_file(path)["revision"] == version
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert ("/delete-base", "1-first") in calls and calls[-1] == ("/delete", "2-resaved")
+        assert base.read_text() == "2-resaved"
+        calls.clear()
+        assert server.delete_file(path, version) == receipt and calls == []
+        assert server.restore_file(receipt["restore_id"])["status"] == "restored"
+        assert (root / path).read_text() == "same bytes\n"
+
+        path = "Retry/Edited.md"
+        version, base = interrupted(path, "seen bytes\n")
+        remote.update(revision="2-edited", digest=hashlib.sha256(b"edited elsewhere\n").hexdigest(), extends=("1-first",))
+        for _ in range(2):
+            rejected(RuntimeError, "The branches changed", server.delete_file, path, version)
+        assert calls[-1] == ("/delete", "1-first") and base.read_text() == "1-first"
+        assert (root / path).read_text() == "seen bytes\n" and not remote["deleted"]
+
+        path = "Retry/Unchecked.md"
+        version, base = interrupted(path, "unchecked base\n")
+        remote.update(revision="2-resaved", extends=("1-first",), echo=False)
+        rejected(RuntimeError, "The branches changed", server.delete_file, path, version)
+        assert calls[-1] == ("/delete", "1-first") and base.read_text() == "1-first" and not remote["deleted"]
+
+        path = "Retry/Lost.md"
+        version, base = interrupted(path, "lost reply\n")
+        remote.update(revision="2-resaved", extends=("1-first",), lose_reply=True)
+        rejected(OSError, "fixture reply lost", server.delete_file, path, version)
+        assert base.read_text() == "2-resaved" and remote["parent"] == "2-resaved"
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert [call for call in calls if call[0] == "/delete"] == [("/delete", "2-resaved")] * 2
+
+        path = "Retry/Crashed.md"
+        version = server.create_file(path, "crash before metadata\n")["revision"]
+        remote.clear()
+        remote.update(revision="1-first", digest=hashlib.sha256(b"crash before metadata\n").hexdigest(), deleted=False,
+                      extends=())
+        write = files.write_bytes
+
+        def crash(fd, name, *args, **kwargs):
+            if name.endswith(".json"):
+                raise OSError("fixture crash before metadata")
+            return write(fd, name, *args, **kwargs)
+
+        with patch.object(files, "write_bytes", side_effect=crash):
+            rejected(OSError, "fixture crash before metadata", server.delete_file, path, version)
+        base, = [item for item in (root / ".brain-mcp-trash").glob("*.base") if not item.with_suffix(".json").exists()]
+        assert base.read_text() == "1-first" and not remote["deleted"]
+        remote.update(revision="2-resaved", extends=("1-first",))
+        calls.clear()
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert base.read_text() == "2-resaved" and calls == [("/delete-base", None), ("/delete", "2-resaved")]
+
+
 def check_instruction_race(root):
     note = "Topic/Note.md"
     server.create_file(note, "# Note\nBody.\n")
@@ -822,7 +925,7 @@ def check_instruction_race(root):
         with patch.object(files.os, "fstat", side_effect=racing):
             rejected(ValueError, "The file changed. Read the latest revision first.", call, note)
         assert raced
-    assert server.get_folder_instructions(note)[0]["content"] == "Root rules, revised meanwhile.\n"
+    assert server.get_folder_instructions(note)["items"][0]["content"] == "Root rules, revised meanwhile.\n"
 
 
 def check_unreadable_entries(root):
@@ -842,7 +945,7 @@ def check_unreadable_entries(root):
         create()
         expected = [{"path": "AGENTS.md", "content": "Root rules.\n"},
                     {"path": "Shared/AGENTS.md", "content": None, "revision": None}]
-        for found in (server.read_file(note)["folder_instructions"], server.get_folder_instructions(note),
+        for found in (server.read_file(note)["folder_instructions"], server.get_folder_instructions(note)["items"],
                       server.read_section(note, 1, server.list_sections(note)["revision"])["folder_instructions"]):
             assert [{key: entry[key] for key in item} for entry, item in zip(found, expected)] == expected, variant
             assert len(found) == 2 and "Could not read" in found[1]["error"], variant
@@ -861,20 +964,20 @@ def check_unreadable_entries(root):
     (private / "Inside.md").write_text("needle inside a locked folder\n")
     locked.chmod(0)
     private.chmod(0)
-    assert server.search("needle") == [note]
-    assert server.search("no such text") == []
-    assert server.search("slash") == []
+    assert server.search("needle") == {"items": [note], "next": None}
+    assert server.search("no such text") == {"items": [], "next": None}
+    assert server.search("slash") == {"items": [], "next": None}
     unaddressable = ("slash", "\x01", "Odd")
-    listed = server.list_files()
+    listed = server.list_files()["items"]
     assert note in listed and "Shared/Locked.md" in listed and not any(odd in path for odd in unaddressable for path in listed)
     children = server.list_files(folder="Shared")
-    assert children == ["Shared/Locked.md", "Shared/Private/", "Shared/Topic/"]
-    tree = {item["path"]: item for item in server.list_files(folder="Shared", recursive=True)}
+    assert children == {"items": ["Shared/Locked.md", "Shared/Private/", "Shared/Topic/"], "next": None}
+    tree = {item["path"]: item for item in server.list_files(folder="Shared", recursive=True)["items"]}
     assert note in tree and "Shared/Private/Inside.md" not in tree
     assert not any(odd in path for odd in unaddressable for path in tree)
     assert tree["Shared/Private"] == {"path": "Shared/Private", "type": "folder", "error": "Could not read this folder."}
     assert tree["Shared/Topic"] == {"path": "Shared/Topic", "type": "folder"}
-    shallow = server.list_files(folder="Shared", recursive=False)
+    shallow = server.list_files(folder="Shared", recursive=False)["items"]
     assert [item for item in shallow if item["path"] == "Shared/Private"] == [tree["Shared/Private"]]
     assert not any(odd in item["path"] for odd in unaddressable for item in shallow)
     private.chmod(0o700)
@@ -1142,14 +1245,14 @@ def main():
                           check_unchanged_edits, check_archive_format, check_directory_sync, check_write_support,
                           check_write_support_errors, check_write_support_collisions, check_startup_probe,
                           check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
-                          check_instruction_race, check_unreadable_entries, check_edit_purge):
+                          check_delete_retries, check_instruction_race, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
           "directory sync and its failures, the start-up write probe, section outlines and boundaries, tables, stale "
-          "revisions, instruction races, unreadable entries, new-name checks, edit archive retention, hourly scans, size "
+          "revisions, delete retries, instruction races, unreadable entries, new-name checks, edit archive retention, hourly scans, size "
           "cap and settings, and both archive purges passed.")
 
 

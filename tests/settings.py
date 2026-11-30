@@ -10,8 +10,8 @@ import config
 
 NAMES = ("MCP_AUTH_MODE", "VAULT_OWNER", "MCP_PUBLIC_URL", "OIDC_PROVIDER", "OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET",
          "OIDC_SUBJECT", "MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT", "MCP_EXTRA_INSTRUCTIONS",
-         "MCP_REJECTED_FOLDER_NAMES", "MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB", "OAUTH_CLIENT_IP_HEADER",
-         "OAUTH_MIN_FREE_BYTES", "OAUTH_MIN_FREE_INODES")
+         "MCP_REJECTED_FOLDER_NAMES", "MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB", "MCP_READ_MAX_CHARS",
+         "OAUTH_CLIENT_IP_HEADER", "OAUTH_MIN_FREE_BYTES", "OAUTH_MIN_FREE_INODES")
 LOCAL = {"MCP_PUBLIC_URL": "https://notes.example.test", "VAULT_OWNER": "owner"}
 OIDC = {"MCP_PUBLIC_URL": "https://notes.example.test", "MCP_AUTH_MODE": "oidc", "OIDC_ISSUER": "https://id.example.test",
         "OIDC_ID": "fixture-id", "OIDC_SECRET": "fixture-secret", "OIDC_SUBJECT": "subject"}
@@ -66,13 +66,16 @@ CASES = (
     ({**LOCAL, **APPROVAL, "VAULT_OWNER": None, "OIDC_SUBJECT": "owner", "MCP_OWNER_SUBJECT": "other"},
      ["Set MCP_OWNER_SUBJECT to the gateway owner from OIDC_SUBJECT, 'owner'"]),
     ({**LOCAL, "MCP_EXTRA_INSTRUCTIONS": "a\nb", "MCP_REJECTED_FOLDER_NAMES": "a/b", "MCP_EDIT_RETENTION_DAYS": "-1",
-      "MCP_EDIT_ARCHIVE_MAX_GB": "1.5", "OAUTH_MIN_FREE_BYTES": "", "OAUTH_MIN_FREE_INODES": "-1"},
+      "MCP_EDIT_ARCHIVE_MAX_GB": "1.5", "MCP_READ_MAX_CHARS": "999",
+      "OAUTH_MIN_FREE_BYTES": "", "OAUTH_MIN_FREE_INODES": "-1"},
      ["Set MCP_EXTRA_INSTRUCTIONS to at most 2000 characters of plain text on one line",
       "Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths",
       "Set MCP_EDIT_RETENTION_DAYS to a whole number of days to keep edit archives, 0 to keep them forever, "
       "or leave it empty for the default 30\n"
       "Set MCP_EDIT_ARCHIVE_MAX_GB to a whole number of gigabytes for all edit archives, 0 for no cap, "
       "or leave it empty for the default 10",
+      "Set MCP_READ_MAX_CHARS to a whole number of characters one read may return, at least 1000, 0 for no cap, "
+      "or leave it empty for the default 100000",
       "Set OAUTH_MIN_FREE_BYTES to a whole number of bytes, 0 or more, such as the default 134217728\n"
       "Set OAUTH_MIN_FREE_INODES to a whole number of inodes, 0 or more, such as the default 1024"]),
 )
@@ -125,6 +128,7 @@ def check_values():
         assert config.load() == config.Settings("local", "owner", "https://notes.example.test", "", None, None, None)
         assert config.oauth_free_space() == (128 * 1024 * 1024, 1024)
         assert config.edit_archive_limits() == (30, 10)
+        assert config.read_limit() == 100_000
         assert (config.client_ip_header(), config.extra_instructions(), config.rejected_folders()) == ("", "", [])
         assert config.private_owner("https://notes.example.test", ["owner"]) == ("", "", "")
     with environment({**OIDC, "MCP_PUBLIC_URL": "https://notes.example.test/", "OIDC_ISSUER": "https://id.example.test/"}):

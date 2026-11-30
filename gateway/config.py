@@ -12,6 +12,8 @@ PRIVATE_OWNER = ("MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJEC
 MAX_INSTRUCTION_CHARS = 2000
 EDIT_RETENTION_DAYS = 30
 EDIT_ARCHIVE_MAX_GB = 10
+READ_MAX_CHARS = 100_000
+READ_MIN_CHARS = 1000
 OAUTH_MIN_FREE_BYTES = 128 * 1024 * 1024
 OAUTH_MIN_FREE_INODES = 1024
 
@@ -191,6 +193,15 @@ def edit_archive_limits():
     return limits
 
 
+def read_limit():
+    meaning = f"characters one read may return, at least {READ_MIN_CHARS}, 0 for no cap"
+    value = whole_number("MCP_READ_MAX_CHARS", READ_MAX_CHARS, meaning)
+    if 0 < value < READ_MIN_CHARS:
+        raise ValueError(f"Set MCP_READ_MAX_CHARS to a whole number of {meaning}, or leave it empty for the default "
+                         f"{READ_MAX_CHARS}")
+    return value
+
+
 def reserve(name, default, unit):
     try:
         value = int(read(name, str(default)))
@@ -222,7 +233,8 @@ def survey():
         attempt(problems, no_private_owner, mode)
     elif mode == "local":
         attempt(problems, private_owner, public, [name] if name else None)
-    for reader in (client_ip_header, extra_instructions, rejected_folders, edit_archive_limits, oauth_free_space):
+    for reader in (client_ip_header, extra_instructions, rejected_folders, edit_archive_limits, read_limit,
+                   oauth_free_space):
         attempt(problems, reader)
     oidc_id, oidc_secret = client or (None, None)
     return Settings(mode, name, public, issuer_url, provider, oidc_id, oidc_secret), problems
