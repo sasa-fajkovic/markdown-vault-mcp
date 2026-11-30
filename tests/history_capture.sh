@@ -33,7 +33,9 @@ refuses() {
 }
 
 mkdir -p "$vault/Projects/Garden/Design" "$vault/.brain-mcp-trash" "$vault/.brain-mcp-edits" "$vault/.brain-mcp-log" \
-    "$vault/.obsidian" "$vault/Inbox"
+    "$vault/.obsidian" "$vault/Inbox" "$vault/Projects/.cache"
+printf 'hidden draft\n' > "$vault/Projects/.draft.md"
+printf 'hidden cache\n' > "$vault/Projects/.cache/index.md"
 printf '# Plan\n\nSow in spring.\n' > "$vault/Projects/Garden/Plan.md"
 printf '\x00\x01\x02binary' > "$vault/Projects/Garden/Design/plot.bin"
 printf 'Remove me\n' > "$vault/Inbox/Old.md"
@@ -59,6 +61,10 @@ ln -s Projects "$vault/Linked folder"
 
 "$capture" "$vault" "$history" || fail "the second snapshot failed"
 [[ "$(commits)" == 1 ]] || fail "a run without changes added a commit"
+
+printf 'stray\n' > "$history/stage/.stray.md"
+"$capture" "$vault" "$history" || fail "the snapshot after a hidden file appeared in the stage failed"
+[[ ! -e "$history/stage/.stray.md" && "$(commits)" == 1 ]] || fail "a hidden file in the stage was kept or committed"
 
 printf '# Plan\n\nSow in April.\n' > "$vault/Projects/Garden/Plan.md"
 printf '# Notes\n' > "$vault/Inbox/New.md"
@@ -100,4 +106,4 @@ refuses "The vault and its history need separate directories." "$capture" "$vaul
 refuses "The vault and its history need separate directories." "$capture" "$vault/Projects" "$vault"
 [[ ! -e "$work/other" && ! -e "$vault/history" ]] || fail "a refused run created a history directory"
 [[ "$(commits)" == 4 ]] || fail "a refused run changed the history"
-echo "Passed the first snapshot, an unchanged rerun, added, changed, removed and same-size edits, rsync exit codes 24 and 23, hidden and linked entries, and refused arguments."
+echo "Passed the first snapshot, an unchanged rerun, added, changed, removed and same-size edits, rsync exit codes 24 and 23, hidden entries in the vault and the stage, linked entries, and refused arguments."
