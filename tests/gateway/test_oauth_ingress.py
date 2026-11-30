@@ -47,7 +47,9 @@ def server(loop):
             "OAUTH_MIN_FREE_BYTES": "134217728",
             "OAUTH_MIN_FREE_INODES": "1024",
         }):
-            yield importlib.import_module("server")
+            module = importlib.import_module("server")
+            assert not list(auth_home.rglob("*.json"))
+            yield module
 
 
 async def test_oauth(server):
@@ -74,7 +76,6 @@ async def test_oauth(server):
     auth = server.auth
     store = auth._default_file_store
     auth_home = Path(os.environ["FASTMCP_HOME"])
-    assert not list(auth_home.rglob("*.json"))
 
     async with AsyncClient(transport=ASGITransport(app), base_url=str(auth.base_url)) as client:
         response = await client.post("/register", json=registration)
