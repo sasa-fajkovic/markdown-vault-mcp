@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import ctypes
 import errno
@@ -17,14 +18,29 @@ import uuid
 import zipfile
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+import pytest
+from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
 
+ISSUER = "https://oidc.example.test"
 os.environ.update(OIDC_ID="fixture", OIDC_SECRET="fixture", OIDC_SUBJECT="fixture",
-                  MCP_PUBLIC_URL="https://gateway.example.test", OIDC_ISSUER="https://oidc.example.test")
+                  MCP_PUBLIC_URL="https://gateway.example.test", OIDC_ISSUER=ISSUER)
 
-with patch("fastmcp.server.auth.oidc_proxy.OIDCProxy", return_value=StaticTokenVerifier({})):
+
+def discovered(config_url, *, strict, timeout_seconds):
+    return OIDCConfiguration(
+        issuer=ISSUER, authorization_endpoint=ISSUER + "/authorize", token_endpoint=ISSUER + "/token",
+        jwks_uri=ISSUER + "/jwks", response_types_supported=["code"], subject_types_supported=["public"],
+        id_token_signing_alg_values_supported=["RS256"])
+
+
+def offline_discovery():
+    return patch.object(OIDCConfiguration, "get_oidc_configuration", side_effect=discovered)
+
+
+with offline_discovery():
     import server
 
 import config
@@ -84,7 +100,7 @@ def counted_listings():
 def start_gateway():
     spec = importlib.util.spec_from_file_location("gateway_variant", server.__file__)
     variant = importlib.util.module_from_spec(spec)
-    with patch("fastmcp.server.auth.oidc_proxy.OIDCProxy", return_value=StaticTokenVerifier({})):
+    with offline_discovery():
         spec.loader.exec_module(variant)
     return variant
 
@@ -1218,9 +1234,10 @@ def check_migration(state):
                 pass
 
 
-def main():
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
+@pytest.fixture(scope="module", autouse=True)
+def scratch():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
         state = root / "policy.sqlite"
         vault = root / "vault"
         vault.mkdir()
@@ -1231,30 +1248,58 @@ def main():
             patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
             patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
         ):
-            check_migration(state)
-            check_archive_settings()
-            check_instructions(vault)
-            check_approval_window(vault)
-            check_archives(vault)
-            check_trash(vault)
-            check_name_collisions(vault)
-            check_name_retries(vault)
-            check_folder_names(vault)
-            check_syncing_names(vault)
-            for check in (check_archive_retention, check_archive_scans, check_archive_cap, check_archived_lookup,
-                          check_unchanged_edits, check_archive_format, check_directory_sync, check_write_support,
-                          check_write_support_errors, check_write_support_collisions, check_startup_probe,
-                          check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
-                          check_delete_retries, check_instruction_race, check_unreadable_entries, check_edit_purge):
-                isolated = root / check.__name__
-                isolated.mkdir()
-                with patch.object(vaults, "root", return_value=isolated):
-                    check(isolated)
-    print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
-          "directory sync and its failures, the start-up write probe, section outlines and boundaries, tables, stale "
-          "revisions, delete retries, instruction races, unreadable entries, new-name checks, edit archive retention, hourly scans, size "
-          "cap and settings, and both archive purges passed.")
+            yield SimpleNamespace(root=root, state=state, vault=vault)
 
 
-if __name__ == "__main__":
-    main()
+def test_external_auth():
+    assert type(server.auth) is server.VaultAuth and server.mode == "oidc"
+    assert server.mcp.auth is server.auth and server.HTTP_MIDDLEWARE[0].kwargs["provider"] is server.auth
+    assert asyncio.run(server.auth.load_access_token("not-a-token")) is None
+
+
+@pytest.mark.incremental
+class TestSharedVault:
+    def test_migration(self, scratch):
+        check_migration(scratch.state)
+
+    def test_archive_settings(self):
+        check_archive_settings()
+
+    def test_instructions(self, scratch):
+        check_instructions(scratch.vault)
+
+    def test_approval_window(self, scratch):
+        check_approval_window(scratch.vault)
+
+    def test_archives(self, scratch):
+        check_archives(scratch.vault)
+
+    def test_trash(self, scratch):
+        check_trash(scratch.vault)
+
+    def test_name_collisions(self, scratch):
+        check_name_collisions(scratch.vault)
+
+    def test_name_retries(self, scratch):
+        check_name_retries(scratch.vault)
+
+    def test_folder_names(self, scratch):
+        check_folder_names(scratch.vault)
+
+    def test_syncing_names(self, scratch):
+        check_syncing_names(scratch.vault)
+
+
+@pytest.mark.parametrize("check", (
+    check_archive_retention, check_archive_scans, check_archive_cap, check_archived_lookup, check_unchanged_edits,
+    check_archive_format, check_directory_sync, check_write_support, check_write_support_errors,
+    check_write_support_collisions, check_startup_probe, check_outlines, check_section_boundaries, check_tables,
+    check_stale_revisions, check_delete_retries, check_instruction_race, check_unreadable_entries, check_edit_purge,
+), ids=lambda check: check.__name__.removeprefix("check_"))
+def test_isolated_vault(check, scratch):
+    for operation in policy.OPERATIONS:
+        rule(operation, "allow")
+    isolated = scratch.root / check.__name__
+    isolated.mkdir()
+    with patch.object(vaults, "root", return_value=isolated):
+        check(isolated)

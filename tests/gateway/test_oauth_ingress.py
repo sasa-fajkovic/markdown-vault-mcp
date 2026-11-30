@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from httpx2 import ASGITransport, AsyncClient
 from starlette.responses import PlainTextResponse
 
@@ -28,6 +29,25 @@ class AuditLines(logging.Handler):
 
 async def accepted(scope, receive, send):
     await PlainTextResponse("accepted")(scope, receive, send)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def server(loop):
+    with TemporaryDirectory() as state:
+        auth_home = Path(state) / "auth"
+        assert not auth_home.exists()
+        with patch.dict(os.environ, {
+            "FASTMCP_HOME": str(auth_home),
+            "MCP_PUBLIC_URL": "https://gateway.invalid",
+            "OIDC_PROVIDER": "nextcloud",
+            "OIDC_ISSUER": "https://identity.invalid",
+            "OIDC_ID": "fixture-id",
+            "OIDC_SECRET": "fixture-secret",
+            "OIDC_SUBJECT": "fixture-subject",
+            "OAUTH_MIN_FREE_BYTES": "134217728",
+            "OAUTH_MIN_FREE_INODES": "1024",
+        }):
+            yield importlib.import_module("server")
 
 
 async def test_oauth(server):
@@ -95,7 +115,7 @@ async def test_oauth(server):
         result = parse_qs(urlsplit(response.headers["location"]).query)
         assert result["state"] == [authorization["state"]]
 
-        record = await auth._client_store.get(key=client_id)
+        record = await auth.get_client(client_id)
         await auth._client_store.put(key=client_id, value=record)
         _, ttl = await store.ttl(key=client_id, collection="mcp-oauth-proxy-clients")
         assert ttl is None
@@ -346,33 +366,3 @@ async def test_address_budgets():
                 assert "OAUTH_CLIENT_IP_HEADER" in str(error)
             else:
                 raise AssertionError("An invalid client address header was accepted")
-
-
-async def main():
-    with TemporaryDirectory() as state:
-        auth_home = Path(state) / "auth"
-        assert not auth_home.exists()
-        with patch.dict(os.environ, {
-            "FASTMCP_HOME": str(auth_home),
-            "MCP_PUBLIC_URL": "https://gateway.invalid",
-            "OIDC_PROVIDER": "nextcloud",
-            "OIDC_ISSUER": "https://identity.invalid",
-            "OIDC_ID": "fixture-id",
-            "OIDC_SECRET": "fixture-secret",
-            "OIDC_SUBJECT": "fixture-subject",
-            "OAUTH_MIN_FREE_BYTES": "134217728",
-            "OAUTH_MIN_FREE_INODES": "1024",
-        }):
-            server = importlib.import_module("server")
-            await test_oauth(server)
-            await test_cleanup(server)
-            await test_limits(server)
-            await test_client_budgets(server)
-            await test_address_budgets()
-    print("Passed cold OAuth registration, consent TTL, token renewal, cleanup, ingress limits, per-client token budgets, "
-          "code-checked exchanges, per-address budgets with a shared ceiling, sign-in ceilings, scoped address rejection, "
-          "and bounded budget tables.")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
