@@ -425,6 +425,17 @@ def test_log_entry_meets_a_file_that_synced_in_before_the_move(vault, synced, ac
     assert (vault / ENTRY).read_text() == synced
 
 
+def test_log_entry_refuses_staged_bytes_that_differ_from_a_file_that_synced_in(vault):
+    with crash(log_entries, "remember"):
+        create("# Visit\n")
+    (vault / ENTRY).write_text("# Visit, written elsewhere\n")
+    for _ in range(2):
+        with in_use():
+            create("# Visit, written elsewhere\n")
+    assert (vault / ENTRY).read_text() == "# Visit, written elsewhere\n"
+    assert store(vault, ".pending").read_text() == "# Visit\n"
+
+
 def test_log_entry_returns_the_revision_after_a_crash_following_the_move(vault):
     with moving(".pending", after=True):
         create("# Visit\n")
