@@ -23,9 +23,10 @@ def check(condition, message):
 def refused(code, text, call, *args):
     try:
         call(*args)
-    except (ValueError, RuntimeError) as error:
+    except Exception as error:
         check(getattr(error, "refusal_code", None) == code and str(error) == text,
-              f"{call.__name__} should be refused with [{code}] {text}, got [{getattr(error, 'refusal_code', None)}] {error}")
+              f"{call.__name__} should be refused with [{code}] {text}, got {type(error).__name__} "
+              f"[{getattr(error, 'refusal_code', None)}] {error}")
         return
     raise AssertionError(f"{call.__name__} should be refused with [{code}]")
 
@@ -106,8 +107,7 @@ def finish(note, revision, base):
           "CouchDB holds the original bytes at the newer revision")
     refused("sync_changed", CHANGED, server.delete_file, note, revision)
     reread = server.read_file(note)["revision"]
-    check(reread == revision, "Reading the note again returns the same revision")
-    refused("sync_changed", CHANGED, server.delete_file, note, reread)
+    check(reread == revision, "Reading the note again returns the revision the refused retry used")
     refused("delete_unconfirmed", "Deletion has not been confirmed. Retry the original delete first.",
             server.restore_file, restore_id(note, revision))
     edited = server.edit_file(note, reread, EDITED)["revision"]
@@ -143,8 +143,9 @@ def main():
                 for table in ("rules", "clients", "requests"):
                     db.execute(f"DELETE FROM {table} WHERE person=? AND client=?", (policy.OWNER, client))
     if phase == "finish":
-        print("Passed the delete retry after a device changed the note and changed it back: the retry and a delete at "
-              "the reread revision are refused, the interrupted restore ID stays unconfirmed, and an edit then deletes.")
+        print("Passed the delete retry after a device changed the note and changed it back: the retry is refused, "
+              "reading the note again returns the same revision, the interrupted restore ID stays unconfirmed, "
+              "and an edit then deletes.")
 
 
 if __name__ == "__main__":

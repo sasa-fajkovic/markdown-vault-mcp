@@ -99,6 +99,8 @@ def page_through(baseline, note):
           f"The note's changes row comes after the first {BATCH} rows")
     found = pages()
     listed = [entry for page in found for entry in page["items"]]
+    check(any(entry["path"] == note for entry in listed),
+          f"The conflicted note, whose changes row comes after the first {BATCH} rows, is listed")
     check(len(found) > 1 and all(len(page["items"]) + page["unclassified"] == 50 for page in found[:-1]),
           "The conflicts fill more than one page of 50")
     check(len({entry["path"] for entry in listed}) == len(listed), "No conflict is listed twice")
