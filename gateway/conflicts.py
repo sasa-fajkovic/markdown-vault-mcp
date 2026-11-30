@@ -39,8 +39,8 @@ class ObserverUnavailable(RuntimeError):
 
 
 class ObserverRefused(RuntimeError):
-    def __init__(self, status, message):
-        self.refusal_code = OBSERVER_REFUSALS[status]
+    def __init__(self, status, message, endpoint=None):
+        self.refusal_code = "invalid_argument" if (endpoint, status) == ("/conflicts", 422) else OBSERVER_REFUSALS[status]
         super().__init__(message)
 
 
@@ -64,7 +64,7 @@ def request(endpoint, *, payload=None, **params):
 
         response = conn.getresponse()
         if response.status in OBSERVER_REFUSALS:
-            raise ObserverRefused(response.status, response.read(512).decode())
+            raise ObserverRefused(response.status, response.read(512).decode(), endpoint)
         if response.status == 200:
             return json.loads(response.read())
         reason = failure_reason(response)

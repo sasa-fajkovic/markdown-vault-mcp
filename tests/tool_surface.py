@@ -957,10 +957,20 @@ async def check_error_codes(vault):
             FakeObserver.replies = {"/versions": (422, "Choose a visible Markdown note")}
             await refused("sync_refused", "read_conflict_versions", plan, "Choose a visible Markdown note",
                           "refused", "ObserverRefused")
+            FakeObserver.replies = {"/conflicts": (422, "Invalid bookmark")}
+            await refused("invalid_argument", "list_conflicts", {"bookmark": "YQ=="}, "Invalid bookmark",
+                          "invalid_argument", "ObserverRefused")
+            await refused("invalid_argument", "list_conflicts", {"bookmark": "x" * 4097}, "Invalid bookmark",
+                          "invalid_argument", "ValueError")
             transient = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
             FakeObserver.replies = {"/status": (503, ""), "/conflicts": (503, "")}
             await refused("sync_unavailable", "list_conflicts", {}, transient, "unavailable", "ObserverUnavailable")
             await refused("sync_unavailable", "edit_file", edit, transient, "unavailable", "ObserverUnavailable")
+            FakeObserver.replies = {"/conflicts": (503, json.dumps({"reason": "deadline_exceeded"}))}
+            await refused("sync_unavailable", "list_conflicts", {}, "LiveSync conflict status unavailable: listing "
+                          "conflicts did not finish in time. Retry later. If it keeps failing, the vault database may "
+                          "be too large to list, so check single paths with sync_status.", "unavailable",
+                          "ObserverUnavailable")
             FakeObserver.replies = {"/status": (503, json.dumps({"reason": "couchdb_auth"}))}
             await refused("sync_needs_owner", "edit_file", edit, "LiveSync conflict status unavailable: the sync "
                           "setup needs the owner's attention (couchdb_auth). Retrying will not help until the owner "
