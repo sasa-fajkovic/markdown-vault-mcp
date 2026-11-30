@@ -26,7 +26,10 @@ cleanup() {
     if [[ "$status" != 0 ]]; then
         "${compose[@]}" logs --no-color --tail 100 couchdb || true
     fi
-    "${compose[@]}" down --volumes --remove-orphans --timeout 5 || status=1
+    if ! "${compose[@]}" down --volumes --remove-orphans --timeout 5; then
+        echo "Cleanup did not finish. Remove what is left with docker compose -p $project down --volumes --remove-orphans." >&2
+        status=1
+    fi
     exit "$status"
 }
 trap cleanup EXIT
