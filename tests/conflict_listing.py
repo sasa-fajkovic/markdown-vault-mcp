@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+import files
 import policy
 import server
 
@@ -150,6 +151,8 @@ def merged(note):
 def clean(seed, note):
     if note and server.sync_status(note)["state"] == "conflict":
         merged(note)
+        with files.directory(["Examples"]) as examples:
+            os.rmdir(note.split("/")[1], dir_fd=examples)
     deleted, branched = synthetic(seed)
     pending = list((deleted | branched).items())
     for start in range(0, len(pending), 100):
