@@ -1703,6 +1703,42 @@ def check_deep_tree(vault):
     shutil.rmtree(vault / "Deep")
 
 
+def check_long_paths(vault):
+    deepest = "Byte" + "/x" * 2039
+    longest = deepest + "/ab.md"
+    assert len(longest.encode()) == files.MAX_PATH_BYTES
+    server.create_file(longest, "longneedle\n")
+    fd = os.open(vault, os.O_RDONLY | os.O_DIRECTORY)
+    for name in deepest.split("/"):
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    try:
+        os.mkdir("abcdef", dir_fd=fd)
+        for name in ("abc.md", "abcdef/n.md"):
+            with open(name, "w", opener=lambda path, flags: os.open(path, flags, dir_fd=fd)) as stream:
+                stream.write("longneedle\n")
+    finally:
+        os.close(fd)
+    assert server.search("longneedle") == {"items": [longest], "next": None}
+    assert server.list_files(folder=deepest) == {"items": [longest], "next": None}
+    assert server.list_files(folder=deepest, recursive=True) == {"items": [{"path": longest, "type": "file"}],
+                                                                 "next": None}
+    everything = joined(paged(server.list_files, limit=200))
+    assert [path for path in everything if path.startswith("Byte/")] == [longest]
+    for arguments, over in (({}, deepest + "/abc.md"), ({"query": "longneedle"}, deepest + "/abc.md"),
+                            ({"folder": deepest}, deepest + "/abcdef/"),
+                            ({"folder": deepest, "recursive": True}, deepest + "/abcdef")):
+        call = server.search if "query" in arguments else server.list_files
+        scope = (server.paging.digest("search", arguments["query"]) if "query" in arguments else
+                 server.paging.digest("list_files", arguments.get("folder"), arguments.get("recursive")))
+        assert refusal(call, **arguments, cursor=server.paging.encode(scope, after=over)) == (
+            "invalid_argument", server.paging.INVALID), arguments
+        page = call(**arguments, cursor=server.paging.encode(scope, after=longest))
+        assert not [item for item in page["items"] if "Byte/" in str(item)], (arguments, page)
+    shutil.rmtree(vault / "Byte")
+
+
 def check_deep_rules(vault):
     folder = vault / "Layers"
     for level in range(40):
@@ -1866,6 +1902,7 @@ def main():
             check_long_note_rules(vault)
             check_paged_permissions(vault)
             check_deep_tree(vault)
+            check_long_paths(vault)
             check_unreadable_names(vault)
             check_deep_rules(vault)
             check_descriptor_limit(vault)

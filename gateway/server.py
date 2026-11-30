@@ -472,6 +472,13 @@ def listing_page(found, limit, scope, key):
     return {"items": items, "next": paging.encode(scope, after=key(items[-1])) if more else None}
 
 
+def listing_after(cursor, scope):
+    state = paging.decode(cursor, scope, after=str)
+    if state and files.path_bytes(state["after"].removesuffix("/")) > files.MAX_PATH_BYTES:
+        raise paging.invalid()
+    return state["after"] if state else None
+
+
 def too_long(subject, count, advice):
     return refuse("read_limit", f"{subject} has {count:,} characters, more than the {READ_CAP:,} one read returns. "
                   f"{advice}")
@@ -510,8 +517,7 @@ def list_files(limit: int = 100, folder: str | None = None, recursive: bool | No
     permission("list", arguments)
     check_limit(limit)
     scope = paging.digest("list_files", folder, recursive)
-    state = paging.decode(cursor, scope, after=str)
-    after = state["after"] if state else None
+    after = listing_after(cursor, scope)
     if recursive is not None:
         return listing_page(files.folder_tree(folder or "", recursive, after), limit, scope, lambda item: item["path"])
     if folder is not None:
@@ -527,8 +533,7 @@ def search(query: str, limit: int = 100, cursor: str | None = None) -> PathPage:
     if not query.strip():
         raise refuse("invalid_argument", "Enter a search term")
     scope = paging.digest("search", query)
-    state = paging.decode(cursor, scope, after=str)
-    return listing_page(files.scan(query, state["after"] if state else None), limit, scope, lambda item: item)
+    return listing_page(files.scan(query, listing_after(cursor, scope)), limit, scope, lambda item: item)
 
 
 @tool(annotations=READS, description="Check for competing revisions of one path on the sync server, including a locally missing file. Offline edits are invisible.")

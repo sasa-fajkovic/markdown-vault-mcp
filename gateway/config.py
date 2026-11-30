@@ -164,6 +164,9 @@ def rejected_folders():
         name = unicodedata.normalize("NFC", entry.strip())
         if not name:
             continue
+        if len(name.encode(errors="surrogatepass")) > files.MAX_PATH_BYTES:
+            raise ValueError(f"Set MCP_REJECTED_FOLDER_NAMES to folder names of at most {files.MAX_PATH_BYTES} bytes "
+                             "each in UTF-8")
         try:
             single = len(files.path_parts(name)) == 1
         except ValueError:
@@ -178,9 +181,12 @@ def whole_number(name, default, meaning):
     value = read(name).strip()
     if not value:
         return default
-    if not (value.isascii() and value.isdigit()):
-        raise ValueError(f"Set {name} to a whole number of {meaning}, or leave it empty for the default {default}")
-    return int(value)
+    try:
+        if value.isascii() and value.isdigit():
+            return int(value)
+    except ValueError:
+        pass
+    raise ValueError(f"Set {name} to a whole number of {meaning}, or leave it empty for the default {default}")
 
 
 def edit_archive_limits():

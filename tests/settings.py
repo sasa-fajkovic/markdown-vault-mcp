@@ -78,6 +78,13 @@ CASES = (
       "or leave it empty for the default 100000",
       "Set OAUTH_MIN_FREE_BYTES to a whole number of bytes, 0 or more, such as the default 134217728\n"
       "Set OAUTH_MIN_FREE_INODES to a whole number of inodes, 0 or more, such as the default 1024"]),
+    ({**LOCAL, "MCP_REJECTED_FOLDER_NAMES": "Inbox, " + "x" * 4089, "MCP_EDIT_ARCHIVE_MAX_GB": "1" * 4301,
+      "MCP_READ_MAX_CHARS": "0" * 4301},
+     ["Set MCP_REJECTED_FOLDER_NAMES to folder names of at most 4088 bytes each in UTF-8",
+      "Set MCP_EDIT_ARCHIVE_MAX_GB to a whole number of gigabytes for all edit archives, 0 for no cap, "
+      "or leave it empty for the default 10",
+      "Set MCP_READ_MAX_CHARS to a whole number of characters one read may return, at least 1000, 0 for no cap, "
+      "or leave it empty for the default 100000"]),
 )
 
 
@@ -131,6 +138,8 @@ def check_values():
         assert config.read_limit() == 100_000
         assert (config.client_ip_header(), config.extra_instructions(), config.rejected_folders()) == ("", "", [])
         assert config.private_owner("https://notes.example.test", ["owner"]) == ("", "", "")
+    with environment({"MCP_READ_MAX_CHARS": "9" * 4300, "MCP_REJECTED_FOLDER_NAMES": "x" * 4088}):
+        assert (config.read_limit(), config.rejected_folders()) == (int("9" * 4300), ["x" * 4088])
     with environment({**OIDC, "MCP_PUBLIC_URL": "https://notes.example.test/", "OIDC_ISSUER": "https://id.example.test/"}):
         assert config.load() == config.Settings("oidc", "subject", "https://notes.example.test", "https://id.example.test",
                                                 "discovery", "fixture-id", "fixture-secret")

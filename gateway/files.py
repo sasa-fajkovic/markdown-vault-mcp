@@ -81,11 +81,15 @@ def move_exclusive(source_fd, source, destination_fd, destination):
         raise OSError(error, os.strerror(error))
 
 
+def path_bytes(path):
+    return len(path.encode(errors="surrogatepass"))
+
+
 def path_parts(path):
     parts = path.split("/")
     if any(not p or p.startswith(".") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
         raise refuse("invalid_path", "Use a relative vault path with visible file and folder names")
-    if len(path.encode(errors="surrogatepass")) > MAX_PATH_BYTES:
+    if path_bytes(path) > MAX_PATH_BYTES:
         raise refuse("invalid_path", f"Use a vault path of at most {MAX_PATH_BYTES} bytes in UTF-8")
     return parts
 
@@ -198,7 +202,7 @@ def list_folder(folder, after=None):
     entries = []
     with directory(parts, agent=True) as fd, os.scandir(fd) as children:
         for child in children:
-            if not addressable(child.name):
+            if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
                 continue
             if child.is_dir(follow_symlinks=False):
                 entries.append(prefix + child.name + "/")
@@ -212,10 +216,11 @@ def folder_tree(folder, recursive, after=None):
     cursor = after.split("/") if after is not None else None
 
     def children(parts):
+        prefix = "".join(part + "/" for part in parts)
         with directory(parts, agent=True) as fd, os.scandir(fd) as entries:
             result = []
             for entry in entries:
-                if not addressable(entry.name):
+                if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     result.append((entry.name, "folder"))
@@ -594,6 +599,8 @@ def vault_files(root, after):
                 continue
             key, name, folder = child
             path = prefix + key
+            if path_bytes(path) > MAX_PATH_BYTES:
+                continue
             if not folder:
                 if after is None or path > after:
                     yield path, fd, name
