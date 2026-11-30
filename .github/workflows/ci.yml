@@ -18,38 +18,46 @@ jobs:
     timeout-minutes: 20
     env:
       GATEWAY_IMAGE: markdown-vault-gateway:ci
+      TEST_IMAGE: markdown-vault-gateway-tests:ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build gateway image
         run: docker build --tag "$GATEWAY_IMAGE" gateway
+      - name: Build gateway test image
+        run: docker build --build-arg GATEWAY_IMAGE="$GATEWAY_IMAGE" --tag "$TEST_IMAGE" tests/gateway
       - name: local_oauth
         run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
-            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/local_oauth.py
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_local_oauth.py
       - name: oauth_ingress
         run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
-            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/oauth_ingress.py
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_oauth_ingress.py
       - name: write_safety
         run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
-            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/write_safety.py
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_write_safety.py
       - name: tool_surface
         run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
-            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/tool_surface.py
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_tool_surface.py
       - name: settings
         run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
-            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/settings.py
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_settings.py
       - name: local_oauth with private owner approval
         run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
             -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
-            "$GATEWAY_IMAGE" python - < tests/local_oauth.py
+            "$TEST_IMAGE" python -m pytest /tests/test_local_oauth.py
+      - name: policy CLI, sections and crash recovery
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest \
+            /tests/test_policy_cli.py /tests/test_sections.py /tests/test_recovery.py
 
   static:
     runs-on: ubuntu-24.04
