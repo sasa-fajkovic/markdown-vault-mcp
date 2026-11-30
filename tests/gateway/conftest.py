@@ -1,13 +1,15 @@
-"""Pytest hooks for the gateway tests: a Linux guard, coroutine tests and chains of tests that share state."""
+"""Pytest hooks for the gateway tests: a Linux guard, a guard for suites that need their own process, coroutine tests and chains of tests that share state."""
 import asyncio
 import inspect
+import re
 import sys
 
 import pytest
 
 LINUX_ONLY = ("The gateway needs Linux and its pinned dependencies, so run these tests in the gateway test "
               "image as docs/deployment.md describes")
-FAILED = pytest.StashKey[dict]()
+IMPORTS_GATEWAY = re.compile(r'^\s*import server$|import_module\("server"\)', re.M)
+FAILED = pytest.StashKey[set]()
 
 
 class LinuxOnly(pytest.File):
@@ -20,6 +22,15 @@ def pytest_pycollect_makemodule(module_path, parent):
     if sys.platform != "linux":
         return LinuxOnly.from_parent(parent, path=module_path)
     return None
+
+
+def pytest_collection_modifyitems(items):
+    paths = {item.path for item in items}
+    gateway = sorted(path.name for path in paths if IMPORTS_GATEWAY.search(path.read_text()))
+    if gateway and len(paths) > 1:
+        pytest.exit("Run each suite that imports the gateway alone in its own pytest process, as docs/deployment.md "
+                    f"describes; this run collected {', '.join(gateway)} with other test files",
+                    pytest.ExitCode.USAGE_ERROR)
 
 
 @pytest.fixture(scope="module")
@@ -43,12 +54,11 @@ def pytest_pyfunc_call(pyfuncitem):
 
 
 def pytest_runtest_makereport(item, call):
-    if (call.excinfo and item.get_closest_marker("incremental")
+    failed = item.session.stash.setdefault(FAILED, set())
+    if (call.excinfo and item.get_closest_marker("incremental") and item.path not in failed
             and not call.excinfo.errisinstance(pytest.skip.Exception)):
-        item.session.stash.setdefault(FAILED, {}).setdefault(item.path, item.name)
-
-
-def pytest_runtest_setup(item):
-    failed = item.session.stash.get(FAILED, {}).get(item.path)
-    if failed and item.get_closest_marker("incremental"):
-        pytest.skip(f"{failed} failed, and this test depends on the state it leaves")
+        failed.add(item.path)
+        skip = pytest.mark.skip(reason=f"{item.name} failed, and this test depends on the state it leaves")
+        for later in item.session.items[item.session.items.index(item) + 1:]:
+            if later.path == item.path and later.get_closest_marker("incremental"):
+                later.add_marker(skip)

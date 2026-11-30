@@ -61,8 +61,10 @@ Run these tests on Linux from the repository root before merging gateway changes
 (
   set -e
   gateway_image=markdown-vault-gateway:check
+  test_image=markdown-vault-gateway-tests:check
+  trap 'docker image rm "$test_image" "$gateway_image" >/dev/null 2>&1 || true' EXIT
   docker build --quiet --tag "$gateway_image" gateway
-  test_image=$(docker build --quiet --build-arg GATEWAY_IMAGE="$gateway_image" tests/gateway)
+  docker build --quiet --build-arg GATEWAY_IMAGE="$gateway_image" --tag "$test_image" tests/gateway
   for test in local_oauth oauth_ingress write_safety tool_surface settings; do
     docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$test_image" python -m pytest "/tests/test_$test.py"
@@ -77,7 +79,7 @@ Run these tests on Linux from the repository root before merging gateway changes
 )
 ```
 
-Each check is a named pytest test, so a failure names the check that failed. Checks that share a vault or a running gateway run in order, and once one of them fails, the rest of that chain are reported as skipped with the name of the test that failed. Run pytest elsewhere than Linux and it skips every gateway test with a reason instead of running it.
+Each check is a named pytest test, so a failure names the check that failed. Checks that share a vault or a running gateway run in order, and once one of them fails, the rest of that chain are reported as skipped with the name of the test that failed. A pytest run that collects a suite importing the gateway together with other test files stops before any test runs and names the suites. Run pytest elsewhere than Linux and it skips every gateway test with a reason instead of running it, and exits with code 5. The block removes both images when it ends, whether or not the checks passed.
 
 The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file, runs the path rule cases in `tests/path_rules.json` against both the observer and the gateway, checks that values repeated across files agree using `tests/shared_values.py`, and compares the LiveSync bundle with the pinned hash.
 
