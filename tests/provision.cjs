@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 
 const MARKER = /\/vault\/_local\/vault_owner_[0-9a-f]{64}$/;
 const MIRROR_UID = 16842;
@@ -53,7 +54,8 @@ async function provisioned() {
     const keys = JSON.parse(fs.readFileSync("/pairing/keys.json", "utf8"));
     secret("/pairing/keys.json");
     for (const file of ["device.uri", "device.passphrase"]) secret(`/pairing/${file}`);
-    assert.equal(fs.readFileSync("/pairing/device.passphrase", "utf8"), keys.people.device.wrap);
+    assert.ok(fs.readFileSync("/pairing/device.passphrase", "utf8") === keys.people.device.wrap,
+        "device.passphrase holds the device key from keys.json");
     const settings = secret("/data/settings.json");
     assert.deepEqual([settings.uid, settings.gid, fs.statSync("/data").uid], [MIRROR_UID, MIRROR_UID, MIRROR_UID],
         "the mirror owns its settings");
@@ -85,7 +87,7 @@ async function main() {
     const files = snapshot();
 
     assert.deepEqual(provision(), { status: 0, said: VERIFIED }, "rerun with the same keys");
-    assert.deepEqual(snapshot(), files, "a rerun keeps the pairing files and mirror settings");
+    assert.ok(isDeepStrictEqual(snapshot(), files), "a rerun keeps the pairing files and mirror settings");
 
     const fresh = () => randomBytes(32).toString("hex");
     const other = { idKey: fresh(), passphrase: fresh(), ownership: fresh(), people: Object.fromEntries(
@@ -106,7 +108,7 @@ async function main() {
     assert.equal((await couch("GET", "/vault")).status, 200, "the database was created before the marker write failed");
     assert.deepEqual((await couch("GET", "/vault/_local_docs")).body.rows, [], "the failed run left no marker");
     assert.deepEqual(provision(), { status: 0, said: VERIFIED }, "a rerun resumes after the failed marker write");
-    assert.equal((await provisioned()).ownership, partial.ownership, "the rerun keeps the keys of the failed run");
+    assert.ok((await provisioned()).ownership === partial.ownership, "the rerun keeps the keys of the failed run");
 
     await reset();
     console.log("Passed provisioning a fresh database, reruns with the same, other and missing keys, a rejected " +
