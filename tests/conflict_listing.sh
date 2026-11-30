@@ -36,7 +36,7 @@ cleanup() {
     local status=$?
     trap '' INT TERM
     echo "Cleaning up." >&2
-    docker rm -f "$writers" > /dev/null 2>&1 || true
+    docker rm -f -v "$writers" > /dev/null 2>&1 || true
     if ! gateway clean "$seed" "$note"; then
         echo "Cleanup did not finish. Run: $again" >&2
         status=1
