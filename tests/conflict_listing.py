@@ -270,7 +270,7 @@ def main():
     signal.signal(signal.SIGTERM, terminated)
     phase, *args = sys.argv[1:] or [""]
     seed = "[0-9a-f]{32}"
-    note = r"Examples/Conflict-[0-9a-f]{32}/Note\.md"
+    note = r"Examples/Listing-[0-9a-f]{32}/Note\.md"
     if not (args and re.fullmatch(seed, args[0])
             and (phase in ("fill", "shared") and len(args) == 1
                  or phase == "page" and len(args) == 3 and args[1].isdigit() and re.fullmatch(note, args[2])

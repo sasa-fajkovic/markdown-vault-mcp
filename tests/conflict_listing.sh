@@ -27,7 +27,7 @@ random() {
 }
 
 seed=$(random)
-note="Examples/Conflict-$(random)/Note.md"
+note="Examples/Listing-$(random)/Note.md"
 writers="conflict-listing-$seed"
 again="tests/conflict_listing.sh clean $seed $note"
 echo "This run writes CouchDB documents with seed $seed and the note $note. If it stops before cleaning up, run: $again" >&2
