@@ -97,6 +97,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - A leading byte order mark no longer hides the first heading, and is preserved on write.
 - `replace_section` refuses a replacement that would change a heading outside the selected section.
+- A note whose first line is `---` after spaces or a tab no longer opens front matter, as in CommonMark. The lines up to the next `---` in such a note are now read as Markdown, so a heading there, or a setext heading underlined by that `---`, appears in `list_sections` and can be read and replaced as a section. Before, those lines were skipped, and a note such as ` ---`, `Intro`, `---`, `Body` had no sections.
 - One unreadable `AGENTS.md` no longer breaks reads below it. Its entry comes back with null content and an error.
 - Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
 - `search`, and `list_files` when `recursive` is omitted, fail with `[internal_error]` when the gateway runs out of file descriptors, instead of returning a partial list. When `recursive` is given, `list_files` instead marks a folder below the starting one that it cannot open with `Could not read this folder.`, and a recursive listing leaves out what that folder holds.

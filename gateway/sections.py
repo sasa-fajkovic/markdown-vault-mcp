@@ -54,7 +54,7 @@ def ending(line):
 
 def outline(lines):
     first = 0
-    if lines and lines[0].strip() == "---":
+    if lines and lines[0].rstrip() == "---":
         first = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip() in ("---", "...")), 0)
     tokens = MARKDOWN.parse("".join(lines[first:]))
     sections = {}

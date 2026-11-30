@@ -156,8 +156,11 @@ def test_replacement_without_final_newline():
     ("---\ntitle: x\n# A\n", [(3, "A", 1, 3)]),
     ("\n---\ntitle: x\n---\n# A\n", [(3, "title: x", 2, 4), (5, "A", 1, 5)]),
     ("Intro.\n---\ntitle: x\n---\n", [(1, "Intro.", 2, 2), (3, "title: x", 2, 4)]),
+    (" ---\nIntro\n---\nBody", [(2, "Intro", 2, 4)]),
+    ("\t---\nIntro\n---\nBody", [(2, "Intro", 2, 4)]),
+    ("    ---\nIntro\n---\nBody", [(2, "Intro", 2, 4)]),
 ], ids=["dashes", "dots", "yaml_comment", "crlf", "padded_markers", "empty", "setext_after", "no_body", "unclosed",
-        "not_first_line", "mid_note"])
+        "not_first_line", "mid_note", "space_before_marker", "tab_before_marker", "code_indent_before_marker"])
 def test_front_matter(text, expected):
     assert outline(text) == expected
 
