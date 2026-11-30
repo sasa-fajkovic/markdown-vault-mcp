@@ -2,7 +2,8 @@ const { execFileSync } = require("node:child_process");
 const { mkdtempSync } = require("node:fs");
 const { randomBytes } = require("node:crypto");
 
-const note = `Examples/Conflict-${randomBytes(16).toString("hex")}/Note.md`;
+const note = process.argv[2] ?? `Examples/Conflict-${randomBytes(16).toString("hex")}/Note.md`;
+if (!/^Examples\/Conflict-[0-9a-f]{32}\/Note\.md$/.test(note)) throw Error("Pass a note path like Examples/Conflict-<32 hex digits>/Note.md");
 const first = mkdtempSync("/tmp/first-");
 const second = mkdtempSync("/tmp/second-");
 

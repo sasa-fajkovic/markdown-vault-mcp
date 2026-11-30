@@ -10,25 +10,50 @@ gateway() {
     docker compose exec -T -e COUCHDB_USER -e COUCHDB_PASSWORD gateway python - "$@" < tests/conflict_listing.py
 }
 
+if [[ "${1:-}" == clean ]]; then
+    gateway "$@"
+    exit
+elif (( $# )); then
+    echo "Run tests/conflict_listing.sh without arguments, or with clean SEED NOTE to remove what an interrupted run left." >&2
+    exit 2
+fi
+
 scans() {
     docker compose logs --no-color couchdb | grep -c -F "$scan" || true
 }
 
-state=
-conflict=
+random() {
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+seed=$(random)
+note="Examples/Conflict-$(random)/Note.md"
+writers="conflict-listing-$seed"
+again="tests/conflict_listing.sh clean $seed $note"
+echo "This run writes CouchDB documents with seed $seed and the note $note. If it stops before cleaning up, run: $again" >&2
+
 cleanup() {
     local status=$?
-    if [[ -n "$state" ]] && ! gateway clean "$state" "$conflict"; then
+    trap '' INT TERM
+    echo "Cleaning up." >&2
+    docker rm -f "$writers" > /dev/null 2>&1 || true
+    if ! gateway clean "$seed" "$note"; then
+        echo "Cleanup did not finish. Run: $again" >&2
         status=1
     fi
     exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-state=$(gateway fill)
-conflict=$(docker compose run --rm --no-deps -T -v /tmp -v "$PWD/tests/conflict_writers.cjs:/conflict.cjs:ro" \
-    --entrypoint node observer /conflict.cjs)
-gateway page "$state" "$conflict"
+echo "Writing the synthetic documents." >&2
+baseline=$(gateway fill "$seed")
+echo "Writing two conflicting versions of the note." >&2
+docker compose run --rm --no-deps -T --name "$writers" -v /tmp -v "$PWD/tests/conflict_writers.cjs:/conflict.cjs:ro" \
+    --entrypoint node observer /conflict.cjs "$note" > /dev/null
+echo "Listing the conflicts." >&2
+gateway page "$baseline" "$note"
 before=$(scans)
 gateway shared
 for _ in {1..20}; do

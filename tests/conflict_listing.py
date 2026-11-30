@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import re
-import secrets
+import signal
 import sys
 import threading
 import time
@@ -70,8 +70,7 @@ def changes():
         since = batch["last_seq"]
 
 
-def fill():
-    seed = secrets.token_hex(16)
+def fill(seed):
     baseline = sum(page["unclassified"] for page in pages())
     sample = couch("GET", "_all_docs?include_docs=true&limit=1&startkey=" + quote('"h:"') + "&endkey=" + quote('"h;"'))
     check(sample["rows"], "Run tests/smoke.py first, so the vault database holds an encrypted chunk to copy")
@@ -82,7 +81,7 @@ def fill():
     for start in range(0, len(docs), 5000):
         check(couch("POST", "_bulk_docs", {"docs": docs[start:start + 5000], "new_edits": False}) == [],
               "CouchDB stored every synthetic document")
-    print(f"{seed} {baseline}")
+    print(baseline)
 
 
 def page_through(baseline, note):
@@ -131,44 +130,118 @@ def shared(calls=3):
     print(f"{calls} concurrent list_conflicts calls overlapped and returned the same page.")
 
 
-def merged(note):
-    versions = server.read_conflict_versions(note)
-    text = versions["items"][0]["content"]
-    server.merge_conflict(note, versions["revisions"], text)
+def running(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def stop_runs(seed):
+    stopped = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as handle:
+                args = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if args[2:4] in ([b"fill", seed.encode()], [b"clean", seed.encode()]):
+            try:
+                os.kill(int(entry), signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            stopped.append(int(entry))
+    deadline = time.monotonic() + 10
+    while any(running(pid) for pid in stopped):
+        check(time.monotonic() < deadline, "An earlier run with this seed did not stop within 10 seconds")
+        time.sleep(0.2)
+    if stopped:
+        print(f"Stopped {len(stopped)} earlier run(s) with seed {seed}.")
+        time.sleep(3)
+
+
+def present(ids):
+    found = []
+    for start in range(0, len(ids), 5000):
+        rows = couch("POST", "_all_docs", {"keys": ids[start:start + 5000]})["rows"]
+        found += [row["key"] for row in rows if "error" not in row]
+    return found
+
+
+def purge(seed):
+    deleted, branched = synthetic(seed)
+    revisions = deleted | branched
+    remaining = present(list(revisions))
+    for _ in range(3):
+        if not remaining:
+            break
+        for start in range(0, len(remaining), 100):
+            couch("POST", "_purge", {id: revisions[id] for id in remaining[start:start + 100]})
+        remaining = present(list(revisions))
+    check(not remaining, f"{len(remaining)} synthetic documents with seed {seed} remain after purging")
+    print(f"No synthetic documents with seed {seed} remain.")
+
+
+def delete_note(note, text=None):
     deadline = time.monotonic() + 60
     while True:
-        current = server.read_file(note)
-        if current["content"] == text and not current["sync_status"]["state"] == "conflict":
+        try:
+            current = server.read_file(note)
+        except FileNotFoundError:
+            return
+        if (text is None or current["content"] == text) and current["sync_status"]["state"] != "conflict":
             try:
-                return server.delete_file(note, current["revision"])
+                server.delete_file(note, current["revision"])
+                return
             except ValueError as error:
                 if getattr(error, "refusal_code", None) not in ("sync_pending", "stale_revision"):
                     raise
-        check(time.monotonic() < deadline, "The merged note was not deleted within 60 seconds")
+        check(time.monotonic() < deadline, f"{note} was not deleted within 60 seconds")
         time.sleep(1)
 
 
-def clean(seed, note):
-    if note and server.sync_status(note)["state"] == "conflict":
-        merged(note)
+def remove_note(note):
+    if server.sync_status(note)["state"] == "conflict":
+        versions = server.read_conflict_versions(note)
+        text = versions["items"][0]["content"]
+        server.merge_conflict(note, versions["revisions"], text)
+        delete_note(note, text)
+    else:
+        delete_note(note)
+    status = server.sync_status(note)
+    check(not status.get("remote_document") or status.get("remote_deleted"),
+          f"{note} is in CouchDB but the mirror has not written it yet")
+    try:
         with files.directory(["Examples"]) as examples:
             os.rmdir(note.split("/")[1], dir_fd=examples)
-    deleted, branched = synthetic(seed)
-    pending = list((deleted | branched).items())
-    for start in range(0, len(pending), 100):
-        couch("POST", "_purge", dict(pending[start:start + 100]))
-    print(f"Purged {len(pending)} synthetic documents.")
+    except FileNotFoundError:
+        pass
+    print(f"Removed {note} and its folder.")
+
+
+def clean(seed, note):
+    stop_runs(seed)
+    try:
+        purge(seed)
+    finally:
+        if note:
+            remove_note(note)
 
 
 def main():
     phase, *args = sys.argv[1:] or [""]
-    state = args[0].split(" ") if args else []
-    note = args[1].partition("\n")[0] if len(args) > 1 else ""
-    valid_state = len(state) == 2 and re.fullmatch("[0-9a-f]{32}", state[0]) and state[1].isdigit()
-    valid_note = re.fullmatch(r"Examples/Conflict-[0-9a-f]{32}/Note\.md", note)
-    if not (phase in ("fill", "shared") and not args or phase == "page" and valid_state and valid_note
-            or phase == "clean" and valid_state and (valid_note or not note)):
-        raise SystemExit("Run tests/conflict_listing.sh, which passes each phase its arguments")
+    seed = "[0-9a-f]{32}"
+    note = r"Examples/Conflict-[0-9a-f]{32}/Note\.md"
+    if not (phase == "fill" and len(args) == 1 and re.fullmatch(seed, args[0])
+            or phase == "page" and len(args) == 2 and args[0].isdigit() and re.fullmatch(note, args[1])
+            or phase == "shared" and not args
+            or phase == "clean" and len(args) in (1, 2) and re.fullmatch(seed, args[0])
+            and (len(args) == 1 or re.fullmatch(note, args[1]))):
+        raise SystemExit("Run tests/conflict_listing.sh, or tests/conflict_listing.sh clean SEED NOTE "
+                         "with the values an interrupted run printed")
     client = "listing-" + uuid.uuid4().hex
     with patch.object(server, "identity", return_value=(policy.OWNER, client)):
         try:
@@ -176,13 +249,13 @@ def main():
                 db.executemany("INSERT INTO rules VALUES (?,?,?,?)",
                                [(policy.OWNER, client, op, "allow") for op in policy.OPERATIONS])
             if phase == "fill":
-                fill()
+                fill(args[0])
             elif phase == "page":
-                page_through(int(state[1]), note)
+                page_through(int(args[0]), args[1])
             elif phase == "shared":
                 shared()
             else:
-                clean(state[0], note)
+                clean(args[0], args[1] if len(args) > 1 else "")
         finally:
             with policy.database() as db:
                 for table in ("rules", "clients", "requests"):
