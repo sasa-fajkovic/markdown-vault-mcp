@@ -200,6 +200,7 @@ def check_gateway_port():
 def check_uid():
     user = one(r"^USER (\d+:\d+)$", "gateway/Dockerfile")
     same("Vault UID:GID", user, one(r"chown (\d+:\d+) /state", "gateway/Dockerfile"),
+         one(r"^USER (\d+:\d+)$", "tests/gateway/Dockerfile"),
          *((at(name, f'user: "{service(name)["user"]}"'), service(name)["user"]) for name in ("mirror", "observer")),
          *inside("observer-socket-init", "entrypoint", r"chown (\d+:\d+)"),
          *((where, f"{owner}:{group}") for where, (owner, group) in every(r"chownSync\(\w+, (\d+), (\d+)\)", "sync/provision.cjs")),

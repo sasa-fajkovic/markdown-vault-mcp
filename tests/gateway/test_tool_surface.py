@@ -15,10 +15,14 @@ import sys
 import tempfile
 import threading
 import uuid
-from contextlib import asynccontextmanager, contextmanager, redirect_stdout
+from contextlib import ExitStack, asynccontextmanager, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+import pytest
+
+pytestmark = pytest.mark.own_process
 
 os.environ.update(MCP_AUTH_MODE="oidc", OIDC_PROVIDER="nextcloud", OIDC_ISSUER="https://identity.invalid",
                   OIDC_ID="fixture-id", OIDC_SECRET="fixture-secret", OIDC_SUBJECT="fixture-subject",
@@ -1881,83 +1885,119 @@ def check_read_setting():
     assert "in pages of at most limit entries and 5,000 characters." in small["list_files"]["description"]
 
 
-def main():
+@contextmanager
+def fresh_vault(*patches):
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        vault = root / "vault"
+        vault.mkdir()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"))
+            stack.enter_context(patch.object(vaults, "root", return_value=vault))
+            for change in patches:
+                stack.enter_context(change)
+            yield vault
+
+
+def test_listing():
     asyncio.run(check_listing())
+
+
+def test_read_setting():
     check_read_setting()
+
+
+def test_cull():
     check_cull()
+
+
+def test_instruction_limits():
     check_instruction_limits()
+
+
+def test_folder_names():
     check_folder_names()
+
+
+def test_auth_settings():
     check_auth_settings()
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
-        vault = root / "vault"
-        vault.mkdir()
-        with (
-            patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"),
-            patch.object(vaults, "root", return_value=vault),
-            patch.object(server, "identity", return_value=(policy.OWNER, CLIENT)),
-            patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
-            patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
-        ):
-            with policy.database() as db:
-                db.executemany("INSERT INTO rules VALUES (?,?,?,?)",
-                               [(policy.OWNER, CLIENT, operation, "allow") for operation in policy.OPERATIONS])
-            check_placement(vault)
-            check_binary_reads()
-            check_observer_errors()
-            check_listing_pages(vault)
-            check_read_pages(vault)
-            check_read_cap(vault)
-            check_long_note_rules(vault)
-            check_paged_permissions(vault)
-            check_deep_tree(vault)
-            check_long_paths(vault)
-            check_unreadable_names(vault)
-            check_deep_rules(vault)
-            check_descriptor_limit(vault)
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
-        vault = root / "vault"
-        vault.mkdir()
-        with (
-            patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"),
-            patch.object(vaults, "root", return_value=vault),
-            patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
-            patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
-        ):
-            for operation in policy.OPERATIONS:
-                set_rule(operation, "allow")
-            asyncio.run(check_audit(vault))
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
-        vault = root / "vault"
-        vault.mkdir()
-        with (
-            patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"),
-            patch.object(vaults, "root", return_value=vault),
-            patch.object(server.conflicts, "ObserverConnection", FakeObserver),
-        ):
-            for operation in policy.OPERATIONS:
-                set_rule(operation, "allow")
-            asyncio.run(check_error_codes(vault))
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
-        vault = root / "vault"
-        vault.mkdir()
-        with (
-            patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"),
-            patch.object(vaults, "root", return_value=vault),
-            patch.object(server.conflicts, "ObserverConnection", FakeObserver),
-        ):
-            for operation in policy.OPERATIONS:
-                set_rule(operation, "allow")
-            asyncio.run(check_internal_faults(vault))
-    print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
-          "errors, conflict listing timeout hints, listing and read pages, the read limit and its setting, folder "
-          "instructions on long reads and under deep folders, policy checks on every page and odd cursors, deep and "
-          "unreadable folders, running out of file descriptors, the OIDC cull fallback, the tool call audit log, coded "
-          "tool errors and internal faults passed.")
 
 
-if __name__ == "__main__":
-    main()
+@pytest.fixture(scope="class")
+def shared_vault():
+    with fresh_vault(
+        patch.object(server, "identity", return_value=(policy.OWNER, CLIENT)),
+        patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
+        patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
+    ) as vault:
+        with policy.database() as db:
+            db.executemany("INSERT INTO rules VALUES (?,?,?,?)",
+                           [(policy.OWNER, CLIENT, operation, "allow") for operation in policy.OPERATIONS])
+        yield vault
+
+
+@pytest.mark.incremental
+@pytest.mark.usefixtures("shared_vault")
+class TestSharedVault:
+    def test_placement(self, shared_vault):
+        check_placement(shared_vault)
+
+    def test_binary_reads(self):
+        check_binary_reads()
+
+    def test_observer_errors(self):
+        check_observer_errors()
+
+    def test_listing_pages(self, shared_vault):
+        check_listing_pages(shared_vault)
+
+    def test_read_pages(self, shared_vault):
+        check_read_pages(shared_vault)
+
+    def test_read_cap(self, shared_vault):
+        check_read_cap(shared_vault)
+
+    def test_long_note_rules(self, shared_vault):
+        check_long_note_rules(shared_vault)
+
+    def test_paged_permissions(self, shared_vault):
+        check_paged_permissions(shared_vault)
+
+    def test_deep_tree(self, shared_vault):
+        check_deep_tree(shared_vault)
+
+    def test_long_paths(self, shared_vault):
+        check_long_paths(shared_vault)
+
+    def test_unreadable_names(self, shared_vault):
+        check_unreadable_names(shared_vault)
+
+    def test_deep_rules(self, shared_vault):
+        check_deep_rules(shared_vault)
+
+    def test_descriptor_limit(self, shared_vault):
+        check_descriptor_limit(shared_vault)
+
+
+def test_audit():
+    with fresh_vault(
+        patch.object(server.conflicts, "guard", return_value={"remote_deleted": True}),
+        patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
+    ) as vault:
+        for operation in policy.OPERATIONS:
+            set_rule(operation, "allow")
+        asyncio.run(check_audit(vault))
+
+
+def test_error_codes():
+    with fresh_vault(patch.object(server.conflicts, "ObserverConnection", FakeObserver)) as vault:
+        for operation in policy.OPERATIONS:
+            set_rule(operation, "allow")
+        asyncio.run(check_error_codes(vault))
+
+
+def test_internal_faults():
+    with fresh_vault(patch.object(server.conflicts, "ObserverConnection", FakeObserver)) as vault:
+        for operation in policy.OPERATIONS:
+            set_rule(operation, "allow")
+        asyncio.run(check_internal_faults(vault))

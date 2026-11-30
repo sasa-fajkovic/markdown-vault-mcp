@@ -110,7 +110,7 @@ def raised(call, *args):
     raise AssertionError(f"{call.__name__} accepted the configuration")
 
 
-def check_cases():
+def test_cases():
     for values, expected in CASES:
         with environment(values):
             assert config.survey()[1] == expected, (values, config.survey()[1])
@@ -120,7 +120,7 @@ def check_cases():
                 config.load()
 
 
-def check_names():
+def test_names():
     seen = set()
     read = config.read
 
@@ -135,7 +135,7 @@ def check_names():
     assert seen == set(NAMES), seen ^ set(NAMES)
 
 
-def check_values():
+def test_values():
     with environment(LOCAL):
         assert config.load() == config.Settings("local", "owner", "https://notes.example.test", "", None, None, None)
         assert config.oauth_free_space() == (128 * 1024 * 1024, 1024)
@@ -165,7 +165,7 @@ def check_values():
             assert raised(config.client_ip_header) == HEADER, value
 
 
-def check_identity():
+def test_identity():
     with environment({**LOCAL, "MCP_PUBLIC_URL": "http://notes.example.test", "OAUTH_MIN_FREE_BYTES": "-1"}):
         assert config.identity() == ("local", "owner")
     with environment({"MCP_AUTH_MODE": "none", "MCP_PUBLIC_URL": "http://notes.example.test"}):
@@ -176,7 +176,7 @@ def check_identity():
             "Set OIDC_ID for MCP_AUTH_MODE=oidc")
 
 
-def check_startup():
+def test_startup():
     expected = ["Set MCP_AUTH_MODE to local, oidc or migration, not 'none'", PUBLIC, HEADER,
                 "Set OAUTH_MIN_FREE_BYTES to a whole number of bytes, 0 or more, such as the default 134217728"]
     with tempfile.TemporaryDirectory() as home:
@@ -189,12 +189,3 @@ def check_startup():
         assert result.returncode == 1, (result.returncode, result.stderr)
         assert result.stderr.endswith("ValueError: " + "\n".join(expected) + "\n"), result.stderr
         assert not auth.exists()
-
-
-check_cases()
-check_names()
-check_values()
-check_identity()
-check_startup()
-print("Passed settings problems in order with the mode first, every setting read, defaults, accepted values, "
-      "identity for the policy CLI and a refused start-up that lists every problem.")
