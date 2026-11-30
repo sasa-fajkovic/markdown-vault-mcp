@@ -167,9 +167,13 @@ jobs:
       - name: Provision the vault
         run: docker compose --profile setup run --rm provision
       - name: Mask the generated pairing secrets
+        if: always()
+        shell: bash
         run: |
-          sudo jq -r '.idKey, .passphrase, .ownership, (.people[] | .password, .wrap)' "$PAIRING_DIR/keys.json" |
-            while IFS= read -r value; do echo "::add-mask::$value"; done
+          if sudo test -f "$PAIRING_DIR/keys.json"; then
+            sudo jq -r '.idKey, .passphrase, .ownership, (.people[] | .password, .wrap)' "$PAIRING_DIR/keys.json" |
+              while IFS= read -r value; do echo "::add-mask::$value"; done
+          fi
       - name: Start the stack
         run: docker compose up -d --wait --wait-timeout 120
       - name: Smoke test
@@ -188,7 +192,8 @@ jobs:
       - name: Conflict listing past 10,000 changes rows
         run: tests/conflict_listing.sh
       - name: Show the services and their logs
-        if: failure()
+        if: failure() || cancelled()
+        timeout-minutes: 2
         run: |
           docker compose --profile setup ps --all
           for service in $(docker compose --profile setup config --services); do
