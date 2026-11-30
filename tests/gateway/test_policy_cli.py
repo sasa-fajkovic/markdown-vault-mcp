@@ -12,6 +12,7 @@ import pytest
 os.environ.update(VAULT_OWNER="owner", MCP_PUBLIC_URL="https://notes.example.test")
 
 import policy
+import vaults
 
 CLIENT = "claude"
 NO_REQUEST = "error: No live pending request with this ID\n"
@@ -160,3 +161,21 @@ def test_expired_request_cannot_be_decided(capsys):
     assert code == 2 and shown.err.endswith(NO_REQUEST)
     assert cli(capsys, "pending") == ("", "")
     assert request not in rows()
+
+
+def test_purge_trash_counts_then_removes_expired_archives(capsys, tmp_path):
+    trash = tmp_path / "vault" / ".brain-mcp-trash"
+    trash.mkdir(parents=True, mode=0o700)
+    expired, recent = "a" * 32, "b" * 32
+    for ticket in (expired, recent):
+        for suffix in ("", ".base", ".json", ".confirmed"):
+            (trash / (ticket + suffix)).write_text("x")
+    old = time.time() - 3 * 86400
+    os.utime(trash / (expired + ".confirmed"), (old, old))
+    with patch.object(vaults, "root", return_value=tmp_path / "vault"):
+        assert cli(capsys, "purge-trash", "--older-than-days", "2") == ('{"eligible": 1}\n', "")
+        assert (trash / expired).exists()
+        assert cli(capsys, "purge-trash", "--older-than-days", "2", "--apply") == ('{"purged": 1}\n', "")
+        code, shown = refused_cli(capsys, "purge-trash", "--older-than-days", "0")
+    assert not (trash / expired).exists() and (trash / recent).exists()
+    assert code == 2 and shown.out == "" and shown.err.endswith("error: Trash retention must be at least one day\n")

@@ -341,6 +341,36 @@ def test_restore_clears_markers_after_a_crash_following_the_receipt(vault):
     assert kept(vault, ticket) == [".restored"] and (vault / PATH).read_text() == "edited after the restore\n"
 
 
+@pytest.mark.parametrize("marker, left", [(".base", [".base", ".confirmed", ".restored"]),
+                                          (".confirmed", [".confirmed", ".restored"])], ids=["base", "confirmed"])
+def test_restore_clears_the_remaining_markers_after_a_crash_between_them(vault, marker, left):
+    ticket = deleted(vault)
+    with crash(files.os, "unlink", lambda name, *args, **kwargs: name == ticket + marker):
+        restore(ticket)
+    assert kept(vault, ticket) == left
+    assert restore(ticket) == {"path": PATH, "status": "already_restored"}
+    assert kept(vault, ticket) == [".restored"] and (vault / PATH).read_text() == TEXT
+
+
+@pytest.mark.parametrize("ticket", ["", "a" * 31, "a" * 33, "A" * 32, "g" * 32, "a" * 32 + "\n", "a" * 32 + ".json",
+                                    "../" + "a" * 29],
+                         ids=["empty", "short", "long", "upper_case", "not_hex", "newline", "suffix", "parent"])
+def test_restore_refuses_an_invalid_restore_id(vault, ticket):
+    deleted(vault)
+    refused("invalid_argument", "Invalid restore ID", files.restore_path, ticket)
+    refused("invalid_argument", "Invalid restore ID", restore, ticket)
+
+
+def test_restore_path_reads_the_receipt_before_and_after_the_restore(vault):
+    unknown = "a" * 32
+    refused("not_found", files.UNKNOWN_RESTORE, files.restore_path, unknown, kind=FileNotFoundError)
+    ticket = deleted(vault)
+    refused("not_found", files.UNKNOWN_RESTORE, files.restore_path, unknown, kind=FileNotFoundError)
+    assert files.restore_path(ticket) == PATH
+    restore(ticket)
+    assert files.restore_path(ticket) == PATH
+
+
 def test_restore_of_a_legacy_receipt_skips_the_sync_check(vault):
     (vault / ".brain-mcp-trash").mkdir(mode=0o700)
     ticket = "c" * 32
@@ -465,6 +495,49 @@ def test_log_entry_import_resumes_after_a_crash_before_its_marker(vault):
     with files.parent(old) as (fd, name):
         assert create("# Old visit\n") == {"path": old, "revision": files.snapshot(fd, name, agent=True)[1]}
     assert store(vault).read_bytes() == record and (vault / log_entries.STORE / "imported").exists()
+
+
+def test_log_entry_import_resumes_after_a_crash_between_two_records(vault):
+    second = "00000000-0000-4000-8000-000000000002"
+    old = {EVENT: f"{FOLDER}/First - {EVENT}.md", second: f"{FOLDER}/Second - {second}.md"}
+    (vault / FOLDER).mkdir()
+    for event, path in old.items():
+        (vault / path).write_text(f"# {event}\n")
+    records = itertools.count()
+    with crash(log_entries, "remember", lambda *args: next(records) == 1):
+        create(f"# {EVENT}\n")
+    first, = (vault / log_entries.STORE).iterdir()
+    recorded = first.read_bytes()
+    with files.parent(old[EVENT]) as (fd, name):
+        assert create(f"# {EVENT}\n") == {"path": old[EVENT], "revision": files.snapshot(fd, name, agent=True)[1]}
+    assert first.read_bytes() == recorded and (vault / log_entries.STORE / "imported").exists()
+    for event, path in old.items():
+        record = json.loads((vault / log_entries.STORE / log_entries.key_for(FOLDER, event)).read_text())
+        assert record == {"path": path, "sha256": hashlib.sha256(f"# {event}\n".encode()).hexdigest()}
+
+
+def trashed(vault, ticket, suffix, data=None):
+    trash = vault / ".brain-mcp-trash"
+    trash.mkdir(mode=0o700, exist_ok=True)
+    if data is not None:
+        (trash / ticket).write_bytes(data)
+    (trash / (ticket + suffix)).write_text(json.dumps(ENTRY))
+
+
+def test_log_entry_import_keeps_the_id_of_an_entry_in_the_trash(vault):
+    trashed(vault, "a" * 32, ".restored")
+    trashed(vault, "b" * 32, ".json", b"# Visit\n")
+    with in_use():
+        create("# Other visit\n")
+    assert json.loads(store(vault).read_text()) == {"path": ENTRY, "sha256": hashlib.sha256(b"# Visit\n").hexdigest()}
+    assert create("# Visit\n") == {"path": ENTRY, "status": "already_recorded"}
+
+
+def test_log_entry_import_cannot_verify_a_restored_entry_that_is_gone(vault):
+    trashed(vault, "a" * 32, ".restored")
+    with in_use("This historical log ID has no verifiable original content. Inspect vault history before retrying."):
+        create("# Visit\n")
+    assert json.loads(store(vault).read_text()) == {"path": ENTRY, "sha256": None}
 
 
 def test_log_entry_refuses_an_ambiguous_historical_id(vault):
