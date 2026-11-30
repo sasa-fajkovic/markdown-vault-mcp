@@ -10,7 +10,7 @@ import server
 
 BRANCHES = {"# Conflict test\n\nstatus: first writer\n", "# Conflict test\n\nstatus: second writer\n"}
 MERGED = "# Conflict test\n\nstatus: first writer, then second writer\n"
-REFUSED = "Unresolved LiveSync conflict"
+REFUSED = "Unresolved sync conflict"
 
 
 def check(condition, message):
