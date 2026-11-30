@@ -5,8 +5,8 @@ import sys
 
 import pytest
 
-LINUX_ONLY = ("The gateway uses Linux-only system calls such as renameat2, "
-              "so run these tests in the gateway test image")
+LINUX_ONLY = ("The gateway needs Linux and its pinned dependencies, so run these tests in the gateway test "
+              "image as docs/deployment.md describes")
 FAILED = pytest.StashKey[dict]()
 
 
