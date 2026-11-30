@@ -24,9 +24,11 @@ def encode(scope, **state):
 
 
 def position(cursor):
+    if len(cursor) > MAX_CURSOR_CHARS:
+        return cursor
     try:
         state = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-    except (ValueError, binascii.Error):
+    except (ValueError, binascii.Error, RecursionError):
         return cursor
     if not isinstance(state, dict) or state.get("v") != 1 or "scope" not in state:
         return cursor
@@ -44,7 +46,7 @@ def decode(cursor, scope, **fields):
         if not (len(cursor) <= MAX_CURSOR_CHARS and CURSOR.fullmatch(cursor)):
             raise ValueError
         state = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-    except (ValueError, binascii.Error):
+    except (ValueError, binascii.Error, RecursionError):
         raise invalid() from None
     if not isinstance(state, dict) or state.pop("v", None) != 1:
         raise invalid()

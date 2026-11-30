@@ -39,6 +39,7 @@ WRITE_PROBE_STEPS = {
     "rename": "rename a file without replacing another (renameat2 RENAME_NOREPLACE) in",
     "link": "create a hard link in",
 }
+DESCRIPTORS_EXHAUSTED = {errno.EMFILE, errno.ENFILE}
 UNSUPPORTED_ERRORS = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK,
                       errno.ENOLCK}
 EXISTS = "A file or folder already exists at the target path."
@@ -333,17 +334,29 @@ def capped_rules(rules, cap):
             for rule in rules]
 
 
+def rule_size(rule):
+    return len(json.dumps(rule, ensure_ascii=False))
+
+
 def bounded_rules(rules, cap, used):
+    rules = capped_rules(rules, cap)
+    if not cap:
+        return rules
     kept = []
-    for rule in reversed(capped_rules(rules, cap)):
-        size = len(rule["content"] or "")
-        if cap and used + size > cap:
+    for index in range(len(rules) - 1, -1, -1):
+        rule = rules[index]
+        if used + rule_size(rule) > cap and rule["content"] is not None:
             rule = {"path": rule["path"], "content": None, "revision": rule["revision"],
                     "error": "These folder instructions did not fit in this response. Read them with "
                              "get_folder_instructions for the same path before acting."}
-            size = 0
+        if used + rule_size(rule) > cap and index:
+            kept.append({"path": rules[0]["path"], "content": None, "revision": None,
+                         "error": f"These folder instructions and the {index:,} after them did not fit in this "
+                                  "response. Read all of them with get_folder_instructions for the same path before "
+                                  "acting."})
+            break
         kept.append(rule)
-        used += size
+        used += rule_size(rule)
     return kept[::-1]
 
 
@@ -602,7 +615,9 @@ def sorted_children(fd):
                         children.append((entry.name, entry.name, False))
                 except OSError:
                     continue
-    except OSError:
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
         return iter(())
     return iter(sorted(children))
 
@@ -628,7 +643,9 @@ def vault_files(root, after):
                 continue
             try:
                 opened = os.open(name, DIRECTORY, dir_fd=fd)
-            except OSError:
+            except OSError as error:
+                if error.errno in DESCRIPTORS_EXHAUSTED:
+                    raise
                 continue
             try:
                 listing = sorted_children(opened)
@@ -646,7 +663,11 @@ def note_contains(fd, name, folded):
         return False
     try:
         data = read_bytes(fd, name)
-    except (OSError, ValueError):
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return False
+    except ValueError:
         return False
     return folded in data.decode(errors="replace").casefold()
 
@@ -655,7 +676,9 @@ def scan(query=None, after=None):
     folded = query.casefold() if query else None
     try:
         root = os.open(vaults.root(), DIRECTORY)
-    except OSError:
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
         return
     try:
         with closing(vault_files(root, after)) as found:

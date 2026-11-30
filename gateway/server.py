@@ -688,7 +688,7 @@ def get_folder_instructions(path: str, cursor: str | None = None) -> RulePage:
         if done >= len(rules) or seen(done) != state["seen"]:
             raise refuse("stale_revision", "The folder instructions changed. Call get_folder_instructions again without "
                          "cursor and read every page.")
-    items, more = paging.fill(rules[done:], None, READ_CAP, lambda rule: len(rule["content"] or ""))
+    items, more = paging.fill(rules[done:], None, READ_CAP, files.rule_size)
     count = done + len(items)
     return {"items": items, "next": paging.encode(scope, count=count, seen=seen(count)) if more else None}
 
@@ -754,7 +754,7 @@ def create_file(path: str, content: str, encoding: Encoding = "text") -> dict:
         return files.save(path, content, encoding)
 
 
-@tool(annotations=writes(destructive=True, idempotent=False), description="Replace an existing file using its most recently read revision. Byte-identical content, including any BOM and line endings, writes nothing and returns the same revision.")
+@tool(annotations=writes(destructive=True, idempotent=False), description="Replace an existing file using its most recently read revision. The content replaces the whole file, so send its complete new text, never only the part you read with read_lines. Byte-identical content, including any BOM and line endings, writes nothing and returns the same revision.")
 def edit_file(path: str, revision: str, content: str, encoding: Encoding = "text") -> dict:
     permission("edit", locals(), path)
     with write_lock:
