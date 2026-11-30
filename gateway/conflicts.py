@@ -8,6 +8,7 @@ import unicodedata
 from urllib.parse import urlencode
 
 import files
+import paging
 import vaults
 from refusals import refuse
 
@@ -40,8 +41,9 @@ class ObserverUnavailable(RuntimeError):
 
 class ObserverRefused(RuntimeError):
     def __init__(self, status, message, endpoint=None):
-        self.refusal_code = "invalid_argument" if (endpoint, status) == ("/conflicts", 422) else OBSERVER_REFUSALS[status]
-        super().__init__(message)
+        cursor = (endpoint, status) == ("/conflicts", 422)
+        self.refusal_code = "invalid_argument" if cursor else OBSERVER_REFUSALS[status]
+        super().__init__(paging.INVALID if cursor else message)
 
 
 def failure_reason(response):

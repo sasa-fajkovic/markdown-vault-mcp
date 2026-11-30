@@ -19,6 +19,7 @@ All notable changes to this project are documented in this file. The format is b
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
 - `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
 - Tool errors start with a stable code in square brackets, such as `[stale_revision]` or `[no_rule]`, followed by the explanation, so agents and scripts can tell outcomes apart without parsing prose. The README lists the codes, the server instructions mention them, and the audit log records the code as `code`.
+- `MCP_READ_MAX_CHARS`, 100,000 characters by default, limits the text one read or page returns, so one call returns a bounded amount of text. It counts characters, not bytes or tokens. The HTTP response carries a result twice and JSON escapes some characters, so heavily escaped text can be several times larger on the wire. `read_file` refuses longer text, `read_section` a longer section and `read_conflict_versions` a longer competing version with the new code `read_limit`. For a file or section, its sentence names `read_lines`, and for Markdown also the section tools and `get_folder_instructions`, to read before acting. For a competing version, it says to merge the conflict in Obsidian or ask the owner to raise the limit. `0` removes the limit. A value that is not a whole number, or is from 1 to 999, stops the gateway at start-up with a message naming the setting.
 
 ### Changed
 
@@ -50,12 +51,12 @@ All notable changes to this project are documented in this file. The format is b
 
   | Call | Before | Now |
   | --- | --- | --- |
-  | An argument the tool itself checks is out of range or malformed, such as an offset, limit, line, column, section ID, search term, bookmark, restore ID, log entry ID or a section tool's non-Markdown path | `refused` | `invalid_argument` |
+  | An argument the tool itself checks is out of range or malformed, such as a cursor, limit, line, column, section ID, search term, restore ID, log entry ID or a section tool's non-Markdown path | `refused` | `invalid_argument` |
   | A folder or symbolic link in the agent's path read as a file | `error` | `refused` |
   | `The restore path changed` | `refused` | `stale_revision` |
   | `The remote path changed after deletion` on restore | `refused` | `conflict` |
   | Any call the observer answers with 409, such as `list_conflicts`, `read_conflict_versions`, `merge_conflict` or `delete_file` | `error` | `conflict` |
-  | Any call the observer answers with 413 or 422, except an invalid `list_conflicts` bookmark, which is `invalid_argument` | `error` | `refused` |
+  | Any call the observer answers with 413 or 422, except an invalid `list_conflicts` cursor, which is `invalid_argument` | `error` | `refused` |
   | The observer or CouchDB cannot answer, including the check before a write | `error` | `unavailable` |
   | A missing vault root, archived bytes missing for an older delete receipt, or a file or symbolic link in place of a hidden gateway folder, except as in the next row | `not_found` | `error` |
   | A file or a symbolic link to a file in place of the trash folder | `conflict` | `error` |
@@ -64,6 +65,25 @@ All notable changes to this project are documented in this file. The format is b
 
   The `error` field changes from `RuntimeError` to `ObserverUnavailable` for the check before a write and to `ObserverRefused` for observer 409, 413 and 422 replies, from `UnicodeDecodeError` to `ValueError` for section tools on a file that is not UTF-8, from `FileChanged` to `ValueError` for a gateway record that changes while it is read, and from `AttributeError` to `ValueError` for a trash receipt or log entry record whose path is not a string.
 - Upgrade note: every tool error text now starts with `[code] `. Refusals that began with `Error calling tool 'name': ` drop that prefix, unexpected failures keep it after `[internal_error] `, and invalid arguments and unknown tools, which had no prefix, gain only the code. Some sentences changed. Update any script or client that matches the old prefix or sentences, and match on the code instead. Alerts that count FastMCP ERROR lines now see only unexpected failures. Use the audit log's `outcome` and `code` for refused calls.
+- Every list tool returns `items` and `next`, and `next` is null only on the last page. To continue, an agent repeats the call with the same arguments and `cursor` set to `next`. A gateway cursor is opaque, and any other call refuses it with `invalid_argument`. `list_conflicts` passes on the observer's cursor unchanged and refuses a cursor from another tool. `list_files` and `search` now say when they reach the end, and continue after the last path returned, so a file added or removed earlier in path order no longer shifts or repeats entries. A page holds at most `limit` entries and `MCP_READ_MAX_CHARS` characters.
+- `search` and `list_files` without a folder walk the vault in path order and stop once a page is full, instead of reading every note for every page. In one measurement on one machine, with 10,000 notes of about 3.4 KB and 0.6 CPU, paging through about 1,000 matches took 0.4 seconds instead of 8.9 seconds, and a search with no match 0.4 seconds instead of 0.9.
+- `read_lines`, `list_sections`, base64 `read_file`, `get_folder_instructions` and `read_conflict_versions` return a cursor that is bound to the revision, instructions or branches they started from. A later page after a change is refused with `stale_revision`, or `sync_changed` for conflict branches, instead of mixing two versions.
+- A Markdown `read_file` or `read_section` still accounts for every applicable `AGENTS.md` in `folder_instructions`, within the same read limit as the text, and counts each entry written as JSON. An entry that does not fit, or is longer than the limit on its own, comes back with null content and an error that says how to read it, and the server instructions tell agents to read it before acting. When those entries do not fit either, one entry for the `AGENTS.md` closest to the vault root says how many more were left out. The closest folder's instructions take precedence and are fitted first. A `read_lines` call without `cursor` on a Markdown note returns them too, so an agent reading a note longer than the limit still gets them.
+- The tool descriptions and server instructions describe pages, cursors and the read limit. The audit log does not record cursors. Each further page needs its own approval under an `ask` rule, and `policy.py pending` shows the position its cursor holds instead of the cursor.
+- Upgrade note: list and read results have a new shape. Update any script or client that reads them.
+
+  | Tool | Before | Now |
+  | --- | --- | --- |
+  | `list_files`, `search` | A list, paged with `offset` | `items` and `next`, paged with `cursor` |
+  | `get_folder_instructions` | A list | `items` and `next`, paged with `cursor` |
+  | `list_sections` | `sections` and `next_offset`, paged with `offset` | `items` and `next`, paged with `cursor`. `path`, `revision` and `sync_status` are unchanged |
+  | `list_conflicts` | `conflicts`, `unclassified` and `next`, continued with `bookmark` | `items`, `unclassified` and `next`, continued with `cursor` |
+  | `read_conflict_versions` | `path`, `revisions` and `versions` | `path`, `revisions`, `items` and `next`, paged with `cursor` |
+  | `read_lines` | `next` held `start_line` and `start_column`, passed back with `revision` | `next` is a cursor that holds the position and revision. Pass it as `cursor` without `start_line`, `start_column` or `revision`. A call without `cursor` on a Markdown note adds `folder_instructions` |
+  | `read_file` | Text or base64 up to 4 MiB in one result | Adds `next`, null for text. Text longer than `MCP_READ_MAX_CHARS` is refused with `read_limit`, and base64 comes in pages |
+  | `read_section` | A section of any length | A section longer than `MCP_READ_MAX_CHARS` is refused with `read_limit` |
+
+  The `offset` and `bookmark` arguments are gone, and a call that sends them gets `invalid_argument`. A limit out of range now says `Use a limit between 1 and 200`. Set `MCP_READ_MAX_CHARS=0` in `.env` before `docker compose up -d --build` to keep whole-file text reads of any length up to 4 MiB.
 
 ### Fixed
 
@@ -71,6 +91,8 @@ All notable changes to this project are documented in this file. The format is b
 - `replace_section` refuses a replacement that would change a heading outside the selected section.
 - One unreadable `AGENTS.md` no longer breaks reads below it. Its entry comes back with null content and an error.
 - Listings skip names the other tools reject, and a folder that cannot be read is listed with an error.
+- `search`, and `list_files` when `recursive` is omitted, fail with `[internal_error]` when the gateway runs out of file descriptors, instead of returning a partial list. When `recursive` is given, `list_files` instead marks a folder below the starting one that it cannot open with `Could not read this folder.`, and a recursive listing leaves out what that folder holds.
+- `list_files` and `search` leave out file and folder names that are not valid UTF-8, which the LiveSync mirror cannot read either, instead of failing every page that holds one with `[internal_error]`.
 - `MCP_AUTH_MODE` is checked before the owner settings, so a value such as `Local` is reported as an unknown mode, and OIDC and migration modes name a missing `OIDC_ISSUER`, `OIDC_ID` or `OIDC_SECRET` and say when `OIDC_ID` selected OIDC mode.
 - `read_file` on a file that is not UTF-8 says to read it as base64.
 - Reading a folder as a file, such as `read_file` on a folder, no longer leaves a file descriptor open on each call.
@@ -78,7 +100,7 @@ All notable changes to this project are documented in this file. The format is b
 - Creates, edits and moves sync the parent directory after the rename.
 - In OIDC mode the gateway starts with a warning if fastmcp renames its expired-state cleanup.
 - A `delete_file` retry after an interrupted request no longer fails until the file is edited when another device has saved the same bytes again, including after the gateway stopped between archiving the file and writing its receipt. The retry deletes the newer CouchDB revision only when its bytes still match the archived file, it was not saved after the earlier deletion reached CouchDB, and CouchDB still stores the revision saved directly after the one the deletion was based on. A device that changed the file and changed it back before syncing, or a database compaction, removes that revision, and the retry then fails as before. The README says how to delete the file in that case.
-- `list_conflicts` reads the CouchDB changes feed instead of an unindexed query and adds nothing to the synced database. With CouchDB on one CPU, the old query was cut off at 3.5 seconds from somewhere above 50,000 documents and took 6 to 9 seconds at 100,000 in two measurements, depending on document sizes. One call now took about 2 seconds per page at 100,000 documents, 4.1 seconds at 200,000 and 6.3 seconds at 300,000, counting deleted documents, and a page fails when it passes the observer's 7-second limit, as it did at 300,000 documents with 2,000 resolved conflicts. Calls that arrive while a listing runs share its scan. A timeout on this listing says to retry later or check single paths with `sync_status`. An invalid bookmark, including one returned before this change, is refused as `[invalid_argument] Invalid bookmark` instead of as unavailable conflict status.
+- `list_conflicts` reads the CouchDB changes feed instead of an unindexed query and adds nothing to the synced database. With CouchDB on one CPU, the old query was cut off at 3.5 seconds from somewhere above 50,000 documents and took 6 to 9 seconds at 100,000 in two measurements, depending on document sizes. One call now took about 2 seconds per page at 100,000 documents, 4.1 seconds at 200,000 and 6.3 seconds at 300,000, counting deleted documents, and a page fails when it passes the observer's 7-second limit, as it did at 300,000 documents with 2,000 resolved conflicts. Calls that arrive while a listing runs share its scan. A timeout on this listing says to retry later or check single paths with `sync_status`. An invalid `cursor`, which replaces the `bookmark` argument, is refused with `invalid_argument` instead of being reported as unavailable conflict status, and so is a CouchDB bookmark returned before this change.
 - When the vault cannot take a lock, an exclusive rename or a hard link, the start-up message also says, on Unraid, to point `VAULT_DIR` at the pool or disk path instead of `/mnt/user/...`. On Unraid 7.4.1 a user share path failed the check even with its folder on a Btrfs pool. The README and the deployment guide describe where to keep the vault on Unraid.
 
 ### Security
