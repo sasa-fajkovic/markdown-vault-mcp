@@ -28,26 +28,27 @@ def run(folder):
     original = "# Garden\n\n## Schedule\nSow in spring.\n\n## Budget\nTen pots.\n"
     written = server.create_file(note, original)
     check(server.read_file(note)["content"] == original, "Read after create")
-    check(note in server.search("Sow in spring."), "Search")
-    check(any(e["path"] == note for e in server.list_files(folder=folder, recursive=True)), "Folder tree")
-    check(isinstance(server.get_folder_instructions(note), list), "Instruction discovery")
+    check(server.search("Sow in spring.") == {"items": [note], "next": None}, "Search")
+    check(any(e["path"] == note for e in server.list_files(folder=folder, recursive=True)["items"]), "Folder tree")
+    check(isinstance(server.get_folder_instructions(note)["items"], list), "Instruction discovery")
     preamble = folder + "/Decision.md"
     long_line = "📗" * 12001
     text = "Decision adopted.\r\n" + long_line + "\r## Details\n" + "detail\n" * 10000
     version = server.create_file(preamble, text)["revision"]
     first = server.read_lines(preamble, limit=1)
-    check(first["content"] == "Decision adopted.\r\n" and first["next"]["start_line"] == 2, "Read preamble")
-    second = server.read_lines(preamble, revision=version, **first["next"])
-    check(second["content"] == long_line[:12000], "Bound huge line")
-    third = server.read_lines(preamble, revision=version, limit=1, **second["next"])
+    check(first["content"] == "Decision adopted.\r\n" and isinstance(first["next"], str), "Read preamble")
+    second = server.read_lines(preamble, cursor=first["next"])
+    check(second["content"] == long_line[:12000] and second["start_line"] == 2, "Bound huge line")
+    third = server.read_lines(preamble, limit=1, cursor=second["next"])
     check(second["content"] + third["content"] == long_line + "\r", "Recover split Unicode line")
     last = server.read_lines(preamble, start_line=10003)
     check(last["content"] == "detail\n" and last["next"] is None, "End of file")
     expect(ValueError, server.read_lines, preamble, 10004)
     server.edit_file(preamble, version, "Updated\n")
     expect(ValueError, server.read_lines, preamble, 1, 1, 1, version)
+    expect(ValueError, server.read_lines, preamble, None, 50, None, None, third["next"])
     outline = server.list_sections(note)
-    section = outline["sections"][1]["section_id"]
+    section = outline["items"][1]["section_id"]
     check("spring" in server.read_section(note, section, outline["revision"])["content"], "Section read")
     server.replace_section(note, section, outline["revision"], "## Schedule\nSow in April.\n\n")
     expect(ValueError, server.edit_file, note, written["revision"], "Old revision")
@@ -59,7 +60,7 @@ def run(folder):
         if time.monotonic() >= deadline:
             raise AssertionError("The mirror did not replicate the note to CouchDB within 60 seconds")
         time.sleep(1)
-    check(isinstance(server.list_conflicts()["conflicts"], list), "List conflicts")
+    check(isinstance(server.list_conflicts()["items"], list), "List conflicts")
     asset = folder + "/Design/plot.bin"
     data = base64.b64encode(bytes(range(256))).decode()
     server.create_file(asset, data, "base64")

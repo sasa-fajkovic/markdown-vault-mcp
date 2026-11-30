@@ -112,7 +112,7 @@ def check_instructions(root):
         rejected(PermissionError, "The owner has not granted the read operation to this agent", server.read_file, ordinary)
     (root / guidance).write_text("### Conventions\nUse dates.\n")
     version = server.read_file(guidance)["revision"]
-    sections = server.list_sections(guidance)["sections"]
+    sections = server.list_sections(guidance)["items"]
     ungranted = "The owner has not granted the instructions operation to this agent"
     rejected(PermissionError, ungranted, server.create_file, "AGENTS.md", "New rules.")
     rejected(PermissionError, ungranted, server.edit_file, guidance, version, "Replacement rules.")
@@ -191,7 +191,7 @@ def check_archives(root):
     original = b"# Planning\r\n\r\n## Details\r\nRecover this.\r\n"
     version = server.create_file(path, original.decode())["revision"]
     outline = server.list_sections(path)
-    section = outline["sections"][1]["section_id"]
+    section = outline["items"][1]["section_id"]
     revised = server.replace_section(path, section, version, "")["revision"]
     revised_bytes = (root / path).read_bytes()
     assert b"Recover this." not in revised_bytes
@@ -428,7 +428,7 @@ def check_unchanged_edits(root):
     unchanged = {"path": path, "revision": version}
     assert server.edit_file(path, version, original) == unchanged
     assert server.edit_file(path, version, base64.b64encode(original.encode()).decode(), "base64") == unchanged
-    section = server.list_sections(path)["sections"][1]
+    section = server.list_sections(path)["items"][1]
     body = server.read_section(path, section["section_id"], version)["content"]
     assert server.replace_section(path, section["section_id"], version, body) == unchanged
     after = (root / path).stat()
@@ -663,7 +663,7 @@ def check_outlines(root):
     marked = "Marked.md"
     server.create_file(marked, "\ufeff# Title\r\n\r\n## Part\r\nBody.\r\n")
     outline = server.list_sections(marked)
-    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["items"]] == [
         (1, "Title", 1, 4), (3, "Part", 2, 4)]
     assert server.read_section(marked, 1, outline["revision"])["content"] == "# Title\r\n\r\n## Part\r\nBody.\r\n"
     server.replace_section(marked, 3, outline["revision"], "## Part\r\nChanged.\r\n")
@@ -671,15 +671,15 @@ def check_outlines(root):
     copied = server.read_file(marked)
     server.replace_section(marked, 1, copied["revision"], copied["content"].replace("Changed.", "Again."))
     assert (root / marked).read_bytes() == "\ufeff# Title\r\n\r\n## Part\r\nAgain.\r\n".encode()
-    assert [item["heading"] for item in server.list_sections(marked)["sections"]] == ["Title", "Part"]
+    assert [item["heading"] for item in server.list_sections(marked)["items"]] == ["Title", "Part"]
     wrapped = "Wrapped.md"
     server.create_file(wrapped, "Line one\n  Line two\n===\nBody.\n")
-    assert [item["heading"] for item in server.list_sections(wrapped)["sections"]] == ["Line one Line two"]
+    assert [item["heading"] for item in server.list_sections(wrapped)["items"]] == ["Line one Line two"]
     setext = "Setext.md"
     server.create_file(setext, "---\ntitle: x\n---\n# Intro\n\nText.\n\nUnderlined\n==========\n\nKept.\n\nPart\n----\nAlso kept.\n"
                                "\n```\n# fenced\nNot a title\n===\n```\n")
     outline = server.list_sections(setext)
-    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["sections"]] == [
+    assert [(item["section_id"], item["heading"], item["level"], item["end_line"]) for item in outline["items"]] == [
         (4, "Intro", 1, 7), (8, "Underlined", 1, 21), (13, "Part", 2, 21)]
     server.replace_section(setext, 4, outline["revision"], "# Intro\n\nRevised.\n\n")
     assert (root / setext).read_text() == ("---\ntitle: x\n---\n# Intro\n\nRevised.\n\nUnderlined\n==========\n\nKept.\n\n"
@@ -687,7 +687,7 @@ def check_outlines(root):
 
 
 def headings(path):
-    return [(item["heading"], item["level"]) for item in server.list_sections(path)["sections"]]
+    return [(item["heading"], item["level"]) for item in server.list_sections(path)["items"]]
 
 
 def check_section_boundaries(root):
@@ -749,7 +749,7 @@ def check_tables(root):
     path = "Tables.md"
     server.create_file(path, "# Data\n\n| a | b |\n|---|---|\n| 1 | 2 |\n---\nAfter the rule.\n\n| c | d |\n|---|---|\n"
                              "| 3 | 4 |\n## Totals\nSum.\n\nOption a | option b\n---\nChosen.\n")
-    assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["sections"]] == [
+    assert [(item["section_id"], item["heading"], item["level"]) for item in server.list_sections(path)["items"]] == [
         (1, "Data", 1), (12, "Totals", 2), (15, "Option a | option b", 2)]
     for path, text, expected in (
             ("Piped.md", "# A\n## Q1 | Q2\n|---|---|\n| 1 | 2 |\n# B\n",
@@ -757,7 +757,7 @@ def check_tables(root):
             ("Trailing.md", "## Totals |\n|---|\n| 3 |\n# B\n", [(1, "Totals |", 2, 3), (4, "B", 1, 4)])):
         server.create_file(path, text)
         assert [(item["section_id"], item["heading"], item["level"], item["end_line"])
-                for item in server.list_sections(path)["sections"]] == expected, path
+                for item in server.list_sections(path)["items"]] == expected, path
 
 
 def check_stale_revisions(root):
@@ -821,7 +821,7 @@ def check_instruction_race(root):
         with patch.object(files.os, "fstat", side_effect=racing):
             rejected(ValueError, "The file changed. Read the latest revision first.", call, note)
         assert raced
-    assert server.get_folder_instructions(note)[0]["content"] == "Root rules, revised meanwhile.\n"
+    assert server.get_folder_instructions(note)["items"][0]["content"] == "Root rules, revised meanwhile.\n"
 
 
 def check_unreadable_entries(root):
@@ -841,7 +841,7 @@ def check_unreadable_entries(root):
         create()
         expected = [{"path": "AGENTS.md", "content": "Root rules.\n"},
                     {"path": "Shared/AGENTS.md", "content": None, "revision": None}]
-        for found in (server.read_file(note)["folder_instructions"], server.get_folder_instructions(note),
+        for found in (server.read_file(note)["folder_instructions"], server.get_folder_instructions(note)["items"],
                       server.read_section(note, 1, server.list_sections(note)["revision"])["folder_instructions"]):
             assert [{key: entry[key] for key in item} for entry, item in zip(found, expected)] == expected, variant
             assert len(found) == 2 and "Could not read" in found[1]["error"], variant
@@ -860,20 +860,20 @@ def check_unreadable_entries(root):
     (private / "Inside.md").write_text("needle inside a locked folder\n")
     locked.chmod(0)
     private.chmod(0)
-    assert server.search("needle") == [note]
-    assert server.search("no such text") == []
-    assert server.search("slash") == []
+    assert server.search("needle") == {"items": [note], "next": None}
+    assert server.search("no such text") == {"items": [], "next": None}
+    assert server.search("slash") == {"items": [], "next": None}
     unaddressable = ("slash", "\x01", "Odd")
-    listed = server.list_files()
+    listed = server.list_files()["items"]
     assert note in listed and "Shared/Locked.md" in listed and not any(odd in path for odd in unaddressable for path in listed)
     children = server.list_files(folder="Shared")
-    assert children == ["Shared/Locked.md", "Shared/Private/", "Shared/Topic/"]
-    tree = {item["path"]: item for item in server.list_files(folder="Shared", recursive=True)}
+    assert children == {"items": ["Shared/Locked.md", "Shared/Private/", "Shared/Topic/"], "next": None}
+    tree = {item["path"]: item for item in server.list_files(folder="Shared", recursive=True)["items"]}
     assert note in tree and "Shared/Private/Inside.md" not in tree
     assert not any(odd in path for odd in unaddressable for path in tree)
     assert tree["Shared/Private"] == {"path": "Shared/Private", "type": "folder", "error": "Could not read this folder."}
     assert tree["Shared/Topic"] == {"path": "Shared/Topic", "type": "folder"}
-    shallow = server.list_files(folder="Shared", recursive=False)
+    shallow = server.list_files(folder="Shared", recursive=False)["items"]
     assert [item for item in shallow if item["path"] == "Shared/Private"] == [tree["Shared/Private"]]
     assert not any(odd in item["path"] for odd in unaddressable for item in shallow)
     private.chmod(0o700)

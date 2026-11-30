@@ -66,6 +66,7 @@ These steps use the default gateway password. For an existing identity provider,
    | `VAULT_DIR`, `PAIRING_DIR` | Local directories for vault files and private pairing materials. Defaults live under the ignored `local/` directory. |
    | `MCP_EXTRA_INSTRUCTIONS`, `MCP_REJECTED_FOLDER_NAMES` | Optional and empty by default. Your own text for the agent instructions, and folder names where agents may not create or move files. See [Tools](#tools). |
    | `MCP_EDIT_RETENTION_DAYS`, `MCP_EDIT_ARCHIVE_MAX_GB` | Whole numbers, `30` and `10` by default. Days to keep the previous version saved by each agent edit, and the most gigabytes those saved versions may use. `0` keeps them forever or removes the cap. See [History, backup and recovery](#history-backup-and-recovery). |
+   | `MCP_READ_MAX_CHARS` | Whole number, `100000` by default, at least `1000`. The most characters of text one read or page returns. `0` removes the limit. See [Pages and the read limit](#pages-and-the-read-limit). |
 
 3. Make the CouchDB listener available to your devices. On the Tailscale host that runs Docker, an example is `tailscale serve --bg --https=8444 http://127.0.0.1:15984`. Check the URL with `tailscale serve status` and restrict access to the intended devices in your tailnet policy. Configure your public reverse proxy to forward the entire gateway origin to `http://127.0.0.1:18080` on the Docker host. OAuth discovery, registration and callback routes all use that origin. Keep the CouchDB origin private. [Tailscale Serve documentation](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
@@ -187,7 +188,30 @@ New names must stay distinct on every device. Creating, moving, restoring or log
 
 When two variant folders both hold files, neither accepts new files or log entries. A deleted file can still be restored to its original path in either folder, and a file from either folder can be moved to a new name in either one. A restore or move is refused when a variant folder already holds that name. Moving a file to the same name in the other folder is a case-only rename and is also refused. To merge the folders, move every file out of one of them to a distinct name, wait until `sync_status` reports the old paths deleted, then move the files to their final names.
 
-For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. To continue, pass the returned revision and the line and column from `next`.
+For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. A page holds at most `limit` lines and 12,000 characters, or `MCP_READ_MAX_CHARS` when that is lower. To continue, pass `next` as `cursor` without `start_line`, `start_column` or `revision`.
+
+### Pages and the read limit
+
+Lists and long reads come in pages. `list_files`, `search`, `list_sections`, `get_folder_instructions`, `list_conflicts` and `read_conflict_versions` return their entries as `items`, with `next` set to null on the last page. `read_lines` and base64 `read_file` return `next` beside their content. To continue, repeat the call with the same path, folder, query or `recursive` value and `cursor` set to `next`. A cursor is an opaque string that only the call which returned it accepts. Any other cursor returns `invalid_argument`. `list_conflicts` is the exception: its cursor is the observer's CouchDB bookmark, passed on unchanged.
+
+| Tool | A page holds at most | When the data changes between pages |
+| --- | --- | --- |
+| `list_files`, `search` | `limit` entries, 1 to 200 and 100 by default, and `MCP_READ_MAX_CHARS` characters | The next page starts after the last path returned. A path added after it appears, and paths added or removed before it do not shift later pages |
+| `list_sections` | `limit` sections and `MCP_READ_MAX_CHARS` characters | `stale_revision`. List the sections again |
+| `read_lines` | `limit` lines and 12,000 characters, or `MCP_READ_MAX_CHARS` when lower | `stale_revision`. Start a new read |
+| `read_file` with base64 | `MCP_READ_MAX_CHARS` characters of base64 | `stale_revision`. Read again without `cursor` |
+| `get_folder_instructions` | `MCP_READ_MAX_CHARS` characters of instructions | Instructions already returned changed: `stale_revision`. Call again without `cursor` |
+| `read_conflict_versions` | `MCP_READ_MAX_CHARS` characters of version text. Every page lists all `revisions` | `sync_changed`. Read the versions again without `cursor` |
+| `list_conflicts` | 50 conflicts. A page can be empty before the end | CouchDB continues from its bookmark |
+
+`MCP_READ_MAX_CHARS` in `.env` limits the text one read or page returns, 100,000 characters by default: file or section text together with its folder instructions, a page of entries, lines, base64 or version text. It counts characters, not bytes or tokens, and leaves out JSON quoting and the other result fields. 100,000 characters is roughly 25,000 tokens of English prose, and more for scripts such as Chinese or Japanese. That leaves most of a model's context free for other reads and reasoning. Above it:
+
+- `read_file` refuses text with `read_limit` and names `read_lines`, and for Markdown also `list_sections` and `read_section`.
+- `read_section` refuses a longer section with `read_limit` and names its line range for `read_lines`.
+- `read_conflict_versions` refuses when one competing version is longer, since a merge needs each version whole. Merge such a conflict in Obsidian, or raise the limit.
+- A Markdown read returns its `folder_instructions` within the same total as the text. An `AGENTS.md` that does not fit comes back with null `content` and an `error` that names `get_folder_instructions`. One longer than the limit on its own names `read_lines`. The gateway never leaves a rule out without such an entry, and the server instructions tell agents to read it before acting.
+
+Whole-file edits stay possible above the limit. Read the file with `read_lines`, then send the new content to `edit_file` with the revision those pages returned. `replace_section` still replaces a long section. The 4 MiB per-file limit still applies. Set `0` for no read limit. The gateway does not start with a value that is not a whole number, or with one from 1 to 999. Run `docker compose up -d gateway` after changing it.
 
 ### Tool errors
 
@@ -220,6 +244,7 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `not_utf8` | The file is not UTF-8 text. Read it as base64 |
 | `invalid_base64` | Content sent as base64 does not decode |
 | `too_large` | A file, merged note or conflict exceeds a size limit |
+| `read_limit` | A whole-file text read, a section or a competing version is longer than `MCP_READ_MAX_CHARS`. Read it in pages with `read_lines` |
 | `section_boundary` | A section replacement would change headings outside that section |
 | `stale_revision` | The file changed after the revision the agent sent. Read it again |
 | `entry_id_in_use` | The log entry ID is already used with different content |

@@ -42,15 +42,24 @@ def wait(read, accept, message):
 
 
 def listed(note):
-    bookmark = ""
+    cursor = None
     while True:
-        page = server.list_conflicts(bookmark)
-        for entry in page["conflicts"]:
+        page = server.list_conflicts(cursor)
+        for entry in page["items"]:
             if entry["path"] == note:
                 return entry
         if not page["next"]:
             return None
-        bookmark = page["next"]
+        cursor = page["next"]
+
+
+def all_versions(note):
+    page = server.read_conflict_versions(note)
+    items = page["items"]
+    while page["next"]:
+        page = server.read_conflict_versions(note, page["next"])
+        items += page["items"]
+    return page["revisions"], items
 
 
 def remote_matches(note, text):
@@ -83,11 +92,11 @@ def run(note):
     expect(ValueError, REFUSED, server.delete_file, note, revision)
     check(server.read_file(note)["content"] == mirrored["content"], "Refused writes leave the mirror file alone")
 
-    versions = server.read_conflict_versions(note)
-    check(len(versions["revisions"]) == 2, "Both revisions")
-    check({item["content"] for item in versions["versions"]} == BRANCHES, "Both branch texts")
-    check(not any(item["deleted"] for item in versions["versions"]), "No deleted branch")
-    merged = server.merge_conflict(note, versions["revisions"], MERGED)
+    revisions, versions = all_versions(note)
+    check(len(revisions) == 2, "Both revisions")
+    check({item["content"] for item in versions} == BRANCHES, "Both branch texts")
+    check(not any(item["deleted"] for item in versions), "No deleted branch")
+    merged = server.merge_conflict(note, revisions, MERGED)
     check(merged["branches"] == 1 and merged["sha256"] == hashlib.sha256(MERGED.encode()).hexdigest(), "Merge result")
 
     status = server.sync_status(note)

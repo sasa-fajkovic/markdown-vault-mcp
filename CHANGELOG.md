@@ -19,6 +19,7 @@ All notable changes to this project are documented in this file. The format is b
 - `MCP_EDIT_RETENTION_DAYS`, 30 by default, sets how many days edit archives are kept. `MCP_EDIT_ARCHIVE_MAX_GB`, 10 by default, caps their total size. `0` keeps archives forever or removes the cap.
 - `tests/tool_surface.py` checks the tool annotations and settings. `tests/conflict_writers.cjs` and `tests/conflict_merge.py` test a conflict merge with two real LiveSync writers.
 - Tool errors start with a stable code in square brackets, such as `[stale_revision]` or `[no_rule]`, followed by the explanation, so agents and scripts can tell outcomes apart without parsing prose. The README lists the codes, the server instructions mention them, and the audit log records the code as `code`.
+- `MCP_READ_MAX_CHARS`, 100,000 characters by default, limits the text one read or page returns, so a single call cannot fill most of a model's context. `read_file` refuses longer text, `read_section` a longer section and `read_conflict_versions` a longer competing version with the new code `read_limit`, whose sentence names `read_lines` and, where they apply, `list_sections` and `read_section`. `0` removes the limit. A value that is not a whole number, or is from 1 to 999, stops the gateway at start-up with a message naming the setting.
 
 ### Changed
 
@@ -63,6 +64,25 @@ All notable changes to this project are documented in this file. The format is b
 
   The `error` field changes from `RuntimeError` to `ObserverUnavailable` for the check before a write and to `ObserverRefused` for observer 409, 413 and 422 replies, from `UnicodeDecodeError` to `ValueError` for section tools on a file that is not UTF-8, from `FileChanged` to `ValueError` for a gateway record that changes while it is read, and from `AttributeError` to `ValueError` for a trash receipt or log entry record whose path is not a string.
 - Upgrade note: every tool error text now starts with `[code] `. Refusals that began with `Error calling tool 'name': ` drop that prefix, unexpected failures keep it after `[internal_error] `, and invalid arguments and unknown tools, which had no prefix, gain only the code. Some sentences changed. Update any script or client that matches the old prefix or sentences, and match on the code instead. Alerts that count FastMCP ERROR lines now see only unexpected failures. Use the audit log's `outcome` and `code` for refused calls.
+- Every list tool returns `items` and `next`, and `next` is null only on the last page. To continue, an agent repeats the call with the same arguments and `cursor` set to `next`. A gateway cursor is opaque, and any other call refuses it with `invalid_argument`. `list_conflicts` passes the observer's CouchDB bookmark on as its cursor. `list_files` and `search` now say when they reach the end, and continue after the last path returned, so a file added or removed earlier in path order no longer shifts or repeats entries. A page holds at most `limit` entries and `MCP_READ_MAX_CHARS` characters.
+- `search` and `list_files` without a folder walk the vault in path order and stop once a page is full, instead of reading every note for every page. With 10,000 notes of about 3.4 KB and 0.6 CPU, paging through about 1,000 matches took 0.4 seconds instead of 9 seconds, and a search with no match 0.4 seconds instead of 0.9.
+- `read_lines`, `list_sections`, base64 `read_file`, `get_folder_instructions` and `read_conflict_versions` return a cursor that is bound to the revision, instructions or branches they started from. A later page after a change is refused with `stale_revision`, or `sync_changed` for conflict branches, instead of mixing two versions.
+- A Markdown `read_file` or `read_section` still returns every applicable `AGENTS.md` in `folder_instructions`, within the same read limit as the text. An entry that does not fit, or is longer than the limit on its own, comes back with null content and an error that says how to read it, and the server instructions tell agents to read it before acting.
+- The tool descriptions and server instructions describe pages, cursors and the read limit. The audit log does not record cursors.
+- Upgrade note: list and read results have a new shape. Update any script or client that reads them.
+
+  | Tool | Before | Now |
+  | --- | --- | --- |
+  | `list_files`, `search` | A list, paged with `offset` | `items` and `next`, paged with `cursor` |
+  | `get_folder_instructions` | A list | `items` and `next`, paged with `cursor` |
+  | `list_sections` | `sections` and `next_offset`, paged with `offset` | `items` and `next`, paged with `cursor`. `path`, `revision` and `sync_status` are unchanged |
+  | `list_conflicts` | `conflicts`, `unclassified` and `next`, continued with `bookmark` | `items`, `unclassified` and `next`, continued with `cursor` |
+  | `read_conflict_versions` | `path`, `revisions` and `versions` | `path`, `revisions`, `items` and `next`, paged with `cursor` |
+  | `read_lines` | `next` held `start_line` and `start_column`, passed back with `revision` | `next` is a cursor that holds the position and revision. Pass it as `cursor` without `start_line`, `start_column` or `revision` |
+  | `read_file` | Text or base64 up to 4 MiB in one result | Adds `next`, null for text. Text longer than `MCP_READ_MAX_CHARS` is refused with `read_limit`, and base64 comes in pages |
+  | `read_section` | A section of any length | A section longer than `MCP_READ_MAX_CHARS` is refused with `read_limit` |
+
+  The `offset` and `bookmark` arguments are gone, and a call that sends them gets `invalid_argument`. A limit out of range now says `Use a limit between 1 and 200`. Set `MCP_READ_MAX_CHARS=0` in `.env` before `docker compose up -d --build` to keep whole-file text reads of any length up to 4 MiB.
 
 ### Fixed
 
