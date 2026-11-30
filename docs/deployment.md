@@ -170,3 +170,19 @@ Fresh provisioning generates new identities and encryption material. At cutover,
 ## Optional Obsidian clients and settings
 
 The stack works with ordinary files. Obsidian's desktop and mobile apps can pair with the same sync database. Self-hosted LiveSync can also synchronize selected hidden settings files. Review the contents of each file, initialize the source and each receiver deliberately, and test on a disposable pair first. Workspaces, plugin credentials and device connection profiles should remain device-local. App-wide settings live outside the vault. [Hidden File Sync guide](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/tips/hidden-file-sync.md) · [Obsidian storage](https://obsidian.md/help/data-storage)
+
+
+## Prometheus metrics
+
+Include `-f compose.yaml -f compose.metrics.yaml` in your Compose command to enable the optional gateway exporter. Scrape `http://127.0.0.1:9091/metrics` from the Docker host. For a containerized Prometheus, use a private monitoring interface reachable from the scraper. The exporter has no application authentication. Keep its port private and point public ingress only at the MCP listener. Omit the overlay to leave metrics disabled.
+
+| Metric | Meaning |
+| --- | --- |
+| `vault_mcp_tool_calls_total{tool,outcome}` | Completed tool calls by registered name and outcome |
+| `vault_mcp_tool_duration_seconds` | Histogram of elapsed gateway tool execution time by tool, including policy and sync waits within the call |
+| `vault_mcp_files{kind}` | Count of visible regular files, grouped into Markdown notes and attachments |
+| `vault_mcp_file_bytes{kind}` | Logical size in bytes for each group |
+| `vault_mcp_inventory_last_success_timestamp_seconds` | Completion time of the latest successful inventory |
+| `vault_mcp_inventory_errors_total` | Failed inventory scans since the gateway started |
+
+Inventory refreshes at startup and 60 seconds after each scan. Scrapes read the latest snapshot. Hidden paths and symlinks are excluded. A failed scan retains the previous snapshot. File names, contents, paths, account identifiers and request arguments are excluded from labels. Request counters reset on restart. A latency quantile needs calls during its query window.
