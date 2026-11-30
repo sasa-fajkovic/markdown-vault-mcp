@@ -122,6 +122,9 @@ async def listing(module):
 async def check_listing():
     instructions, tools = await listing(server)
     defaults, default_tools = await listing(load_server(MCP_EXTRA_INSTRUCTIONS=None, MCP_REJECTED_FOLDER_NAMES=None))
+    metadata = (defaults + json.dumps(default_tools)).casefold()
+    assert all(name not in metadata for name in ("obsidian", "livesync", "wikilinks"))
+    assert "[Plan](Plan.md)" in defaults and "![Map](images/map.png)" in defaults
     assert "Excalidraw" not in defaults
     assert defaults.endswith("verify the mirror content before making further edits."), defaults[-120:]
     assert instructions == defaults + " Fixture operator sentence.", instructions[-120:]
@@ -300,8 +303,8 @@ def check_observer_errors():
         def close(self):
             pass
 
-    listing = "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later."
-    reconnect = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
+    listing = "Sync conflict status unavailable: listing conflicts did not finish in time. Retry later."
+    reconnect = "Sync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
     with patch.object(server.conflicts, "ObserverConnection", Connection):
         for reason in ("couchdb_timeout", "deadline_exceeded", "observer_timeout"):
             Connection.reason = reason
@@ -1078,7 +1081,7 @@ async def check_error_codes(vault):
             files.edit_archive_ledger.update(scope=None)
 
             FakeObserver.replies = {"/status": (200, json.dumps({"state": "conflict"}))}
-            await refused("sync_conflict", "edit_file", edit, "Unresolved LiveSync conflict. Resolve the competing "
+            await refused("sync_conflict", "edit_file", edit, "Unresolved sync conflict. Resolve the competing "
                           "versions before changing this path.", "conflict", "ValueError")
             FakeObserver.replies = {"/merge": (409, "The branches changed. Read the current versions again."),
                                     "/versions": (413, "Too many branches for one recovery.")}
@@ -1095,7 +1098,7 @@ async def check_error_codes(vault):
                           "invalid_argument", "ObserverRefused")
             await refused("invalid_argument", "list_conflicts", {"cursor": "x" * 4097}, server.paging.INVALID,
                           "invalid_argument", "ValueError")
-            transient = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
+            transient = "Sync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
             FakeObserver.replies = {"/status": (503, ""), "/conflicts": (503, "")}
             await refused("sync_unavailable", "list_conflicts", {}, transient, "unavailable", "ObserverUnavailable")
             await refused("sync_unavailable", "edit_file", edit, transient, "unavailable", "ObserverUnavailable")
@@ -1111,12 +1114,12 @@ async def check_error_codes(vault):
                 await refused("invalid_argument", tool, {**arguments, "cursor": bookmark}, server.paging.INVALID,
                               "invalid_argument", "ValueError")
             FakeObserver.replies = {"/conflicts": (503, json.dumps({"reason": "deadline_exceeded"}))}
-            await refused("sync_unavailable", "list_conflicts", {}, "LiveSync conflict status unavailable: listing "
+            await refused("sync_unavailable", "list_conflicts", {}, "Sync conflict status unavailable: listing "
                           "conflicts did not finish in time. Retry later. If it keeps failing, the vault database may "
                           "be too large to list, so check single paths with sync_status.", "unavailable",
                           "ObserverUnavailable")
             FakeObserver.replies = {"/status": (503, json.dumps({"reason": "couchdb_auth"}))}
-            await refused("sync_needs_owner", "edit_file", edit, "LiveSync conflict status unavailable: the sync "
+            await refused("sync_needs_owner", "edit_file", edit, "Sync conflict status unavailable: the sync "
                           "setup needs the owner's attention (couchdb_auth). Retrying will not help until the owner "
                           "fixes it.", "unavailable", "ObserverUnavailable")
             FakeObserver.replies = {"/status": (200, json.dumps({"state": "no_known_conflict", "remote_document": True,

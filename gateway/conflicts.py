@@ -31,12 +31,12 @@ class ObserverUnavailable(RuntimeError):
         self.reason = reason
         self.refusal_code = "sync_needs_owner" if reason in OPERATOR_REASONS else "sync_unavailable"
         super().__init__(
-            f"LiveSync conflict status unavailable: the sync setup needs the owner's attention ({reason}). "
+            f"Sync conflict status unavailable: the sync setup needs the owner's attention ({reason}). "
             "Retrying will not help until the owner fixes it." if reason in OPERATOR_REASONS else
-            "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later. "
+            "Sync conflict status unavailable: listing conflicts did not finish in time. Retry later. "
             "If it keeps failing, the vault database may be too large to list, so check single paths with sync_status."
             if endpoint == "/conflicts" and reason in TIMEOUT_REASONS else
-            "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
+            "Sync conflict status unavailable. Retry after the mirror and CouchDB reconnect.")
 
 
 class ObserverRefused(RuntimeError):
@@ -100,7 +100,7 @@ def guard(path):
     result = status(path)
     state = result["state"]
     if state == "conflict":
-        raise refuse("sync_conflict", "Unresolved LiveSync conflict. Resolve the competing versions before changing "
+        raise refuse("sync_conflict", "Unresolved sync conflict. Resolve the competing versions before changing "
                      "this path.")
     if state == "unknown":
         raise ObserverUnavailable(result.get("reason", "observer_response"))
