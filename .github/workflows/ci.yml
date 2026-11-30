@@ -40,6 +40,10 @@ jobs:
         run: |
           docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/tool_surface.py
+      - name: settings
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/settings.py
       - name: local_oauth with private owner approval
         run: |
           docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
@@ -74,6 +78,19 @@ jobs:
           MCP_PUBLIC_URL: https://notes.example.test
           DEVICE_URL: https://sync.example.test
         run: docker compose config -q
+      - name: Check the path rule cases in the observer
+        run: node tests/path_rules.cjs
+      - name: Check values shared by the gateway, sync scripts, Compose, CI and docs
+        env:
+          COUCHDB_USER: ci
+          COUCHDB_PASSWORD: ci
+          MCP_PUBLIC_URL: https://notes.example.test
+          DEVICE_URL: https://sync.example.test
+        run: |
+          python_image=$(awk '$1 == "FROM" {print $2; exit}' gateway/Dockerfile)
+          docker compose --profile setup config --format json |
+            docker run --rm -i --network none --read-only --tmpfs /tmp:size=64m,nosuid,nodev \
+              -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/src:ro" -w /src "$python_image" python tests/shared_values.py
 
   livesync-bundle:
     runs-on: ubuntu-24.04

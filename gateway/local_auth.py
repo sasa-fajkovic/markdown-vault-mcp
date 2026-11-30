@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import logging
 import os
-import re
 import secrets
 import sqlite3
 import sys
@@ -28,9 +27,9 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
+import config
 from oauth_limits import (
-    MAX_SIGN_IN_FAILURES, REGISTRATION_TTL_SECONDS, SignInBackoff, address_header, audit, client_address,
-    proxy_holds_grant,
+    MAX_SIGN_IN_FAILURES, REGISTRATION_TTL_SECONDS, SignInBackoff, audit, client_address, proxy_holds_grant,
 )
 from owner_portal import HEADERS, OwnerPortal, client_identity, digest
 
@@ -73,20 +72,12 @@ class LocalAuth(OAuthProvider):
                              enabled=True, default_scopes=SCOPES, valid_scopes=SCOPES),
                          revocation_options=RevocationOptions(enabled=True))
         self.origin = origin.rstrip("/")
-        owner_url = os.environ.get("MCP_OWNER_URL", "").rstrip("/")
+        owner_url, self.owner_login, self.private_subject = config.private_owner(self.origin, subjects)
         url = urlsplit(owner_url)
         self.owner_origin = f"{url.scheme}://{url.netloc}" if owner_url else ""
         self.owner_prefix = url.path
         self.cookie_path = self.owner_prefix + "/"
         self.cookie_prefix = "__Secure-" if self.owner_prefix else "__Host-"
-        self.owner_login = os.environ.get("MCP_OWNER_TAILSCALE_LOGIN", "")
-        self.private_subject = os.environ.get("MCP_OWNER_SUBJECT", "")
-        if any((self.owner_origin, self.owner_login, self.private_subject)):
-            if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
-                    or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)?", url.path) or url.query or url.fragment
-                    or url.hostname.rstrip(".") == urlsplit(self.origin).hostname.rstrip(".")
-                    or not self.owner_login or self.private_subject not in subjects):
-                raise ValueError("Configure a distinct private HTTPS origin, Tailscale login and local owner together")
         self.resource = self.origin + "/mcp"
         self.subjects = set(subjects)
         self.callbacks = callbacks
@@ -95,7 +86,7 @@ class LocalAuth(OAuthProvider):
         self.cull_legacy = getattr(legacy, "_maybe_cull_expired_state", None)
         if legacy is not None and self.cull_legacy is None:
             audit("legacy_cleanup_unavailable", logging.WARNING)
-        self.address_header = address_header()
+        self.address_header = config.client_ip_header()
         self.backoff = SignInBackoff()
         self.device_cookie = self.cookie_prefix + "notes-device"
         self.readers = threading.local()

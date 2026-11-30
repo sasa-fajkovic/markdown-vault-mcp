@@ -16,19 +16,18 @@ import uuid
 import zipfile
 from contextlib import closing, contextmanager
 
+import config
 import vaults
 from refusals import refuse
 
 LIMIT = 4 * 1024 * 1024
+MAX_PATH_BYTES = 4088
+MAX_NAME_BYTES = 255
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
 EDIT_ARCHIVE_MIN_AGE = 7 * 86400
-EDIT_RETENTION_DAYS = 30
-EDIT_ARCHIVE_MAX_GB = 10
 BYTES_PER_GB = 1_000_000_000
 EDIT_ARCHIVE_SCAN_SECONDS = 3600
-READ_MAX_CHARS = 100_000
-READ_MIN_CHARS = 1000
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 edit_archive_ledger = {"scope": None, "scanned": 0.0, "total": 0}
@@ -50,6 +49,7 @@ AGENT_PATH_REFUSALS = (
     (IsADirectoryError, "not_a_file", "This path is a folder, not a file."),
 )
 SYMBOLIC_LINK = "This path is a symbolic link, which the gateway does not follow."
+NAME_TOO_LONG = f"Use file and folder names of at most {MAX_NAME_BYTES} bytes in UTF-8"
 IRREGULAR = "Expected a regular file of at most 4 MiB"
 TOO_LARGE = "File exceeds 4 MiB"
 UNKNOWN_RESTORE = "No deleted file has this restore ID."
@@ -74,6 +74,8 @@ def agent_path(active=True):
                 raise refuse(code, sentence, kind) from error
         if error.errno == errno.ELOOP:
             raise refuse("not_a_file", SYMBOLIC_LINK, OSError) from error
+        if error.errno == errno.ENAMETOOLONG:
+            raise refuse("invalid_path", NAME_TOO_LONG, OSError) from error
         raise
 
 
@@ -83,56 +85,21 @@ def move_exclusive(source_fd, source, destination_fd, destination):
         raise OSError(error, os.strerror(error))
 
 
+def path_bytes(path):
+    return len(path.encode(errors="surrogatepass"))
+
+
 def path_parts(path):
     parts = path.split("/")
     if any(not p or p.startswith(".") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
         raise refuse("invalid_path", "Use a relative vault path with visible file and folder names")
+    if path_bytes(path) > MAX_PATH_BYTES:
+        raise refuse("invalid_path", f"Use a vault path of at most {MAX_PATH_BYTES} bytes in UTF-8")
     return parts
 
 
 def folder_key(name):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name.strip()).casefold())
-
-
-def rejected_folders():
-    names = {}
-    for entry in os.getenv("MCP_REJECTED_FOLDER_NAMES", "").split(","):
-        name = unicodedata.normalize("NFC", entry.strip())
-        if not name:
-            continue
-        try:
-            single = len(path_parts(name)) == 1
-        except ValueError:
-            single = False
-        if not single:
-            raise ValueError("Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths")
-        names.setdefault(folder_key(name), name)
-    return list(names.values())
-
-
-def whole_number_setting(name, default, meaning):
-    value = os.getenv(name, "").strip()
-    if not value:
-        return default
-    if not (value.isascii() and value.isdigit()):
-        raise ValueError(f"Set {name} to a whole number of {meaning}, or leave it empty for the default {default}")
-    return int(value)
-
-
-def edit_archive_limits():
-    return (whole_number_setting("MCP_EDIT_RETENTION_DAYS", EDIT_RETENTION_DAYS,
-                                 "days to keep edit archives, 0 to keep them forever"),
-            whole_number_setting("MCP_EDIT_ARCHIVE_MAX_GB", EDIT_ARCHIVE_MAX_GB,
-                                 "gigabytes for all edit archives, 0 for no cap"))
-
-
-def read_limit():
-    meaning = f"characters one read may return, at least {READ_MIN_CHARS}, 0 for no cap"
-    value = whole_number_setting("MCP_READ_MAX_CHARS", READ_MAX_CHARS, meaning)
-    if 0 < value < READ_MIN_CHARS:
-        raise ValueError(f"Set MCP_READ_MAX_CHARS to a whole number of {meaning}, or leave it empty for the default "
-                         f"{READ_MAX_CHARS}")
-    return value
 
 
 def write_support_advice(step, host_folder, code):
@@ -185,7 +152,7 @@ def check_write_support():
 
 
 def check_placement(path):
-    rejected = {folder_key(name): name for name in rejected_folders()}
+    rejected = {folder_key(name): name for name in config.rejected_folders()}
     for folder in path_parts(path)[:-1]:
         name = rejected.get(folder_key(folder))
         if name:
@@ -239,7 +206,7 @@ def list_folder(folder, after=None):
     entries = []
     with directory(parts, agent=True) as fd, os.scandir(fd) as children:
         for child in children:
-            if not addressable(child.name):
+            if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
                 continue
             if child.is_dir(follow_symlinks=False):
                 entries.append(prefix + child.name + "/")
@@ -253,10 +220,11 @@ def folder_tree(folder, recursive, after=None):
     cursor = after.split("/") if after is not None else None
 
     def children(parts):
+        prefix = "".join(part + "/" for part in parts)
         with directory(parts, agent=True) as fd, os.scandir(fd) as entries:
             result = []
             for entry in entries:
-                if not addressable(entry.name):
+                if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     result.append((entry.name, "folder"))
@@ -401,6 +369,9 @@ def read_bytes(fd, name):
 
 def receipt_path(fd, name):
     path = json.loads(read_bytes(fd, name))
+    if isinstance(path, str) and not addressable(path) and all(map(addressable, path.split("/"))):
+        raise refuse("invalid_path", f"The original path of this deleted file is longer than {MAX_PATH_BYTES} bytes in "
+                     "UTF-8, too long to restore")
     if not isinstance(path, str) or not addressable(path):
         raise ValueError("Expected a vault path in the trash receipt")
     return path
@@ -469,7 +440,7 @@ def save(path, content, encoding, expected=None):
 
 
 def archive_edit(path, expected, data):
-    retention_days, max_gb = edit_archive_limits()
+    retention_days, max_gb = config.edit_archive_limits()
     with directory([]) as root:
         try:
             os.mkdir(EDIT_ARCHIVE, mode=0o700, dir_fd=root)
@@ -635,6 +606,8 @@ def vault_files(root, after):
                 continue
             key, name, folder = child
             path = prefix + key
+            if path_bytes(path) > MAX_PATH_BYTES:
+                continue
             if not folder:
                 if after is None or path > after:
                     yield path, fd, name

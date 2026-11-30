@@ -529,4 +529,4 @@ if (require.main === module) {
         process.exitCode = 1;
     });
 }
-module.exports = { openVault };
+module.exports = { openVault, visible };

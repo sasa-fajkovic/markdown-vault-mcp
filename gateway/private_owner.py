@@ -10,6 +10,8 @@ from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
 
+OWNER_SOCKET = Path("/state/owner.sock")
+
 
 def owner_app(auth, middleware):
     if not auth.owner_origin:
@@ -39,7 +41,7 @@ def owner_app(auth, middleware):
 
 
 def start_owner_server(auth, middleware):
-    path = Path(os.environ.get("MCP_OWNER_SOCKET", "/state/owner.sock"))
+    path = OWNER_SOCKET
     if os.path.lexists(path):
         if not stat.S_ISSOCK(path.lstat().st_mode):
             raise ValueError("Owner socket path is already in use")

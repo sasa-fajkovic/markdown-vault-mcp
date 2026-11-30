@@ -59,7 +59,7 @@ Run these tests on Linux from the repository root before merging gateway changes
 (
   set -e
   gateway_image=$(docker build -q gateway)
-  for test in local_oauth oauth_ingress write_safety tool_surface; do
+  for test in local_oauth oauth_ingress write_safety tool_surface settings; do
     docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
   done
@@ -70,7 +70,7 @@ Run these tests on Linux from the repository root before merging gateway changes
 )
 ```
 
-The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file and compares the LiveSync bundle with the pinned hash.
+The [CI workflow](../.github/workflows/ci.yml) runs the same checks on every pull request and on every push to `main`. It also checks the observer and provisioner syntax, lints the history capture script, compiles the Python sources, validates the Compose file, runs the path rule cases in `tests/path_rules.json` against both the observer and the gateway, checks that values repeated across files agree using `tests/shared_values.py`, and compares the LiveSync bundle with the pinned hash.
 
 ## Recover the same installation
 

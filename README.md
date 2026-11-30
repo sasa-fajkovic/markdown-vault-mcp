@@ -64,9 +64,8 @@ These steps use the default gateway password. For an existing identity provider,
    | `DEVICE_URL` | Private HTTPS origin your devices will use to reach CouchDB, including the port. Use the address printed by Tailscale Serve. |
    | `COUCHDB_USER`, `COUCHDB_PASSWORD` | Database administrator login. Generate a new password locally, for example with `openssl rand -hex 32`. |
    | `VAULT_DIR`, `PAIRING_DIR` | Local directories for vault files and private pairing materials. Defaults live under the ignored `local/` directory. |
-   | `MCP_EXTRA_INSTRUCTIONS`, `MCP_REJECTED_FOLDER_NAMES` | Optional and empty by default. Your own text for the agent instructions, and folder names where agents may not create or move files. See [Tools](#tools). |
-   | `MCP_EDIT_RETENTION_DAYS`, `MCP_EDIT_ARCHIVE_MAX_GB` | Whole numbers, `30` and `10` by default. Days to keep the previous version saved by each agent edit, and the most gigabytes those saved versions may use. `0` keeps them forever or removes the cap. See [History, backup and recovery](#history-backup-and-recovery). |
-   | `MCP_READ_MAX_CHARS` | Whole number, `100000` by default, at least `1000`. The most characters of text one read or page returns. `0` removes the limit. See [Pages and the read limit](#pages-and-the-read-limit). |
+
+   The other settings are optional. [Settings](#settings) lists each one with its default.
 
 3. Make the CouchDB listener available to your devices. On the Tailscale host that runs Docker, an example is `tailscale serve --bg --https=8444 http://127.0.0.1:15984`. Check the URL with `tailscale serve status` and restrict access to the intended devices in your tailnet policy. Configure your public reverse proxy to forward the entire gateway origin to `http://127.0.0.1:18080` on the Docker host. OAuth discovery, registration and callback routes all use that origin. Keep the CouchDB origin private. [Tailscale Serve documentation](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
@@ -87,6 +86,32 @@ These steps use the default gateway password. For an existing identity provider,
 5. Pair each device. Create a fresh local vault in Obsidian, enable the **Self-hosted LiveSync** community plugin, and import the Setup URI from `local/pairing/device.uri`. Enter the wrapping passphrase from `device.passphrase` and choose **Join this device**. On a rootful Linux Docker host, both files are owned by root with mode 0600, so read them with `sudo`, for example `sudo cat local/pairing/device.uri`. Under **Sync Settings → Sync Mode**, select **LiveSync**. On mobile, keep Obsidian open for the initial sync. Create a small note and confirm that it appears in the server vault folder. Anyone with both pairing files can use the device login. Transfer them privately. [LiveSync setup URI instructions](https://github.com/vrtmrz/obsidian-livesync/blob/1.0.52/docs/settings.md#connect-with-setup-uri)
 
 6. Add `https://notes.example.org/mcp` (using your real hostname) as a custom connector in ChatGPT or Claude. Follow the browser prompt to sign in with your gateway password or at your configured identity provider. Leave the connector client ID and secret blank for dynamic registration. Both clients use OAuth dynamic registration. Before the test, [grant list, read, and edit for that client](#agent-permissions). If edits require approval, approve the request and have the client retry. To verify the complete path, ask the agent to read your test note, edit one section, and confirm the change in Obsidian.
+
+## Settings
+
+Set these in `.env` and run `docker compose up -d` after a change. The gateway checks all of its settings when it starts. If any value is invalid, it does not start, and `docker compose logs gateway` lists the problems, one line each, naming the variable to change. An invalid `MCP_AUTH_MODE` comes first, and the settings that depend on the mode are checked once it is valid. `MCP_OWNER_SUBJECT` is compared with the owner, and `MCP_OWNER_URL` with `MCP_PUBLIC_URL`, once those are valid.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `MCP_PUBLIC_URL` | Required | Public HTTPS origin of the gateway, such as `https://notes.example.org`. |
+| `MCP_AUTH_MODE` | `oidc` if `OIDC_ID` is set, otherwise `local` | `local`, `oidc` or `migration`. [Authentication modes](docs/oauth-storage.md) |
+| `VAULT_OWNER` | Empty | Owner name for the gateway password. Required in `local` mode unless `OIDC_SUBJECT` is set, and must equal `OIDC_SUBJECT` when both are set in `local` or `migration` mode. |
+| `OIDC_SUBJECT` | Empty | The owner's verified `sub` at the identity provider. Required in `oidc` and `migration` mode. |
+| `OIDC_PROVIDER` | `discovery` | `discovery` or `nextcloud`. Used in `oidc` and `migration` mode. |
+| `OIDC_ISSUER`, `OIDC_ID`, `OIDC_SECRET` | Empty | HTTPS issuer URL, client ID and client secret at the identity provider. Required in `oidc` and `migration` mode. [External identity provider](docs/oauth-storage.md#external-identity-provider) |
+| `MCP_OWNER_URL`, `MCP_OWNER_TAILSCALE_LOGIN`, `MCP_OWNER_SUBJECT` | Empty | Private approvals over Tailscale. Set all three or none, in `local` mode only. [Restrict approvals to Tailscale](#restrict-approvals-to-tailscale) |
+| `MCP_EXTRA_INSTRUCTIONS` | Empty | Up to 2000 characters of plain text on one line, added to the agent instructions. [Tools](#tools) |
+| `MCP_REJECTED_FOLDER_NAMES` | Empty | Comma-separated folder names where agents may not create or move files. [Tools](#tools) |
+| `MCP_EDIT_RETENTION_DAYS` | `30` | Whole number of days to keep each edit archive. `0` keeps them forever. [History, backup and recovery](#history-backup-and-recovery) |
+| `MCP_EDIT_ARCHIVE_MAX_GB` | `10` | Whole number of gigabytes all edit archives may use. `0` removes the cap. [History, backup and recovery](#history-backup-and-recovery) |
+| `MCP_READ_MAX_CHARS` | `100000` | Whole number of characters of text one read or page returns, at least `1000`. `0` removes the limit. [Pages and the read limit](#pages-and-the-read-limit) |
+| `OAUTH_CLIENT_IP_HEADER` | Empty | Header in which your HTTPS proxy passes the client address, such as `CF-Connecting-IP`. [Choose how to sign in](#choose-how-to-sign-in) |
+| `OAUTH_MIN_FREE_BYTES`, `OAUTH_MIN_FREE_INODES` | `134217728`, `1024` | Free space the OAuth routes keep in reserve. `0` turns a threshold off. [Public endpoint limits](docs/oauth-storage.md#public-endpoint-limits-and-storage) |
+| `DEVICE_URL` | Required | Private HTTPS origin, with port, that devices use to reach CouchDB. Read by provisioning. |
+| `COUCHDB_USER`, `COUCHDB_PASSWORD` | Required | CouchDB administrator login. |
+| `VAULT_DIR` | `./local/vault` | Host directory of the vault files, owned by UID 16842. |
+| `PAIRING_DIR` | `./local/pairing` | Host directory for the device pairing files. |
+| `MCP_BIND_PORT`, `SYNC_BIND_PORT` | `18080`, `15984` | Loopback ports on the Docker host for the gateway and CouchDB. [Rehearse a deployment](docs/deployment.md) |
 
 ## Manage connections
 
@@ -176,7 +201,7 @@ Each tool needs one [policy operation](#agent-permissions). A change to an `AGEN
 | `delete` | `delete_file` |
 | `restore` | `restore_file` |
 
-Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. `list_files` and `search` leave out file and folder names that are not valid UTF-8. The LiveSync mirror cannot read such names either, so they never sync. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. A path can be at most 4088 bytes in UTF-8. Agents cannot read, move or delete a file with a longer path, which is refused with `invalid_path`, and `list_files` and `search` leave it out. A file in the vault folder whose path is 4,089 to 4,095 bytes stops the LiveSync mirror from syncing any file until it is removed, so rename or remove such a file on the host. `list_files` and `search` also leave out file and folder names that are not valid UTF-8. The mirror cannot read such names, so they never sync. Each file or folder name can be at most 255 bytes on ext4, XFS and Btrfs. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
 
 By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
 
@@ -242,7 +267,7 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `approval_declined` | The owner declined this exact call. A decline lasts ten minutes from the owner's decision |
 | `invalid_argument` | An argument is missing, has the wrong type, is out of range or is malformed, such as an invalid `list_conflicts` cursor |
 | `unknown_tool` | No tool has this name |
-| `invalid_path` | The path is not a relative vault path with visible file and folder names |
+| `invalid_path` | The path is not a relative vault path with visible file and folder names, has a file or folder name longer than the vault's filesystem allows, 255 bytes on ext4, XFS and Btrfs, or is longer than 4088 bytes |
 | `not_found` | Nothing exists at the path, a folder in the path is a file or a symbolic link, or no deleted file has the restore ID |
 | `not_a_file` | The path is a folder, a symbolic link or another file that is not a regular file, such as a FIFO or a device |
 | `already_exists` | A file or folder already exists at the target path |

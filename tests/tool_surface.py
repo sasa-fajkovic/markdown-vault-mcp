@@ -29,6 +29,7 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from httpx2 import ASGITransport, AsyncClient
 
+import config
 import files
 import policy
 import refusals
@@ -211,13 +212,13 @@ def check_folder_names():
     assert all(files.folder_key(chr(code) * 2) == (chr(code) * 2).strip().casefold() for code in range(32, 127))
     for value in (".", "..", ".obsidian", "x\\y", "a\nb", "Projects/Attachments", "Attachments, .trash"):
         with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=value):
-            rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.rejected_folders)
+            rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", config.rejected_folders)
             rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.check_placement, "Projects/plan.md")
     rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", load_server, MCP_REJECTED_FOLDER_NAMES=".obsidian")
     composed, decomposed = "Café", "Café"
     message = f"Use a descriptive project or topic folder instead of a generic {composed} folder."
     with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=f" {decomposed} , Attachments, attachments,"):
-        assert files.rejected_folders() == [composed, "Attachments"]
+        assert config.rejected_folders() == [composed, "Attachments"]
         for folder in (composed, decomposed, "CAFÉ", "café"):
             assert rejected(ValueError, message, files.check_placement, f"Projects/{folder}/plan.md") == message
         files.check_placement("Projects/Cafe/plan.md")
@@ -250,7 +251,7 @@ def check_placement(vault):
                     "# Visit\n") == message
     assert not any((vault / folder).exists() for folder in ("Projects/Attachments", "Notes", "Log"))
     with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=""):
-        assert files.rejected_folders() == []
+        assert config.rejected_folders() == []
         server.create_file("Projects/Attachments/plan.md", "text")
         server.move_file(moved["path"], "Notes/Attachments/plan.md", moved["revision"])
         entry = server.create_log_entry("Log/Attachments", str(uuid.uuid4()), "# Visit\n")
@@ -919,6 +920,14 @@ async def check_error_codes(vault):
                           "NotFoundError", decision=None)
             await refused("invalid_path", "read_file", {"path": ".obsidian/Plan.md"},
                           "Use a relative vault path with visible file and folder names", "refused", "ValueError")
+            for tool, arguments, decision in (("read_file", {}, "allow"), ("create_file", {"content": "x"}, None)):
+                await refused("invalid_path", tool, {"path": "Codes/" + "x/" * 2038 + "Plan.md", **arguments},
+                              "Use a vault path of at most 4088 bytes in UTF-8", "refused", "ValueError", decision=decision)
+            for tool, path, arguments in (("read_file", "Codes/" + "n" * 256 + ".md", {}),
+                                          ("create_file", "Codes/" + "n" * 256 + ".md", {"content": "x"}),
+                                          ("create_file", "Codes/" + "n" * 256 + "/Plan.md", {"content": "x"})):
+                await refused("invalid_path", tool, {"path": path, **arguments},
+                              "Use file and folder names of at most 255 bytes in UTF-8", "refused", "OSError")
             await refused("not_found", "read_file", {"path": "Codes/Missing.md"},
                           "Nothing exists at this path. Check the name with list_files or search.", "not_found",
                           "FileNotFoundError")
@@ -1038,6 +1047,10 @@ async def check_error_codes(vault):
             trash_receipt(vault, "b" * 32, "Codes/Unavailable.md", ".base", ".confirmed")
             await refused("restore_unavailable", "restore_file", {"restore_id": "b" * 32},
                           "Archived bytes are unavailable. Check vault history or a backup.", "refused", "ValueError")
+            trash_receipt(vault, "9" * 32, "Codes/" + "x/" * 2038 + "Plan.md", "", ".base", ".confirmed")
+            await refused("invalid_path", "restore_file", {"restore_id": "9" * 32},
+                          "The original path of this deleted file is longer than 4088 bytes in UTF-8, too long to restore",
+                          "refused", "ValueError")
             trash_receipt(vault, "d" * 32, "Codes/Plan.md", "", ".base", ".confirmed")
             await refused("already_exists", "restore_file", {"restore_id": "d" * 32}, files.EXISTS, "conflict",
                           "FileExistsError")
@@ -1204,7 +1217,7 @@ async def check_internal_faults(vault):
                 await fault("restore_file", {"restore_id": "f" * 32}, irregular, "ValueError")
                 with drifting("/" + "f" * 32 + ".json", grew_during_read):
                     await fault("restore_file", {"restore_id": "f" * 32}, "File exceeds 4 MiB", "ValueError")
-            for ticket, target in (("1" * 32, "../x.md"), ("2" * 32, 5)):
+            for ticket, target in (("1" * 32, "../x.md"), ("2" * 32, 5), ("3" * 32, "../" + "x/" * 2045 + "y.md")):
                 trash_receipt(vault, ticket, target)
                 await fault("restore_file", {"restore_id": ticket}, "Expected a vault path in the trash receipt",
                             "ValueError")
@@ -1699,6 +1712,42 @@ def check_deep_tree(vault):
     shutil.rmtree(vault / "Deep")
 
 
+def check_long_paths(vault):
+    deepest = "Byte" + "/x" * 2039
+    longest = deepest + "/ab.md"
+    assert len(longest.encode()) == files.MAX_PATH_BYTES
+    server.create_file(longest, "longneedle\n")
+    fd = os.open(vault, os.O_RDONLY | os.O_DIRECTORY)
+    for name in deepest.split("/"):
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    try:
+        os.mkdir("abcdef", dir_fd=fd)
+        for name in ("abc.md", "abcdef/n.md"):
+            with open(name, "w", opener=lambda path, flags: os.open(path, flags, dir_fd=fd)) as stream:
+                stream.write("longneedle\n")
+    finally:
+        os.close(fd)
+    assert server.search("longneedle") == {"items": [longest], "next": None}
+    assert server.list_files(folder=deepest) == {"items": [longest], "next": None}
+    assert server.list_files(folder=deepest, recursive=True) == {"items": [{"path": longest, "type": "file"}],
+                                                                 "next": None}
+    everything = joined(paged(server.list_files, limit=200))
+    assert [path for path in everything if path.startswith("Byte/")] == [longest]
+    for arguments, over in (({}, deepest + "/abc.md"), ({"query": "longneedle"}, deepest + "/abc.md"),
+                            ({"folder": deepest}, deepest + "/abcdef/"),
+                            ({"folder": deepest, "recursive": True}, deepest + "/abcdef")):
+        call = server.search if "query" in arguments else server.list_files
+        scope = (server.paging.digest("search", arguments["query"]) if "query" in arguments else
+                 server.paging.digest("list_files", arguments.get("folder"), arguments.get("recursive")))
+        assert refusal(call, **arguments, cursor=server.paging.encode(scope, after=over)) == (
+            "invalid_argument", server.paging.INVALID), arguments
+        page = call(**arguments, cursor=server.paging.encode(scope, after=longest))
+        assert not [item for item in page["items"] if "Byte/" in str(item)], (arguments, page)
+    shutil.rmtree(vault / "Byte")
+
+
 def check_deep_rules(vault):
     folder = vault / "Layers"
     for level in range(40):
@@ -1811,15 +1860,15 @@ def check_unreadable_names(vault):
 def check_read_setting():
     for value, expected in (("", 100_000), ("  ", 100_000), ("0", 0), ("1000", 1000), (" 250000 ", 250_000)):
         with patch.dict(os.environ, MCP_READ_MAX_CHARS=value):
-            assert files.read_limit() == expected, value
+            assert config.read_limit() == expected, value
     with patch.dict(os.environ):
         os.environ.pop("MCP_READ_MAX_CHARS", None)
-        assert files.read_limit() == 100_000
+        assert config.read_limit() == 100_000
     message = ("Set MCP_READ_MAX_CHARS to a whole number of characters one read may return, at least 1000, 0 for no "
                "cap, or leave it empty for the default 100000")
     for value in ("-1", "1.5", "ten", "999", "1", "1e5", "100_000", "+1000", "١٠٠٠"):
         with patch.dict(os.environ, MCP_READ_MAX_CHARS=value):
-            assert rejected(ValueError, "MCP_READ_MAX_CHARS", files.read_limit) == message, value
+            assert rejected(ValueError, "MCP_READ_MAX_CHARS", config.read_limit) == message, value
     assert rejected(ValueError, "MCP_READ_MAX_CHARS", load_server, MCP_READ_MAX_CHARS="999") == message
     assert load_server(MCP_READ_MAX_CHARS="5000").READ_CAP == 5000
     _, uncapped = asyncio.run(listing(load_server(MCP_READ_MAX_CHARS="0")))
@@ -1862,6 +1911,7 @@ def main():
             check_long_note_rules(vault)
             check_paged_permissions(vault)
             check_deep_tree(vault)
+            check_long_paths(vault)
             check_unreadable_names(vault)
             check_deep_rules(vault)
             check_descriptor_limit(vault)

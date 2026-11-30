@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import os
-import re
 import threading
 import time
 from collections import OrderedDict
@@ -21,6 +20,8 @@ from starlette.exceptions import HTTPException
 from starlette.formparsers import MultiPartException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
+
+import config
 
 
 REGISTRATION_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -69,13 +70,6 @@ def event_line(event, fields):
 
 def audit(event, level=logging.INFO, **fields):
     audit_log.log(level, event_line(event, fields))
-
-
-def address_header():
-    header = os.getenv("OAUTH_CLIENT_IP_HEADER", "").strip()
-    if header and not re.fullmatch(r"[A-Za-z0-9-]+", header):
-        raise ValueError("Set OAUTH_CLIENT_IP_HEADER to the name of one HTTP header")
-    return header
 
 
 def client_address(headers, header):
@@ -165,11 +159,8 @@ class OAuthLimits:
         self.app = app
         self.state_dir = state_dir
         self.cull = cull
-        self.min_free_bytes = int(os.getenv("OAUTH_MIN_FREE_BYTES", 128 * 1024 * 1024))
-        self.min_free_inodes = int(os.getenv("OAUTH_MIN_FREE_INODES", 1024))
-        if min(self.min_free_bytes, self.min_free_inodes) < 0:
-            raise ValueError("OAuth free space thresholds must be nonnegative")
-        self.address_header = address_header()
+        self.min_free_bytes, self.min_free_inodes = config.oauth_free_space()
+        self.address_header = config.client_ip_header()
         self.holds_grant = None if provider is None else getattr(
             provider, "holds_grant", partial(proxy_holds_grant, provider))
         self.authenticator = None if provider is None else ClientAuthenticator(provider)

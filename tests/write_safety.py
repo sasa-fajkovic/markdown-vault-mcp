@@ -27,6 +27,7 @@ os.environ.update(OIDC_ID="fixture", OIDC_SECRET="fixture", OIDC_SUBJECT="fixtur
 with patch("fastmcp.server.auth.oidc_proxy.OIDCProxy", return_value=StaticTokenVerifier({})):
     import server
 
+import config
 import files
 import policy
 import vaults
@@ -222,14 +223,14 @@ def check_archives(root):
     oldest = bundles[0]
     with zipfile.ZipFile(oldest) as bundle:
         aged_revision = json.loads(bundle.read("metadata.json"))["revision"]
-    aged = time.time() - files.EDIT_RETENTION_DAYS * 86400 - 60
+    aged = time.time() - config.EDIT_RETENTION_DAYS * 86400 - 60
     os.utime(oldest, (aged, aged))
     unexpired = sum(item.stat().st_size for item in bundles[1:])
     with patch.object(files, "BYTES_PER_GB", 1):
         for retention in ("", "0", "45"):
             with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS=retention, MCP_EDIT_ARCHIVE_MAX_GB=str(unexpired)):
                 message = rejected(ValueError, "Edit recovery storage is full", server.edit_file, path, current, "next")
-            for text in (f"MCP_EDIT_RETENTION_DAYS={retention or files.EDIT_RETENTION_DAYS} keeps",
+            for text in (f"MCP_EDIT_RETENTION_DAYS={retention or config.EDIT_RETENTION_DAYS} keeps",
                          f"MCP_EDIT_ARCHIVE_MAX_GB={unexpired}", "docker compose up -d gateway",
                          "python policy.py purge-edits --older-than-days DAYS --allow-recent"):
                 assert text in message, message
@@ -275,7 +276,7 @@ def check_archive_scans(root):
     directory = root / files.EDIT_ARCHIVE
     hour = files.EDIT_ARCHIVE_SCAN_SECONDS
     assert hour == 3600
-    expired = time.time() - (files.EDIT_RETENTION_DAYS + 1) * 86400
+    expired = time.time() - (config.EDIT_RETENTION_DAYS + 1) * 86400
     leftover = directory / (".brain-write-" + "a" * 32)
 
     def archive(name):
@@ -340,7 +341,7 @@ def check_archive_cap(root):
         return archive_path(root, f"Cap/{name}.md", revision(name))
 
     def unexpired():
-        cutoff = time.time() - files.EDIT_RETENTION_DAYS * 86400
+        cutoff = time.time() - config.EDIT_RETENTION_DAYS * 86400
         return sum(item.stat().st_size for item in directory.glob("*.zip") if item.stat().st_mtime >= cutoff)
 
     with patch.object(files.time, "monotonic", return_value=9000.0):
@@ -358,7 +359,7 @@ def check_archive_cap(root):
             with counted_listings() as listing:
                 archive("Large3", os.urandom(50_000))
             assert listing.call_count == 1 and bundle("Large3").exists() and unexpired() <= cap
-            expired = time.time() - (files.EDIT_RETENTION_DAYS + 1) * 86400
+            expired = time.time() - (config.EDIT_RETENTION_DAYS + 1) * 86400
             os.utime(bundle("Small1"), (expired, expired))
             before = sorted(directory.iterdir())
             for _ in range(2):
@@ -400,22 +401,22 @@ def check_archived_lookup(root):
 
 def check_archive_settings():
     names = ("MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB")
-    defaults = (files.EDIT_RETENTION_DAYS, files.EDIT_ARCHIVE_MAX_GB)
+    defaults = (config.EDIT_RETENTION_DAYS, config.EDIT_ARCHIVE_MAX_GB)
     assert defaults == (30, 10) and files.BYTES_PER_GB == 10 ** 9
     with patch.dict(os.environ):
         for name in names:
             os.environ.pop(name, None)
-        assert files.edit_archive_limits() == defaults
+        assert config.edit_archive_limits() == defaults
     for days, gigabytes, expected in (("", "", defaults), (" ", "\t", defaults), (" 0 ", "0", (0, 0)),
                                       ("365", "250", (365, 250)), ("007", "1", (7, 1))):
         with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS=days, MCP_EDIT_ARCHIVE_MAX_GB=gigabytes):
-            assert files.edit_archive_limits() == expected
+            assert config.edit_archive_limits() == expected
     with patch.dict(os.environ, MCP_EDIT_RETENTION_DAYS="0", MCP_EDIT_ARCHIVE_MAX_GB="0"):
         start_gateway()
     for name in names:
         for value in ("-1", "-0", "+7", "1.5", "0.5", "1e3", "0x10", "1_000", "7 days", "ten", "٣", "²"):
             with patch.dict(os.environ, {name: value}):
-                rejected(ValueError, f"Set {name} to a whole number", files.edit_archive_limits)
+                rejected(ValueError, f"Set {name} to a whole number", config.edit_archive_limits)
         with patch.dict(os.environ, {name: "-1"}):
             rejected(ValueError, f"Set {name} to a whole number", start_gateway)
 
