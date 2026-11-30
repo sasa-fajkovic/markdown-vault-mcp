@@ -80,7 +80,7 @@ class Note:
         if not path.lower().endswith(".md"):
             raise refuse("invalid_argument", "Choose a Markdown (.md) note")
         with files.parent(path) as (fd, name):
-            data, self.revision = files.snapshot(fd, name)
+            data, self.revision = files.snapshot(fd, name, agent=True)
         if expected is not None and self.revision != expected:
             raise refuse("stale_revision", "The file changed. List its sections again.")
         text = files.utf8_text(data)

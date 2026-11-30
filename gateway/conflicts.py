@@ -163,7 +163,7 @@ def claim_name(path, state=None, source=None):
         raise refuse("sync_pending", "The sync server still has a live file at this name or a letter-case variant of it, "
                      "usually a rename or deletion that has not finished syncing. Retry shortly.")
     for item in stray:
-        with files.directory(item[:-1]) as fd:
+        with files.directory(item[:-1], agent=True) as fd:
             try:
                 os.rmdir(item[-1], dir_fd=fd)
             except FileNotFoundError:

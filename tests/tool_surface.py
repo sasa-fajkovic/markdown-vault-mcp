@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import errno
+import hmac
 import importlib.util
 import io
 import json
@@ -8,6 +10,7 @@ import os
 import re
 import tempfile
 import uuid
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -595,7 +598,13 @@ def trash_receipt(vault, ticket, path, *suffixes):
         (trash / (ticket + suffix)).write_bytes(b"fixture")
 
 
-async def check_error_codes(vault):
+def signed_token(subject):
+    return AccessToken(token=ACCESS_TOKEN, client_id="fixture-client", scopes=["openid"],
+                       claims={"sub": subject, "notes_client": CLIENT})
+
+
+@contextmanager
+def watching():
     logs, audit = AuditRecords(), AuditRecords()
     watched = [logging.getLogger("fastmcp"), logging.getLogger()]
     level = watched[0].level
@@ -603,220 +612,336 @@ async def check_error_codes(vault):
     for logger in watched:
         logger.addHandler(logs)
     logging.getLogger("notes.audit").addHandler(audit)
-    app = server.mcp.http_app(stateless_http=True, json_response=True, middleware=server.HTTP_MIDDLEWARE)
-    owner = AccessToken(token=ACCESS_TOKEN, client_id="fixture-client", scopes=["openid"],
-                        claims={"sub": policy.OWNER, "notes_client": CLIENT})
-    stranger = AccessToken(token=ACCESS_TOKEN, client_id="fixture-client", scopes=["openid"],
-                           claims={"sub": "fixture-stranger", "notes_client": CLIENT})
-    signed_in = {"token": owner}
-    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + ACCESS_TOKEN}
-    produced = set()
     try:
-        with patch.object(server.auth, "verify_token", new=AsyncMock(side_effect=lambda _: signed_in["token"])):
-            async with app.router.lifespan_context(app), AsyncClient(
-                    transport=ASGITransport(app), base_url="https://gateway.invalid") as client:
-                async def send(tool, arguments):
-                    response = await client.post("/mcp", headers=headers, json={
-                        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
-                    assert response.status_code == 200, response.text[:300]
-                    return response.json()["result"]
-
-                async def refused(code, tool, arguments, sentence, outcome, error, *, decision="allow", prefix=False):
-                    log_start, audit_start = len(logs.records), len(audit.records)
-                    result = await send(tool, arguments)
-                    text = result["content"][0]["text"]
-                    expected = "[" + code + "] " + (sentence() if callable(sentence) else sentence)
-                    assert result["isError"] and CODED.match(text) and len(result["content"]) == 1, result
-                    assert text.startswith(expected) if prefix else text == expected, (text, expected)
-                    named = [value for name, value in arguments.items() if name in ("path", "destination")]
-                    secrets = [*re.findall("[0-9a-f]{32}", text),
-                               *(value.rpartition("/")[2] for value in named if isinstance(value, str))]
-                    added = logs.records[log_start:]
-                    assert not any(record.levelno >= logging.ERROR or record.exc_info for record in added), [
-                        (record.name, record.getMessage()) for record in added]
-                    shown = [record.getMessage() for record in added if record.levelno >= logging.INFO]
-                    assert not any(secret in message for message in shown for secret in secrets), shown
-                    calls = [(record.name, record.levelno) for record in added
-                             if record.getMessage() == f"Error calling tool {tool!r}"]
-                    warnings = [(record.levelno, record.getMessage().partition(":")[0]) for record in added
-                                if record.name.startswith("fastmcp") and record.levelno >= logging.INFO]
-                    if error == "ValidationError":
-                        assert (calls, warnings) == ([], [(logging.WARNING, f"Invalid arguments for tool {tool!r}")])
-                    elif error == "NotFoundError":
-                        assert (calls, warnings) == ([], []), (calls, warnings)
-                    else:
-                        assert (calls, warnings) == ([("fastmcp.server.server", logging.DEBUG)], []), (calls, warnings)
-                    line, = [record.getMessage() for record in audit.records[audit_start:]]
-                    record = audit_record(line)
-                    assert (record["tool"], record["outcome"], record["error"], record["code"], record["decision"]) == (
-                        tool, outcome, error, code, decision), record
-                    assert expected.partition("] ")[2] not in line, line
-                    produced.add(code)
-
-                codes = vault / "Codes"
-                codes.mkdir()
-                (codes / "Plan.md").write_text("# Plan\n\nbody\n\n# Next\n\nmore\n")
-                (codes / "Binary.md").write_bytes(b"# \xff\n")
-                (codes / "Folder").mkdir()
-                (codes / "Folder/inner.md").write_text("inner\n")
-                os.symlink("Plan.md", codes / "Link.md")
-                os.mkfifo(codes / "Pipe.md")
-                plan = {"path": "Codes/Plan.md"}
-                revision = (await send("read_file", plan))["structuredContent"]["revision"]
-                edit = {**plan, "revision": revision, "content": "changed\n"}
-
-                signed_in["token"] = stranger
-                await refused("access_denied", "read_file", plan, "Access denied", "denied", "PermissionError",
-                              decision=None)
-                signed_in["token"] = owner
-                set_rule("delete", "deny")
-                await refused("denied", "delete_file", {**plan, "revision": revision},
-                              "Denied by your rule for this operation", "denied", "PermissionError", decision="deny")
-                set_rule("delete", None)
-                await refused("no_rule", "delete_file", {**plan, "revision": revision}, NO_DELETE_RULE, "denied",
-                              "PermissionError", decision="no_rule")
-                set_rule("delete", "allow")
-                set_rule("edit", "ask")
-
-                def pending():
-                    with policy.database() as db:
-                        request, = db.execute("SELECT id FROM requests WHERE status='pending'").fetchall()
-                    return request["id"]
-
-                await refused("approval_required", "edit_file", edit, lambda: f"Owner approval required for {pending()}. "
-                              "Retry the identical call after approval.", "approval_required", "PermissionError",
-                              decision="ask_pending")
-                set_requests("declined")
-                await refused("approval_declined", "edit_file", edit, "The owner declined this request", "denied",
-                              "PermissionError", decision="ask_declined")
-                set_rule("edit", "allow")
-
-                await refused("invalid_argument", "list_files", {"limit": 0},
-                              "Use a nonnegative offset and a limit between 1 and 200", "invalid_argument", "ValueError")
-                await refused("invalid_argument", "create_log_entry", {"folder": "Codes/Log", "entry_id": "entry-1",
-                                                                       "content": "# Entry\n"},
-                              "Use a UUID for entry_id, in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.",
-                              "invalid_argument", "ValueError")
-                await refused("invalid_argument", "read_file", {"path": {"nested": SENTINEL}},
-                              "1 validation error for call[read_file]\npath\n", "invalid_argument", "ValidationError",
-                              decision=None, prefix=True)
-                await refused("unknown_tool", "no_such_tool", plan, "Unknown tool: 'no_such_tool'", "not_found",
-                              "NotFoundError", decision=None)
-                await refused("invalid_path", "read_file", {"path": ".obsidian/Plan.md"},
-                              "Use a relative vault path with visible file and folder names", "refused", "ValueError")
-                await refused("not_found", "read_file", {"path": "Codes/Missing.md"},
-                              "Nothing exists at this path. Check the name with list_files or search.", "not_found",
-                              "FileNotFoundError")
-                await refused("not_found", "read_file", {"path": "Codes/Plan.md/Inner.md"},
-                              "Part of this path that should be a folder is a file.", "not_found", "NotADirectoryError")
-                await refused("not_found", "restore_file", {"restore_id": "0" * 32}, "No deleted file has this restore ID.",
-                              "not_found", "FileNotFoundError")
-                await refused("not_a_file", "read_file", {"path": "Codes/Folder"}, "This path is a folder, not a file.",
-                              "refused", "IsADirectoryError")
-                await refused("not_a_file", "read_file", {"path": "Codes/Link.md"}, "This path or a folder in it is a "
-                              "symbolic link, which the gateway does not follow.", "refused", "OSError")
-                await refused("not_a_file", "read_file", {"path": "Codes/Pipe.md"}, "This path is not a regular file.",
-                              "refused", "ValueError")
-                await refused("already_exists", "create_file", {**plan, "content": "x"},
-                              "A file or folder already exists at the target path.", "conflict", "FileExistsError")
-                await refused("rejected_folder", "create_file", {"path": "Codes/Inbox/Note.md", "content": "x"},
-                              "Use a descriptive project or topic folder instead of a generic Inbox folder.", "refused",
-                              "ValueError")
-                await refused("name_collision", "create_file", {"path": "Codes/plan.md", "content": "x"},
-                              "Codes/Plan.md already exists with a name that differs only by letter case or Unicode form, "
-                              "and synced copies cannot keep both apart. Use that exact name or choose a different one.",
-                              "refused", "ValueError")
-                await refused("case_only_rename", "move_file", {**plan, "destination": "Codes/PLAN.md",
-                                                                "revision": revision},
-                              "A rename that changes only letter case or Unicode form does not sync reliably. Move the "
-                              "file to a different name or folder, wait until sync_status on the old path reports "
-                              "remote_deleted, then move it to the final name.", "refused", "ValueError")
-                await refused("unsyncable_name", "create_file", {"path": "Codes/Trail.", "content": "x"},
-                              "Windows devices drop a trailing dot or space from file and folder names, so this name "
-                              "would sync onto a different file there. Choose a name without one.", "refused", "ValueError")
-                unreadable = "The file is not UTF-8 text. Call read_file with encoding base64 to read its bytes."
-                await refused("not_utf8", "list_sections", {"path": "Codes/Binary.md"}, unreadable, "refused", "ValueError")
-                await refused("not_utf8", "read_file", {"path": "Codes/Binary.md"}, unreadable, "refused", "ValueError")
-                await refused("invalid_base64", "create_file", {"path": "Codes/New.bin", "content": "not base64!",
-                                                                "encoding": "base64"},
-                              "The content is not valid base64.", "refused", "binascii.Error")
-                with patch.object(files, "LIMIT", 8):
-                    await refused("too_large", "create_file", {"path": "Codes/Big.md", "content": "x" * 9},
-                                  "File exceeds 4 MiB", "refused", "ValueError")
-                    await refused("too_large", "read_file", plan, "File exceeds 4 MiB", "refused", "ValueError")
-                await refused("section_boundary", "replace_section", {**plan, "section_id": 1, "revision": revision,
-                                                                      "content": "# Plan\n```\n"},
-                              "This replacement would change headings outside the selected section, even with blank lines "
-                              "around it. Close any code fence, HTML block or front matter it opens, and end any list "
-                              "before an indented heading that follows it.", "refused", "ValueError")
-                await refused("stale_revision", "edit_file", {**edit, "revision": "v2-old"},
-                              "The file changed. Read the latest revision first.", "stale_revision", "FileChanged")
-                entry = {"folder": "Codes/Log", "entry_id": str(uuid.uuid4()), "content": "# Entry\n"}
-                assert not (await send("create_log_entry", entry))["isError"]
-                await refused("entry_id_in_use", "create_log_entry", {**entry, "content": "# Other\n"},
-                              "This log entry ID is already in use with different content.", "refused", "ValueError")
-                trash_receipt(vault, "a" * 32, "Codes/Unconfirmed.md", "", ".base")
-                await refused("delete_unconfirmed", "restore_file", {"restore_id": "a" * 32},
-                              "Deletion has not been confirmed. Retry the original delete first.", "refused", "ValueError")
-                trash_receipt(vault, "b" * 32, "Codes/Unavailable.md", ".base", ".confirmed")
-                await refused("restore_unavailable", "restore_file", {"restore_id": "b" * 32},
-                              "Archived bytes are unavailable. Check vault history or a backup.", "refused", "ValueError")
-                with patch.object(files, "BYTES_PER_GB", 1), patch.dict(os.environ, MCP_EDIT_ARCHIVE_MAX_GB="1"):
-                    files.edit_archive_ledger.update(scope=None)
-                    await refused("archive_full", "edit_file", edit, "Edit recovery storage is full. Archiving this edit "
-                                  "would take the archives that MCP_EDIT_RETENTION_DAYS=30 keeps past "
-                                  "MCP_EDIT_ARCHIVE_MAX_GB=1.", "refused", "ValueError", prefix=True)
-                files.edit_archive_ledger.update(scope=None)
-
-                FakeObserver.replies = {"/status": (200, json.dumps({"state": "conflict"}))}
-                await refused("sync_conflict", "edit_file", edit, "Unresolved LiveSync conflict. Resolve the competing "
-                              "versions before changing this path.", "conflict", "ValueError")
-                FakeObserver.replies = {"/merge": (409, "The branches changed. Read the current versions again."),
-                                        "/versions": (413, "Too many branches for one recovery.")}
-                await refused("sync_changed", "merge_conflict", {**plan, "revisions": ["2-left", "2-right"],
-                                                                 "content": "merged\n"},
-                              "The branches changed. Read the current versions again.", "conflict", "ObserverRefused")
-                await refused("too_large", "read_conflict_versions", plan, "Too many branches for one recovery.",
-                              "refused", "ObserverRefused")
-                FakeObserver.replies = {"/versions": (422, "Choose a visible Markdown note")}
-                await refused("sync_refused", "read_conflict_versions", plan, "Choose a visible Markdown note",
-                              "refused", "ObserverRefused")
-                transient = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
-                FakeObserver.replies = {"/status": (503, ""), "/conflicts": (503, "")}
-                await refused("sync_unavailable", "list_conflicts", {}, transient, "unavailable", "ObserverUnavailable")
-                await refused("sync_unavailable", "edit_file", edit, transient, "unavailable", "ObserverUnavailable")
-                FakeObserver.replies = {"/status": (503, json.dumps({"reason": "couchdb_auth"}))}
-                await refused("sync_needs_owner", "edit_file", edit, "LiveSync conflict status unavailable: the sync "
-                              "setup needs the owner's attention (couchdb_auth). Retrying will not help until the owner "
-                              "fixes it.", "unavailable", "ObserverUnavailable")
-                FakeObserver.replies = {"/status": (200, json.dumps({"state": "no_known_conflict", "remote_document": True,
-                                                                     "remote_deleted": False}))}
-                await refused("sync_pending", "create_file", {"path": "Codes/Fresh.md", "content": "x"},
-                              "The sync server still has a live file at this name or a letter-case variant of it, usually "
-                              "a rename or deletion that has not finished syncing. Retry shortly.", "refused", "ValueError")
-                FakeObserver.replies = {}
-
-                log_start, audit_start = len(logs.records), len(audit.records)
-                with patch.object(server.files, "snapshot", side_effect=RuntimeError(f"fixture failure {SENTINEL}")):
-                    result = await send("read_file", plan)
-                assert result["isError"] and result["content"] == [{"type": "text", "text": (
-                    f"[internal_error] Error calling tool 'read_file': fixture failure {SENTINEL}")}], result
-                failure, = [record for record in logs.records[log_start:] if record.levelno >= logging.ERROR]
-                assert (failure.name, failure.getMessage()) == ("fastmcp.server.server", "Error calling tool 'read_file'")
-                assert failure.exc_info and SENTINEL in logging.Formatter().formatException(failure.exc_info)
-                line, = [record.getMessage() for record in audit.records[audit_start:]]
-                record = audit_record(line)
-                assert (record["outcome"], record["error"], record["code"]) == ("error", "RuntimeError", "internal_error")
-                assert SENTINEL not in line
-                produced.add("internal_error")
-                assert (await send("read_file", plan))["structuredContent"]["revision"] == revision
+        yield logs, audit
     finally:
         watched[0].setLevel(level)
         for logger in watched:
             logger.removeHandler(logs)
         logging.getLogger("notes.audit").removeHandler(audit)
+
+
+@asynccontextmanager
+async def serving(signed_in):
+    app = server.mcp.http_app(stateless_http=True, json_response=True, middleware=server.HTTP_MIDDLEWARE)
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + ACCESS_TOKEN}
+    with patch.object(server.auth, "verify_token", new=AsyncMock(side_effect=lambda _: signed_in["token"])):
+        async with app.router.lifespan_context(app), AsyncClient(
+                transport=ASGITransport(app), base_url="https://gateway.invalid") as client:
+            async def send(tool, arguments):
+                response = await client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+                assert response.status_code == 200, response.text[:300]
+                return response.json()["result"]
+            yield send
+
+
+async def failed(send, logs, audit, tool, arguments, detail, error):
+    log_start, audit_start = len(logs.records), len(audit.records)
+    result = await send(tool, arguments)
+    prefix = f"[internal_error] Error calling tool {tool!r}: "
+    text = result["content"][0]["text"]
+    assert result["isError"] and len(result["content"]) == 1 and text.startswith(prefix), result
+    shown = text.removeprefix(prefix)
+    assert detail.fullmatch(shown) if isinstance(detail, re.Pattern) else shown == detail, (shown, detail)
+    failures = [(record.name, record.getMessage(), bool(record.exc_info))
+                for record in logs.records[log_start:] if record.levelno >= logging.ERROR]
+    assert failures == [("fastmcp.server.server", f"Error calling tool {tool!r}", True)], failures
+    line, = [record.getMessage() for record in audit.records[audit_start:]]
+    record = audit_record(line)
+    assert (record["tool"], record["outcome"], record["error"], record["code"]) == (
+        tool, "error", error, "internal_error"), record
+    assert shown not in line, line
+
+
+def raised(call, *args, **kwargs):
+    try:
+        call(*args, **kwargs)
+    except OSError as error:
+        return str(error)
+    raise AssertionError(f"{call} did not fail")
+
+
+async def check_error_codes(vault):
+    owner, stranger = signed_token(policy.OWNER), signed_token("fixture-stranger")
+    signed_in = {"token": owner}
+    produced = set()
+    with watching() as (logs, audit):
+        async with serving(signed_in) as send:
+            async def refused(code, tool, arguments, sentence, outcome, error, *, decision="allow", prefix=False):
+                log_start, audit_start = len(logs.records), len(audit.records)
+                result = await send(tool, arguments)
+                text = result["content"][0]["text"]
+                expected = "[" + code + "] " + (sentence() if callable(sentence) else sentence)
+                assert result["isError"] and CODED.match(text) and len(result["content"]) == 1, result
+                assert text.startswith(expected) if prefix else text == expected, (text, expected)
+                named = [value for name, value in arguments.items() if name in ("path", "destination")]
+                secrets = [*re.findall("[0-9a-f]{32}", text),
+                           *(value.rpartition("/")[2] for value in named if isinstance(value, str))]
+                added = logs.records[log_start:]
+                assert not any(record.levelno >= logging.ERROR or record.exc_info for record in added), [
+                    (record.name, record.getMessage()) for record in added]
+                shown = [record.getMessage() for record in added if record.levelno >= logging.INFO]
+                assert not any(secret in message for message in shown for secret in secrets), shown
+                calls = [(record.name, record.levelno) for record in added
+                         if record.getMessage() == f"Error calling tool {tool!r}"]
+                warnings = [(record.levelno, record.getMessage().partition(":")[0]) for record in added
+                            if record.name.startswith("fastmcp") and record.levelno >= logging.INFO]
+                if error == "ValidationError":
+                    assert (calls, warnings) == ([], [(logging.WARNING, f"Invalid arguments for tool {tool!r}")])
+                elif error == "NotFoundError":
+                    assert (calls, warnings) == ([], []), (calls, warnings)
+                else:
+                    assert (calls, warnings) == ([("fastmcp.server.server", logging.DEBUG)], []), (calls, warnings)
+                line, = [record.getMessage() for record in audit.records[audit_start:]]
+                record = audit_record(line)
+                assert (record["tool"], record["outcome"], record["error"], record["code"], record["decision"]) == (
+                    tool, outcome, error, code, decision), record
+                assert expected.partition("] ")[2] not in line, line
+                produced.add(code)
+
+            codes = vault / "Codes"
+            codes.mkdir()
+            (codes / "Plan.md").write_text("# Plan\n\nbody\n\n# Next\n\nmore\n")
+            (codes / "Binary.md").write_bytes(b"# \xff\n")
+            (codes / "Folder").mkdir()
+            (codes / "Folder/inner.md").write_text("inner\n")
+            os.symlink("Plan.md", codes / "Link.md")
+            os.symlink("Folder", codes / "FolderLink")
+            os.mkfifo(codes / "Pipe.md")
+            plan = {"path": "Codes/Plan.md"}
+            revision = (await send("read_file", plan))["structuredContent"]["revision"]
+            edit = {**plan, "revision": revision, "content": "changed\n"}
+
+            signed_in["token"] = stranger
+            await refused("access_denied", "read_file", plan, "Access denied", "denied", "PermissionError",
+                          decision=None)
+            signed_in["token"] = owner
+            set_rule("delete", "deny")
+            await refused("denied", "delete_file", {**plan, "revision": revision},
+                          "Denied by your rule for this operation", "denied", "PermissionError", decision="deny")
+            set_rule("delete", None)
+            await refused("no_rule", "delete_file", {**plan, "revision": revision}, NO_DELETE_RULE, "denied",
+                          "PermissionError", decision="no_rule")
+            set_rule("delete", "allow")
+            set_rule("edit", "ask")
+
+            def pending():
+                with policy.database() as db:
+                    request, = db.execute("SELECT id FROM requests WHERE status='pending'").fetchall()
+                return request["id"]
+
+            await refused("approval_required", "edit_file", edit, lambda: f"Owner approval required for {pending()}. "
+                          "Retry the identical call after approval.", "approval_required", "PermissionError",
+                          decision="ask_pending")
+            set_requests("declined")
+            await refused("approval_declined", "edit_file", edit, "The owner declined this request", "denied",
+                          "PermissionError", decision="ask_declined")
+            set_rule("edit", "allow")
+
+            await refused("invalid_argument", "list_files", {"limit": 0},
+                          "Use a nonnegative offset and a limit between 1 and 200", "invalid_argument", "ValueError")
+            await refused("invalid_argument", "create_log_entry", {"folder": "Codes/Log", "entry_id": "entry-1",
+                                                                   "content": "# Entry\n"},
+                          "Use a UUID for entry_id, in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.",
+                          "invalid_argument", "ValueError")
+            await refused("invalid_argument", "read_file", {"path": {"nested": SENTINEL}},
+                          "1 validation error for call[read_file]\npath\n", "invalid_argument", "ValidationError",
+                          decision=None, prefix=True)
+            await refused("unknown_tool", "no_such_tool", plan, "Unknown tool: 'no_such_tool'", "not_found",
+                          "NotFoundError", decision=None)
+            await refused("invalid_path", "read_file", {"path": ".obsidian/Plan.md"},
+                          "Use a relative vault path with visible file and folder names", "refused", "ValueError")
+            await refused("not_found", "read_file", {"path": "Codes/Missing.md"},
+                          "Nothing exists at this path. Check the name with list_files or search.", "not_found",
+                          "FileNotFoundError")
+            linked = "A folder in this path is a file or a symbolic link."
+            await refused("not_found", "read_file", {"path": "Codes/Plan.md/Inner.md"}, linked, "not_found",
+                          "NotADirectoryError")
+            await refused("not_found", "read_file", {"path": "Codes/FolderLink/inner.md"}, linked, "not_found",
+                          "NotADirectoryError")
+            await refused("not_found", "list_files", {"folder": "Codes/FolderLink"}, linked, "not_found",
+                          "NotADirectoryError")
+            await refused("not_found", "create_file", {"path": "Codes/FolderLink/z.md", "content": "x"}, linked,
+                          "not_found", "NotADirectoryError")
+            await refused("not_found", "restore_file", {"restore_id": "0" * 32}, "No deleted file has this restore ID.",
+                          "not_found", "FileNotFoundError")
+            await refused("not_a_file", "read_file", {"path": "Codes/Folder"}, "This path is a folder, not a file.",
+                          "refused", "IsADirectoryError")
+            await refused("not_a_file", "read_file", {"path": "Codes/Link.md"}, "This path is a symbolic link, which "
+                          "the gateway does not follow.", "refused", "OSError")
+            await refused("not_a_file", "read_file", {"path": "Codes/Pipe.md"}, "This path is not a regular file.",
+                          "refused", "ValueError")
+            await refused("already_exists", "create_file", {**plan, "content": "x"},
+                          "A file or folder already exists at the target path.", "conflict", "FileExistsError")
+            await refused("rejected_folder", "create_file", {"path": "Codes/Inbox/Note.md", "content": "x"},
+                          "Use a descriptive project or topic folder instead of a generic Inbox folder.", "refused",
+                          "ValueError")
+            await refused("name_collision", "create_file", {"path": "Codes/plan.md", "content": "x"},
+                          "Codes/Plan.md already exists with a name that differs only by letter case or Unicode form, "
+                          "and synced copies cannot keep both apart. Use that exact name or choose a different one.",
+                          "refused", "ValueError")
+            await refused("case_only_rename", "move_file", {**plan, "destination": "Codes/PLAN.md",
+                                                            "revision": revision},
+                          "A rename that changes only letter case or Unicode form does not sync reliably. Move the "
+                          "file to a different name or folder, wait until sync_status on the old path reports "
+                          "remote_deleted, then move it to the final name.", "refused", "ValueError")
+            await refused("unsyncable_name", "create_file", {"path": "Codes/Trail.", "content": "x"},
+                          "Windows devices drop a trailing dot or space from file and folder names, so this name "
+                          "would sync onto a different file there. Choose a name without one.", "refused", "ValueError")
+            unreadable = "The file is not UTF-8 text. Call read_file with encoding base64 to read its bytes."
+            await refused("not_utf8", "list_sections", {"path": "Codes/Binary.md"}, unreadable, "refused", "ValueError")
+            await refused("not_utf8", "read_file", {"path": "Codes/Binary.md"}, unreadable, "refused", "ValueError")
+            await refused("invalid_base64", "create_file", {"path": "Codes/New.bin", "content": "not base64!",
+                                                            "encoding": "base64"},
+                          "The content is not valid base64.", "refused", "binascii.Error")
+            with patch.object(files, "LIMIT", 8):
+                await refused("too_large", "create_file", {"path": "Codes/Big.md", "content": "x" * 9},
+                              "File exceeds 4 MiB", "refused", "ValueError")
+                await refused("too_large", "read_file", plan, "File exceeds 4 MiB", "refused", "ValueError")
+            await refused("section_boundary", "replace_section", {**plan, "section_id": 1, "revision": revision,
+                                                                  "content": "# Plan\n```\n"},
+                          "This replacement would change headings outside the selected section, even with blank lines "
+                          "around it. Close any code fence, HTML block or front matter it opens, and end any list "
+                          "before an indented heading that follows it.", "refused", "ValueError")
+            await refused("stale_revision", "edit_file", {**edit, "revision": "v2-old"},
+                          "The file changed. Read the latest revision first.", "stale_revision", "FileChanged")
+            entry = {"folder": "Codes/Log", "entry_id": str(uuid.uuid4()), "content": "# Entry\n"}
+            assert not (await send("create_log_entry", entry))["isError"]
+            await refused("entry_id_in_use", "create_log_entry", {**entry, "content": "# Other\n"},
+                          "This log entry ID is already in use with different content.", "refused", "ValueError")
+            trash_receipt(vault, "a" * 32, "Codes/Unconfirmed.md", "", ".base")
+            await refused("delete_unconfirmed", "restore_file", {"restore_id": "a" * 32},
+                          "Deletion has not been confirmed. Retry the original delete first.", "refused", "ValueError")
+            trash_receipt(vault, "b" * 32, "Codes/Unavailable.md", ".base", ".confirmed")
+            await refused("restore_unavailable", "restore_file", {"restore_id": "b" * 32},
+                          "Archived bytes are unavailable. Check vault history or a backup.", "refused", "ValueError")
+            with patch.object(files, "BYTES_PER_GB", 1), patch.dict(os.environ, MCP_EDIT_ARCHIVE_MAX_GB="1"):
+                files.edit_archive_ledger.update(scope=None)
+                await refused("archive_full", "edit_file", edit, "Edit recovery storage is full. Archiving this edit "
+                              "would take the archives that MCP_EDIT_RETENTION_DAYS=30 keeps past "
+                              "MCP_EDIT_ARCHIVE_MAX_GB=1.", "refused", "ValueError", prefix=True)
+            files.edit_archive_ledger.update(scope=None)
+
+            FakeObserver.replies = {"/status": (200, json.dumps({"state": "conflict"}))}
+            await refused("sync_conflict", "edit_file", edit, "Unresolved LiveSync conflict. Resolve the competing "
+                          "versions before changing this path.", "conflict", "ValueError")
+            FakeObserver.replies = {"/merge": (409, "The branches changed. Read the current versions again."),
+                                    "/versions": (413, "Too many branches for one recovery.")}
+            await refused("sync_changed", "merge_conflict", {**plan, "revisions": ["2-left", "2-right"],
+                                                             "content": "merged\n"},
+                          "The branches changed. Read the current versions again.", "conflict", "ObserverRefused")
+            await refused("too_large", "read_conflict_versions", plan, "Too many branches for one recovery.",
+                          "refused", "ObserverRefused")
+            FakeObserver.replies = {"/versions": (422, "Choose a visible Markdown note")}
+            await refused("sync_refused", "read_conflict_versions", plan, "Choose a visible Markdown note",
+                          "refused", "ObserverRefused")
+            transient = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
+            FakeObserver.replies = {"/status": (503, ""), "/conflicts": (503, "")}
+            await refused("sync_unavailable", "list_conflicts", {}, transient, "unavailable", "ObserverUnavailable")
+            await refused("sync_unavailable", "edit_file", edit, transient, "unavailable", "ObserverUnavailable")
+            FakeObserver.replies = {"/status": (503, json.dumps({"reason": "couchdb_auth"}))}
+            await refused("sync_needs_owner", "edit_file", edit, "LiveSync conflict status unavailable: the sync "
+                          "setup needs the owner's attention (couchdb_auth). Retrying will not help until the owner "
+                          "fixes it.", "unavailable", "ObserverUnavailable")
+            FakeObserver.replies = {"/status": (200, json.dumps({"state": "no_known_conflict", "remote_document": True,
+                                                                 "remote_deleted": False}))}
+            await refused("sync_pending", "create_file", {"path": "Codes/Fresh.md", "content": "x"},
+                          "The sync server still has a live file at this name or a letter-case variant of it, usually "
+                          "a rename or deletion that has not finished syncing. Retry shortly.", "refused", "ValueError")
+            FakeObserver.replies = {}
+
+            locked = codes / "Locked.md"
+            locked.write_text("locked\n")
+            locked.chmod(0)
+            await failed(send, logs, audit, "read_file", {"path": "Codes/Locked.md"},
+                         "[Errno 13] Permission denied: 'Locked.md'", "PermissionError")
+            opened = os.open
+
+            def broken(name, *args, **kwargs):
+                if name == "Folder":
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return opened(name, *args, **kwargs)
+
+            with patch.object(files.os, "open", side_effect=broken):
+                await failed(send, logs, audit, "read_file", {"path": "Codes/Folder/inner.md"},
+                             "[Errno 5] Input/output error", "OSError")
+            with patch.object(server.files, "utf8_text", side_effect=ValueError(f"fixture value {SENTINEL}")):
+                await failed(send, logs, audit, "read_file", plan, f"fixture value {SENTINEL}", "ValueError")
+
+            log_start, audit_start = len(logs.records), len(audit.records)
+            with patch.object(server.files, "snapshot", side_effect=RuntimeError(f"fixture failure {SENTINEL}")):
+                result = await send("read_file", plan)
+            assert result["isError"] and result["content"] == [{"type": "text", "text": (
+                f"[internal_error] Error calling tool 'read_file': fixture failure {SENTINEL}")}], result
+            failure, = [record for record in logs.records[log_start:] if record.levelno >= logging.ERROR]
+            assert (failure.name, failure.getMessage()) == ("fastmcp.server.server", "Error calling tool 'read_file'")
+            assert failure.exc_info and SENTINEL in logging.Formatter().formatException(failure.exc_info)
+            line, = [record.getMessage() for record in audit.records[audit_start:]]
+            record = audit_record(line)
+            assert (record["outcome"], record["error"], record["code"]) == ("error", "RuntimeError", "internal_error")
+            assert SENTINEL not in line
+            produced.add("internal_error")
+            assert (await send("read_file", plan))["structuredContent"]["revision"] == revision
     assert produced == set(refusals.CODES), sorted(produced ^ set(refusals.CODES))
     assert len(refusals.CODES) == len(set(refusals.CODES))
+
+
+async def check_internal_faults(vault):
+    elsewhere = vault.parent / "elsewhere"
+    elsewhere.mkdir()
+    loose = vault.parent / "loose.txt"
+    loose.write_text("loose\n")
+    (vault / "Notes").mkdir()
+    (vault / "Notes/Plan.md").write_text("# Plan\n")
+    trash = vault / ".brain-mcp-trash"
+    plan = {"path": "Notes/Plan.md"}
+    with watching() as (logs, audit):
+        async with serving({"token": signed_token(policy.OWNER)}) as send:
+            async def fault(tool, arguments, detail, error):
+                await failed(send, logs, audit, tool, arguments, detail, error)
+
+            revision = (await send("read_file", plan))["structuredContent"]["revision"]
+            remove = {**plan, "revision": revision}
+            os.symlink(elsewhere, trash)
+            not_directory = "[Errno 20] Not a directory: '.brain-mcp-trash'"
+            await fault("delete_file", remove, not_directory, "NotADirectoryError")
+            await fault("restore_file", {"restore_id": "0" * 32}, not_directory, "NotADirectoryError")
+            trash.unlink()
+            os.symlink(loose, trash)
+            await fault("delete_file", remove, raised(trash.mkdir, mode=0o700, exist_ok=True), "FileExistsError")
+            trash.unlink()
+            trash.mkdir(mode=0o700)
+            key = trash / ".receipt-key"
+            for target in ("/etc/passwd", elsewhere):
+                os.symlink(target, key)
+                await fault("delete_file", remove, "[Errno 40] Too many levels of symbolic links: '.receipt-key'",
+                            "OSError")
+                key.unlink()
+            for hidden, tool, arguments in (
+                    (".brain-mcp-edits", "edit_file", {**remove, "content": "changed\n"}),
+                    (".brain-mcp-log", "create_log_entry", {"folder": "Notes/Log", "entry_id": str(uuid.uuid4()),
+                                                            "content": "# Entry\n"})):
+                os.symlink(elsewhere, vault / hidden)
+                await fault(tool, arguments, f"[Errno 20] Not a directory: '{hidden}'", "NotADirectoryError")
+                (vault / hidden).unlink()
+            receipt = trash / ("c" * 32 + ".json")
+            receipt.mkdir()
+            await fault("restore_file", {"restore_id": "c" * 32}, re.compile(r"\[Errno 21\] Is a directory: \d+"),
+                        "IsADirectoryError")
+            receipt.rmdir()
+            secret = bytes(range(32))
+            key.write_bytes(secret)
+            legacy = hmac.digest(secret, b"Notes/Plan.md\x00" + revision.encode(), "sha256").hex()[:32]
+            (trash / (legacy + ".json")).write_text(json.dumps("Notes/Plan.md"))
+            await fault("delete_file", remove, f"[Errno 2] No such file or directory: '{legacy}'", "FileNotFoundError")
+            missing = vault.parent / "missing"
+            absent = raised(os.open, missing, files.DIRECTORY)
+            with patch.object(vaults, "root", return_value=missing):
+                await fault("read_file", plan, absent, "FileNotFoundError")
+                await fault("list_files", {"folder": "Notes"}, absent, "FileNotFoundError")
+            assert (await send("read_file", plan))["structuredContent"]["revision"] == revision
+            assert (vault / "Notes/Plan.md").read_text() == "# Plan\n"
 
 
 def main():
@@ -866,8 +991,20 @@ def main():
             for operation in policy.OPERATIONS:
                 set_rule(operation, "allow")
             asyncio.run(check_error_codes(vault))
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        vault = root / "vault"
+        vault.mkdir()
+        with (
+            patch.object(policy, "DATABASE_PATH", root / "policy.sqlite"),
+            patch.object(vaults, "root", return_value=vault),
+            patch.object(server.conflicts, "ObserverConnection", FakeObserver),
+        ):
+            for operation in policy.OPERATIONS:
+                set_rule(operation, "allow")
+            asyncio.run(check_internal_faults(vault))
     print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
-          "errors, the OIDC cull fallback, the tool call audit log and coded tool errors passed.")
+          "errors, the OIDC cull fallback, the tool call audit log, coded tool errors and internal faults passed.")
 
 
 if __name__ == "__main__":

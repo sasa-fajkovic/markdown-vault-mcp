@@ -206,12 +206,12 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `denied` | A `deny` rule covers the operation |
 | `no_rule` | No rule is configured for the operation. The owner has to add one |
 | `approval_required` | An `ask` rule holds the call. The sentence names the request ID. Retry the identical call after approval |
-| `approval_declined` | The owner declined this exact call in the last ten minutes |
+| `approval_declined` | The owner declined this exact call. A decline lasts ten minutes from the owner's decision |
 | `invalid_argument` | An argument is missing, has the wrong type or is out of range |
 | `unknown_tool` | No tool has this name |
 | `invalid_path` | The path is not a relative vault path with visible file and folder names |
-| `not_found` | Nothing exists at the path, or no deleted file has the restore ID |
-| `not_a_file` | The path is a folder or a symbolic link |
+| `not_found` | Nothing exists at the path, a folder in the path is a file or a symbolic link, or no deleted file has the restore ID |
+| `not_a_file` | The path is a folder, a symbolic link or another file that is not a regular file, such as a FIFO or a device |
 | `already_exists` | A file or folder already exists at the target path |
 | `rejected_folder` | The path uses a folder name from `MCP_REJECTED_FOLDER_NAMES` |
 | `name_collision` | The name differs from an existing one only by letter case or Unicode form |

@@ -122,6 +122,8 @@ def create(folder, event, content, guard, claim):
                 remember(fd, key, path, digest)
         else:
             path = record["path"]
+            if not isinstance(path, str) or not files.addressable(path):
+                raise ValueError("Expected a vault path in the log entry record")
             if record["sha256"] is None:
                 raise refuse("entry_id_in_use", "This historical log ID has no verifiable original content. Inspect vault "
                              "history before retrying.")
@@ -149,7 +151,7 @@ def create(folder, event, content, guard, claim):
         try:
             with files.parent(path) as (parent, name):
                 try:
-                    current, revision = files.snapshot(parent, name)
+                    current, revision = files.snapshot(parent, name, agent=True)
                 except ValueError:
                     current = None
                 if current == data:

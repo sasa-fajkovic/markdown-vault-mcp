@@ -41,12 +41,28 @@ All notable changes to this project are documented in this file. The format is b
 - The deployment guide lists the hidden gateway records in the vault and states that their names and formats change only with a migration.
 - The auth database carries a schema version, and a database from a newer gateway is refused.
 - The tool descriptions and the README describe underlined headings, unchanged edits, unreadable folder instructions, the distinct-name rule and the sign-in limits.
-- Refused calls no longer make FastMCP log an ERROR line with a traceback, which included file names and approval request IDs. Only unexpected failures are logged that way, and they reach the agent as `[internal_error]` with the same text as before.
-- Errors that used to pass on Python's own wording now explain themselves: a missing path, a path through a file, an existing target, a folder or symbolic link read as a file, invalid base64, an unknown restore ID and a malformed log entry ID. A read of a file over 4 MiB says `File exceeds 4 MiB`, as a write does, and a path that is not a regular file says so.
+- Refused calls no longer make FastMCP log an ERROR line with a traceback, which included file names and approval request IDs. Only unexpected failures are logged that way, including faults in the gateway's own hidden folders and records, and they reach the agent as `[internal_error]` followed by the same text as before. The one exception is a gateway record that changes while it is read, which now says so instead of asking for the latest revision.
+- Errors that used to pass on Python's own wording now explain themselves: a missing path, a path through a file or a symbolic link to a folder, an existing target, a folder or symbolic link read as a file, invalid base64, an unknown restore ID and a malformed log entry ID. A read of a file over 4 MiB says `File exceeds 4 MiB`, as a write does, and a path that is not a regular file says so.
 - A call with no rule for its operation says that no rule is configured and asks the agent to have the owner add one. It stays distinct from a `deny` rule and from a pending or declined approval.
 - A write blocked because the sync setup needs the owner, such as rejected CouchDB credentials, says so instead of asking the agent to retry.
-- The audit log derives `outcome` from the code. Observer or CouchDB outages are `unavailable` instead of `error`, branches that changed during a merge are `conflict`, a folder or symbolic link read as a file is `refused` instead of `error`, out-of-range arguments are `invalid_argument` instead of `refused`, and failed internal consistency checks on archives are `error` instead of `refused`.
-- Upgrade note: tool error text now starts with `[code] ` instead of `Error calling tool 'name': `, and some sentences changed. Update any script or client that matches the old prefix or sentences, and match on the code instead. Alerts that count FastMCP ERROR lines now see only unexpected failures. Use the audit log's `outcome` and `code` for refused calls.
+- The audit log derives `outcome` from the code. These calls change `outcome`:
+
+  | Call | Before | Now |
+  | --- | --- | --- |
+  | An argument the tool itself checks is out of range or malformed, such as an offset, limit, line, column, section ID, search term, bookmark, restore ID, log entry ID or a section tool's non-Markdown path | `refused` | `invalid_argument` |
+  | A folder or symbolic link in the agent's path read as a file | `error` | `refused` |
+  | `The restore path changed` | `refused` | `stale_revision` |
+  | `The remote path changed after deletion` on restore | `refused` | `conflict` |
+  | Any call the observer answers with 409, such as `list_conflicts`, `read_conflict_versions`, `merge_conflict` or `delete_file` | `error` | `conflict` |
+  | Any call the observer answers with 413 or 422 | `error` | `refused` |
+  | The observer or CouchDB cannot answer, including the check before a write | `error` | `unavailable` |
+  | A missing vault root, archived bytes missing for an older delete receipt, or a file or symbolic link in place of a hidden gateway folder, except as in the next row | `not_found` | `error` |
+  | A file or a symbolic link to a file in place of the trash folder | `conflict` | `error` |
+  | A gateway record that changes while it is read | `stale_revision` | `error` |
+  | A failed internal check or any other uncoded `ValueError`, such as corrupt, oversized or irregular trash, log entry and edit archive records, or mismatched receipts | `refused` | `error` |
+
+  The `error` field changes from `RuntimeError` to `ObserverUnavailable` for the check before a write and to `ObserverRefused` for observer 409, 413 and 422 replies, from `UnicodeDecodeError` to `ValueError` for section tools on a file that is not UTF-8, and from `FileChanged` to `ValueError` for a gateway record that changes while it is read.
+- Upgrade note: every tool error text now starts with `[code] `. Refusals that began with `Error calling tool 'name': ` drop that prefix, unexpected failures keep it after `[internal_error] `, and invalid arguments and unknown tools, which had no prefix, gain only the code. Some sentences changed. Update any script or client that matches the old prefix or sentences, and match on the code instead. Alerts that count FastMCP ERROR lines now see only unexpected failures. Use the audit log's `outcome` and `code` for refused calls.
 
 ### Fixed
 

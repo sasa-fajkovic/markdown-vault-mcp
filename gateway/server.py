@@ -1,6 +1,4 @@
 import base64
-import binascii
-import errno
 import json
 import logging
 import os
@@ -179,32 +177,6 @@ class CodedToolError(ToolError):
         self.code = code
 
 
-STANDARD_REFUSALS = (
-    (FileNotFoundError, "not_found", "Nothing exists at this path. Check the name with list_files or search."),
-    (NotADirectoryError, "not_found", "Part of this path that should be a folder is a file."),
-    (FileExistsError, "already_exists", "A file or folder already exists at the target path."),
-    (IsADirectoryError, "not_a_file", "This path is a folder, not a file."),
-    (binascii.Error, "invalid_base64", "The content is not valid base64."),
-)
-SYMBOLIC_LINK = "This path or a folder in it is a symbolic link, which the gateway does not follow."
-
-
-def refusal(error):
-    code = getattr(error, "refusal_code", None)
-    if code:
-        return code, str(error)
-    if isinstance(error, ValidationError):
-        return "invalid_argument", str(error)
-    if isinstance(error, NotFoundError):
-        return "unknown_tool", str(error)
-    for kind, code, sentence in STANDARD_REFUSALS:
-        if isinstance(error, kind):
-            return code, sentence
-    if isinstance(error, OSError) and error.errno == errno.ELOOP:
-        return "not_a_file", SYMBOLIC_LINK
-    return None
-
-
 def tool(**options):
     def register(function):
         @wraps(function)
@@ -212,10 +184,10 @@ def tool(**options):
             try:
                 return function(*args, **kwargs)
             except Exception as error:
-                found = refusal(error)
-                if found is None:
+                code = getattr(error, "refusal_code", None)
+                if code is None:
                     raise
-                raise CodedToolError(*found) from error
+                raise CodedToolError(code, str(error)) from error
         mcp.tool(**options)(coded)
         return function
     return register
@@ -227,8 +199,10 @@ class ToolErrorCodes(McpMiddleware):
             return await call_next(context)
         except CodedToolError:
             raise
-        except (ValidationError, NotFoundError) as error:
-            raise CodedToolError(*refusal(error)) from error
+        except ValidationError as error:
+            raise CodedToolError("invalid_argument", str(error)) from error
+        except NotFoundError as error:
+            raise CodedToolError("unknown_tool", str(error)) from error
         except ToolError as error:
             raise CodedToolError("internal_error", str(error)) from error.__cause__ or error
 
@@ -326,12 +300,7 @@ OUTCOMES = {
 
 
 def error_code(error):
-    if isinstance(error, CodedToolError):
-        return error.code
-    if isinstance(error, ToolError) and error.__cause__ is not None:
-        error = error.__cause__
-    found = refusal(error)
-    return found[0] if found else "internal_error"
+    return error.code if isinstance(error, CodedToolError) else "internal_error"
 
 
 def audit_outcome(error, code):
@@ -507,7 +476,7 @@ def read_file(path: str, encoding: Encoding = "text") -> dict:
     status = conflicts.status(path)
     try:
         with files.parent(path) as (fd, name):
-            data, revision = files.snapshot(fd, name)
+            data, revision = files.snapshot(fd, name, agent=True)
     except FileNotFoundError:
         if status["state"] == "conflict":
             return {"path": path, "content": None, "revision": None, "sync_status": status}
@@ -526,7 +495,7 @@ def read_lines(path: str, start_line: int = 1, limit: int = 50, start_column: in
     if start_line < 1 or start_column < 1 or not 1 <= limit <= 200:
         raise refuse("invalid_argument", "Use positive line and column numbers and a limit of 1 to 200 lines.")
     with files.parent(path) as (fd, name):
-        data, current = files.snapshot(fd, name)
+        data, current = files.snapshot(fd, name, agent=True)
     if revision is not None and revision != current:
         raise refuse("stale_revision", "The file changed. Start a new read to use the current revision.")
     content, cursor = sections.line_page(files.utf8_text(data), start_line, start_column, limit)
