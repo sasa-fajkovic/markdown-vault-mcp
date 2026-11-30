@@ -53,9 +53,9 @@ echo "Writing two conflicting versions of the note." >&2
 docker compose run --rm --no-deps -T --name "$writers" -v /tmp -v "$PWD/tests/conflict_writers.cjs:/conflict.cjs:ro" \
     --entrypoint node observer /conflict.cjs "$note" > /dev/null
 echo "Listing the conflicts." >&2
-gateway page "$baseline" "$note"
+gateway page "$seed" "$baseline" "$note"
 before=$(scans)
-gateway shared
+gateway shared "$seed"
 for _ in {1..20}; do
     (( $(scans) > before )) && break
     sleep 0.5

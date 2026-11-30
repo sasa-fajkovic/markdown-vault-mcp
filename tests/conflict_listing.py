@@ -8,7 +8,6 @@ import signal
 import sys
 import threading
 import time
-import uuid
 from unittest.mock import patch
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -159,14 +158,18 @@ def stop_runs(seed):
         try:
             with open(f"/proc/{entry}/cmdline", "rb") as handle:
                 args = handle.read().split(b"\0")
-            if args[1:3] + args[4:5] == [b"-u", b"-", seed.encode()] and args[3] in (b"fill", b"clean") and started(entry) < me:
+            if (args[1:3] + args[4:5] == [b"-u", b"-", seed.encode()] and args[3] in (b"fill", b"page", b"shared", b"clean")
+                    and started(entry) < me):
                 runs.append(int(entry))
         except (OSError, IndexError):
             continue
-    for pid in runs:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
-    check(not gone(runs, 10), "An earlier run with this seed did not stop within 10 seconds")
+    left = runs
+    for stop in (signal.SIGTERM, signal.SIGKILL):
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, stop)
+        left = gone(left, 10)
+    check(not left, "An earlier run with this seed did not stop within 20 seconds")
     if runs:
         print(f"Stopped {len(runs)} earlier run(s) with seed {seed}.")
         time.sleep(3)
@@ -232,43 +235,56 @@ def remove_note(note):
 
 
 def clean(seed, note):
-    stop_runs(seed)
     try:
         purge(seed)
-    finally:
+    except Exception:
         if note:
             remove_note(note)
+        raise
+    if note:
+        remove_note(note)
+
+
+def forget(client):
+    with policy.database() as db:
+        for table in ("rules", "clients", "requests"):
+            db.execute(f"DELETE FROM {table} WHERE person=? AND client=?", (policy.OWNER, client))
+
+
+def terminated(number, frame):
+    raise SystemExit("Stopped by SIGTERM")
 
 
 def main():
+    signal.signal(signal.SIGTERM, terminated)
     phase, *args = sys.argv[1:] or [""]
     seed = "[0-9a-f]{32}"
     note = r"Examples/Conflict-[0-9a-f]{32}/Note\.md"
-    if not (phase == "fill" and len(args) == 1 and re.fullmatch(seed, args[0])
-            or phase == "page" and len(args) == 2 and args[0].isdigit() and re.fullmatch(note, args[1])
-            or phase == "shared" and not args
-            or phase == "clean" and len(args) in (1, 2) and re.fullmatch(seed, args[0])
-            and (len(args) == 1 or re.fullmatch(note, args[1]))):
+    if not (args and re.fullmatch(seed, args[0])
+            and (phase in ("fill", "shared") and len(args) == 1
+                 or phase == "page" and len(args) == 3 and args[1].isdigit() and re.fullmatch(note, args[2])
+                 or phase == "clean" and (len(args) == 1 or len(args) == 2 and re.fullmatch(note, args[1])))):
         raise SystemExit("Run tests/conflict_listing.sh, or tests/conflict_listing.sh clean SEED NOTE "
                          "with the values an interrupted run printed")
-    client = "listing-" + uuid.uuid4().hex
+    client = "listing-" + args[0]
+    if phase == "clean":
+        stop_runs(args[0])
     with patch.object(server, "identity", return_value=(policy.OWNER, client)):
         try:
+            forget(client)
             with policy.database() as db:
                 db.executemany("INSERT INTO rules VALUES (?,?,?,?)",
                                [(policy.OWNER, client, op, "allow") for op in policy.OPERATIONS])
             if phase == "fill":
                 fill(args[0])
             elif phase == "page":
-                page_through(int(args[0]), args[1])
+                page_through(int(args[1]), args[2])
             elif phase == "shared":
                 shared()
             else:
                 clean(args[0], args[1] if len(args) > 1 else "")
         finally:
-            with policy.database() as db:
-                for table in ("rules", "clients", "requests"):
-                    db.execute(f"DELETE FROM {table} WHERE person=? AND client=?", (policy.OWNER, client))
+            forget(client)
 
 
 if __name__ == "__main__":
