@@ -553,6 +553,8 @@ def list_conflicts(cursor: str | None = None) -> ConflictPage:
     permission("list", locals())
     if cursor and len(cursor) > 4096:
         raise paging.invalid()
+    if cursor and isinstance(paging.position(cursor), dict):
+        raise refuse("invalid_argument", paging.FOREIGN)
     result = conflicts.request("/conflicts", bookmark=cursor or "")
     return {"items": result["conflicts"], "unclassified": result["unclassified"], "next": result["next"]}
 

@@ -274,6 +274,38 @@ def check_binary_reads():
     assert rejected(ValueError, unreadable, server.replace_section, note, 1, revision, "# Title\n") == unreadable
 
 
+def check_observer_errors():
+    class Connection:
+        reason = None
+
+        def __init__(self, host, timeout):
+            self.status = 503
+
+        def request(self, *args):
+            pass
+
+        def getresponse(self):
+            if Connection.reason == "observer_timeout":
+                raise TimeoutError("fixture observer timeout")
+            return self
+
+        def read(self, size=-1):
+            return json.dumps({"reason": Connection.reason}).encode()
+
+        def close(self):
+            pass
+
+    listing = "LiveSync conflict status unavailable: listing conflicts did not finish in time. Retry later."
+    reconnect = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
+    with patch.object(server.conflicts, "ObserverConnection", Connection):
+        for reason in ("couchdb_timeout", "deadline_exceeded", "observer_timeout"):
+            Connection.reason = reason
+            assert rejected(RuntimeError, listing, server.list_conflicts).endswith("check single paths with sync_status.")
+            assert rejected(RuntimeError, reconnect, server.conflicts.request, "/status", path="Plan.md") == reconnect
+        Connection.reason = "couchdb_unreachable"
+        assert rejected(RuntimeError, reconnect, server.list_conflicts) == reconnect
+
+
 class AuditRecords(logging.Handler):
     def __init__(self):
         super().__init__()
@@ -1041,10 +1073,31 @@ async def check_error_codes(vault):
             FakeObserver.replies = {"/versions": (422, "Choose a visible Markdown note")}
             await refused("sync_refused", "read_conflict_versions", plan, "Choose a visible Markdown note",
                           "refused", "ObserverRefused")
+            FakeObserver.replies = {"/conflicts": (422, "Invalid bookmark")}
+            await refused("invalid_argument", "list_conflicts", {"cursor": "YQ=="}, server.paging.INVALID,
+                          "invalid_argument", "ObserverRefused")
+            await refused("invalid_argument", "list_conflicts", {"cursor": "x" * 4097}, server.paging.INVALID,
+                          "invalid_argument", "ValueError")
             transient = "LiveSync conflict status unavailable. Retry after the mirror and CouchDB reconnect."
             FakeObserver.replies = {"/status": (503, ""), "/conflicts": (503, "")}
             await refused("sync_unavailable", "list_conflicts", {}, transient, "unavailable", "ObserverUnavailable")
             await refused("sync_unavailable", "edit_file", edit, transient, "unavailable", "ObserverUnavailable")
+            foreign = (await send("list_files", {"limit": 1}))["structuredContent"]["next"]
+            assert foreign, foreign
+            await refused("invalid_argument", "list_conflicts", {"cursor": foreign}, server.paging.FOREIGN,
+                          "invalid_argument", "ValueError")
+            bookmark = base64.urlsafe_b64encode(b"f:" + b"0" * 64).decode().rstrip("=")
+            FakeObserver.replies = {"/conflicts": (200, json.dumps({"conflicts": [], "unclassified": 50,
+                                                                     "next": bookmark}))}
+            assert (await send("list_conflicts", {}))["structuredContent"]["next"] == bookmark
+            for tool, arguments in (("list_files", {}), ("search", {"query": "plan"})):
+                await refused("invalid_argument", tool, {**arguments, "cursor": bookmark}, server.paging.INVALID,
+                              "invalid_argument", "ValueError")
+            FakeObserver.replies = {"/conflicts": (503, json.dumps({"reason": "deadline_exceeded"}))}
+            await refused("sync_unavailable", "list_conflicts", {}, "LiveSync conflict status unavailable: listing "
+                          "conflicts did not finish in time. Retry later. If it keeps failing, the vault database may "
+                          "be too large to list, so check single paths with sync_status.", "unavailable",
+                          "ObserverUnavailable")
             FakeObserver.replies = {"/status": (503, json.dumps({"reason": "couchdb_auth"}))}
             await refused("sync_needs_owner", "edit_file", edit, "LiveSync conflict status unavailable: the sync "
                           "setup needs the owner's attention (couchdb_auth). Retrying will not help until the owner "
@@ -1404,6 +1457,8 @@ def check_read_pages(vault):
         assert joined(pages) == [{"path": "A.md", "branches": 2}, {"path": "C.md", "branches": 3}]
         assert all(page["unclassified"] == 1 for page in pages)
         assert refusal(server.list_conflicts, "x" * 4097) == ("invalid_argument", server.paging.INVALID)
+        for cursor in (server.list_files(limit=1)["next"], server.search("Pages", limit=1)["next"]):
+            assert cursor and refusal(server.list_conflicts, cursor) == ("invalid_argument", server.paging.FOREIGN)
 
 
 def check_read_cap(vault):
@@ -1546,6 +1601,9 @@ def approval_request(call, *args, **kwargs):
                         sentence).group(1)
 
 
+BOOKMARK = base64.urlsafe_b64encode(b"f:" + b"a" * 64).decode().rstrip("=")
+
+
 def check_paged_permissions(vault):
     (vault / "Perm/Sub").mkdir(parents=True)
     for name in ("a.md", "b.md", "c.md"):
@@ -1561,7 +1619,7 @@ def check_paged_permissions(vault):
                 for name in ("3-a", "3-b")]}
         assert endpoint == "/conflicts", endpoint
         return {"conflicts": [{"path": "Perm/a.md", "branches": 2}], "unclassified": 0,
-                "next": None if params["bookmark"] else "fixture-bookmark"}
+                "next": None if params["bookmark"] else BOOKMARK}
 
     calls = [
         ("list", server.list_files, (), {"folder": "Perm", "limit": 1}),
@@ -1589,7 +1647,7 @@ def check_paged_permissions(vault):
             shown = json.loads(pending_requests()[request]["arguments"])
             assert shown["cursor"] == server.paging.position(cursor), (call.__name__, shown)
             if call is server.list_conflicts:
-                assert shown["cursor"] == "fixture-bookmark", shown
+                assert shown["cursor"] == BOOKMARK, shown
             else:
                 assert isinstance(shown["cursor"], dict) and cursor not in json.dumps(shown), (call.__name__, shown)
             with patch.object(sys, "argv", ["policy.py", "approve", request]):
@@ -1797,6 +1855,7 @@ def main():
                                [(policy.OWNER, CLIENT, operation, "allow") for operation in policy.OPERATIONS])
             check_placement(vault)
             check_binary_reads()
+            check_observer_errors()
             check_listing_pages(vault)
             check_read_pages(vault)
             check_read_cap(vault)
@@ -1844,9 +1903,10 @@ def main():
                 set_rule(operation, "allow")
             asyncio.run(check_internal_faults(vault))
     print("Tool annotations, operator instructions, opt-in folder rules, auth mode and OIDC setting errors, binary read "
-          "errors, listing and read pages, the read limit and its setting, folder instructions on long reads and under "
-          "deep folders, policy checks on every page and odd cursors, deep and unreadable folders, running out of file "
-          "descriptors, the OIDC cull fallback, the tool call audit log, coded tool errors and internal faults passed.")
+          "errors, conflict listing timeout hints, listing and read pages, the read limit and its setting, folder "
+          "instructions on long reads and under deep folders, policy checks on every page and odd cursors, deep and "
+          "unreadable folders, running out of file descriptors, the OIDC cull fallback, the tool call audit log, coded "
+          "tool errors and internal faults passed.")
 
 
 if __name__ == "__main__":

@@ -800,6 +800,109 @@ def check_stale_revisions(root):
     assert (root / path).read_text() == "changed meanwhile\n" and archived(root) == recovered
 
 
+def check_delete_retries(root):
+    rule("delete", "allow")
+    remote = {}
+    calls = []
+
+    def observer(endpoint, *, payload=None, **params):
+        calls.append((endpoint, params.get("base")))
+        if endpoint == "/status":
+            return {"remote_deleted": remote["deleted"], "remote_revision": remote["revision"]}
+        if endpoint == "/delete-base":
+            matches = not remote["deleted"] and params["digest"] == remote["digest"]
+            if matches and params.get("base", remote["revision"]) in (remote["revision"], *remote["extends"]):
+                echo = {"base": params["base"]} if "base" in params and remote.get("echo", True) else {}
+                return {"ready": True, "revision": remote["revision"], **echo}
+            return {"ready": False}
+        if remote.pop("unreachable", False):
+            raise OSError("fixture connection lost")
+        calls[-1] = (endpoint, payload["revision"])
+        if remote["deleted"]:
+            if payload["revision"] == remote["parent"]:
+                return {"remote_revision": remote["revision"]}
+            raise RuntimeError("The remote deletion belongs to another revision.")
+        if payload["revision"] != remote["revision"]:
+            raise RuntimeError("The branches changed. Read the current versions again.")
+        generation = int(remote["revision"].split("-")[0]) + 1
+        remote.update(parent=remote["revision"], revision=f"{generation}-deleted", deleted=True)
+        (root / payload["path"]).unlink()
+        if remote.pop("lose_reply", False):
+            raise TimeoutError("fixture reply lost")
+        return {"remote_revision": remote["revision"]}
+
+    def interrupted(path, text):
+        version = server.create_file(path, text)["revision"]
+        remote.clear()
+        remote.update(revision="1-first", digest=hashlib.sha256(text.encode()).hexdigest(), deleted=False, extends=(),
+                      unreachable=True)
+        rejected(OSError, "fixture connection lost", server.delete_file, path, version)
+        base, = [item for item in (root / ".brain-mcp-trash").glob("*.base")
+                 if json.loads(item.with_suffix(".json").read_text()) == path]
+        assert base.read_text() == "1-first"
+        calls.clear()
+        return version, base
+
+    with patch.object(server.conflicts, "request", side_effect=observer):
+        path = "Retry/Resaved.md"
+        version, base = interrupted(path, "same bytes\n")
+        remote.update(revision="2-resaved", extends=("1-first",))
+        assert server.read_file(path)["revision"] == version
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert ("/delete-base", "1-first") in calls and calls[-1] == ("/delete", "2-resaved")
+        assert base.read_text() == "2-resaved"
+        calls.clear()
+        assert server.delete_file(path, version) == receipt and calls == []
+        assert server.restore_file(receipt["restore_id"])["status"] == "restored"
+        assert (root / path).read_text() == "same bytes\n"
+
+        path = "Retry/Edited.md"
+        version, base = interrupted(path, "seen bytes\n")
+        remote.update(revision="2-edited", digest=hashlib.sha256(b"edited elsewhere\n").hexdigest(), extends=("1-first",))
+        for _ in range(2):
+            rejected(RuntimeError, "The branches changed", server.delete_file, path, version)
+        assert calls[-1] == ("/delete", "1-first") and base.read_text() == "1-first"
+        assert (root / path).read_text() == "seen bytes\n" and not remote["deleted"]
+
+        path = "Retry/Unchecked.md"
+        version, base = interrupted(path, "unchecked base\n")
+        remote.update(revision="2-resaved", extends=("1-first",), echo=False)
+        rejected(RuntimeError, "The branches changed", server.delete_file, path, version)
+        assert calls[-1] == ("/delete", "1-first") and base.read_text() == "1-first" and not remote["deleted"]
+
+        path = "Retry/Lost.md"
+        version, base = interrupted(path, "lost reply\n")
+        remote.update(revision="2-resaved", extends=("1-first",), lose_reply=True)
+        rejected(OSError, "fixture reply lost", server.delete_file, path, version)
+        assert base.read_text() == "2-resaved" and remote["parent"] == "2-resaved"
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert [call for call in calls if call[0] == "/delete"] == [("/delete", "2-resaved")] * 2
+
+        path = "Retry/Crashed.md"
+        version = server.create_file(path, "crash before metadata\n")["revision"]
+        remote.clear()
+        remote.update(revision="1-first", digest=hashlib.sha256(b"crash before metadata\n").hexdigest(), deleted=False,
+                      extends=())
+        write = files.write_bytes
+
+        def crash(fd, name, *args, **kwargs):
+            if name.endswith(".json"):
+                raise OSError("fixture crash before metadata")
+            return write(fd, name, *args, **kwargs)
+
+        with patch.object(files, "write_bytes", side_effect=crash):
+            rejected(OSError, "fixture crash before metadata", server.delete_file, path, version)
+        base, = [item for item in (root / ".brain-mcp-trash").glob("*.base") if not item.with_suffix(".json").exists()]
+        assert base.read_text() == "1-first" and not remote["deleted"]
+        remote.update(revision="2-resaved", extends=("1-first",))
+        calls.clear()
+        receipt = server.delete_file(path, version)
+        assert receipt == {"restore_id": base.stem, "path": path, "sync_status": "confirmed", "remote_revision": "3-deleted"}
+        assert base.read_text() == "2-resaved" and calls == [("/delete-base", None), ("/delete", "2-resaved")]
+
+
 def check_instruction_race(root):
     note = "Topic/Note.md"
     server.create_file(note, "# Note\nBody.\n")
@@ -1141,14 +1244,14 @@ def main():
                           check_unchanged_edits, check_archive_format, check_directory_sync, check_write_support,
                           check_write_support_errors, check_write_support_collisions, check_startup_probe,
                           check_outlines, check_section_boundaries, check_tables, check_stale_revisions,
-                          check_instruction_race, check_unreadable_entries, check_edit_purge):
+                          check_delete_retries, check_instruction_race, check_unreadable_entries, check_edit_purge):
                 isolated = root / check.__name__
                 isolated.mkdir()
                 with patch.object(vaults, "root", return_value=isolated):
                     check(isolated)
     print("Instruction policy, approval window and migration, exact and compressed edit archives, unchanged edits, "
           "directory sync and its failures, the start-up write probe, section outlines and boundaries, tables, stale "
-          "revisions, instruction races, unreadable entries, new-name checks, edit archive retention, hourly scans, size "
+          "revisions, delete retries, instruction races, unreadable entries, new-name checks, edit archive retention, hourly scans, size "
           "cap and settings, and both archive purges passed.")
 
 

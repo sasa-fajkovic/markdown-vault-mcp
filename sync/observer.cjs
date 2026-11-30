@@ -84,7 +84,7 @@ async function openVault() {
     async function request(endpoint, options = {}) {
         const limit = deadline.getStore();
         const response = await fetch(root + "/" + endpoint, {
-            ...options, headers: { authorization, "content-type": "application/json" },
+            ...options, headers: { authorization, accept: "application/json", "content-type": "application/json" },
             redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(3500), ...(limit ? [limit] : [])]),
         }).catch(error => {
             throw limit?.aborted ? new Unavailable("deadline_exceeded", "The observer request deadline expired", error)
@@ -192,12 +192,37 @@ async function openVault() {
             throw new RecoveryError(409, "The branches changed. Read the current versions again.");
     }
 
-    async function deletionBase(path, digest) {
+    async function untouchedSince(id, current, base) {
+        const generation = Number(base.slice(0, base.indexOf("-")));
+        const hash = base.slice(base.indexOf("-") + 1);
+        const response = await request(encodeURIComponent(id) + "?open_revs=all&revs=true");
+        if (!response.ok) throw failed(response, "Cannot verify revision history");
+        const leaves = await response.json();
+        if (!Array.isArray(leaves)) throw new Unavailable("invalid_data", "Unexpected revision history");
+        const depth = doc => doc?._revisions?.start - generation;
+        const [branch, ...others] = leaves.map(leaf => leaf?.ok).filter(doc =>
+            Number.isSafeInteger(depth(doc)) && depth(doc) >= 0 && doc._revisions.ids?.[depth(doc)] === hash);
+        if (!branch || others.length || branch._rev !== current) return false;
+        if (depth(branch) === 1) return true;
+        const next = await request(encodeURIComponent(id) + "?rev=" +
+            encodeURIComponent((generation + 1) + "-" + branch._revisions.ids[depth(branch) - 1]));
+        if (next.status === 404) {
+            await next.body?.cancel();
+            return false;
+        }
+        if (!next.ok) throw failed(next, "Cannot verify revision history");
+        const child = await next.json();
+        return !child.deleted && !child._deleted;
+    }
+
+    async function deletionBase(path, digest, base) {
         if (!/^[a-f0-9]{64}$/.test(digest)) throw new RecoveryError(422, "Invalid file digest");
+        if (base !== null && !/^[1-9][0-9]*-[a-f0-9]{1,64}$/.test(base)) throw new RecoveryError(422, "Invalid base revision");
         const id = await documentId(path);
         const raw = await head(id);
         if (!raw || raw.deleted) return { ready: false };
         assertRevisions(revisions(raw), [raw._rev]);
+        if (base !== null && base !== raw._rev && !await untouchedSince(id, raw._rev, base)) return { ready: false };
         const codec = await codecs();
         const doc = await codec.decrypt(raw);
         if (doc.path !== path || !["plain", "newnote"].includes(doc.type))
@@ -215,7 +240,7 @@ async function openVault() {
         }
         const data = doc.type === "plain" ? Buffer.from(chunks.join(""), "utf8") : Buffer.from(api.decodeBinary(chunks));
         return data.length === doc.size && createHash("sha256").update(data).digest("hex") === digest
-            ? { ready: true, revision: raw._rev } : { ready: false };
+            ? { ready: true, revision: raw._rev, ...(base !== null && { base }) } : { ready: false };
     }
 
     async function applyDeletion(path, revision) {
@@ -350,19 +375,42 @@ async function openVault() {
         return { path, remote_revision: rev, sha256: createHash("sha256").update(content).digest("hex"), branches: 1 };
     }
 
+    let scanning = null;
+
+    async function branchedDocuments() {
+        const candidates = new Set();
+        for (let since = "0", more = true; more;) {
+            const response = await request("_changes?style=all_docs&limit=10000&seq_interval=10000&since=" +
+                encodeURIComponent(since));
+            if (response.status === 404) throw absent();
+            if (!response.ok) throw failed(response, "Cannot list conflicts");
+            const changes = await response.json();
+            for (const row of changes.results)
+                if (!row.deleted && row.changes.length > 1 && !row.id.startsWith("_design/")) candidates.add(row.id);
+            since = changes.last_seq;
+            more = changes.results.length === 10000;
+        }
+        return candidates;
+    }
+
     async function list(bookmark) {
-        const query = { selector: { _conflicts: { $exists: true } }, conflicts: true,
-            fields: ["_id", "_conflicts", "path"], limit: 50 };
-        if (bookmark) query.bookmark = bookmark;
-        const response = await request("_find", { method: "POST", body: JSON.stringify(query) });
-        if (response.status === 404) throw absent();
-        if (!response.ok) throw failed(response, "Cannot list conflicts");
-        const page = await response.json();
+        const after = bookmark ? Buffer.from(bookmark, "base64url").toString() : "";
+        if (bookmark && Buffer.from(after).toString("base64url") !== bookmark) throw new RecoveryError(422, "Invalid bookmark");
+        scanning ??= branchedDocuments().finally(() => { scanning = null; });
+        const keys = [...await scanning].filter(id => id > after).sort();
+        const found = [];
+        for (let start = 0; start < keys.length && found.length < 50; start += 50) {
+            const response = await request("_all_docs?include_docs=true&conflicts=true", {
+                method: "POST", body: JSON.stringify({ keys: keys.slice(start, start + 50) }) });
+            if (!response.ok) throw failed(response, "Cannot list conflicts");
+            for (const row of (await response.json()).rows) if (row.doc?._conflicts?.length) found.push(row.doc);
+        }
+        const page = found.slice(0, 50);
         const entries = [];
         let unclassified = 0;
-        if (page.docs.length) {
+        if (page.length) {
             const salt = await vaultSalt();
-            for (const doc of page.docs) {
+            for (const doc of page) {
                 if (!doc._conflicts?.length) throw new Unavailable("invalid_data", "Invalid conflict response");
                 if (!/^f:[a-f0-9]{64}$/.test(doc._id)) { unclassified++; continue; }
                 const { path } = await attempt("decrypt_failed", "Cannot decrypt a conflict path",
@@ -372,7 +420,8 @@ async function openVault() {
                 entries.push({ path, branches: 1 + doc._conflicts.length });
             }
         }
-        return { conflicts: entries, unclassified, next: page.docs.length === 50 ? page.bookmark : null };
+        return { conflicts: entries, unclassified,
+            next: page.length === 50 ? Buffer.from(page[49]._id).toString("base64url") : null };
     }
     return { health, status, list, readVersions, merge, deletionBase, applyDeletion };
 }
@@ -418,7 +467,8 @@ async function serve() {
         "GET /status": url => vault.status(url.searchParams.get("path")),
         "GET /conflicts": url => vault.list(url.searchParams.get("bookmark")),
         "GET /versions": url => vault.readVersions(url.searchParams.get("path")),
-        "GET /delete-base": url => vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest")),
+        "GET /delete-base": url => vault.deletionBase(url.searchParams.get("path"), url.searchParams.get("digest"),
+            url.searchParams.get("base")),
         "POST /merge": async (url, req) => {
             const { path, revisions, content } = await readJson(req, 6 * LIMIT + 32768);
             return vault.merge(path, revisions, content);
