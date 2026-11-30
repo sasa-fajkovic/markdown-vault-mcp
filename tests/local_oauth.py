@@ -741,7 +741,7 @@ async def exercise(directory):
 
         def start(path, expected):
             running = servers()
-            with patch.dict(os.environ, {"MCP_OWNER_SOCKET": str(path)} if path else {}):
+            with patch.object(private_owner, "OWNER_SOCKET", path or private_owner.OWNER_SOCKET):
                 try:
                     private_owner.start_owner_server(private, server.oauth_middleware())
                 except expected as error:
@@ -781,8 +781,7 @@ async def exercise(directory):
             assert stat.S_ISDIR(state.st_mode) and stat.S_IMODE(state.st_mode) == 0o700 and state.st_uid == os.getuid()
             listener = Mock(**{"bind.side_effect": OSError(errno.EROFS, "fixture read-only state")})
             sockets = Mock(AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM, socket=Mock(return_value=listener))
-            with patch.dict(os.environ), patch.object(private_owner, "socket", sockets):
-                os.environ.pop("MCP_OWNER_SOCKET", None)
+            with patch.object(private_owner, "socket", sockets):
                 assert start(None, OSError).errno == errno.EROFS
             listener.bind.assert_called_once_with("/state/owner.sock")
 
@@ -821,7 +820,7 @@ async def exercise(directory):
             path = home / "owner.sock"
             stale_socket(path)
             running = servers()
-            with patch.dict(os.environ, MCP_OWNER_SOCKET=str(path)):
+            with patch.object(private_owner, "OWNER_SOCKET", path):
                 private_owner.start_owner_server(private, server.oauth_middleware())
             replaced = os.lstat(path)
             assert servers() == running + 1 and stat.S_ISSOCK(replaced.st_mode)

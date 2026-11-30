@@ -1,0 +1,171 @@
+import os
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+import config
+
+NAMES = ("MCP_AUTH_MODE", "VAULT_OWNER", "MCP_PUBLIC_URL", "OIDC_PROVIDER", "OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET",
+         "OIDC_SUBJECT", "MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT", "MCP_EXTRA_INSTRUCTIONS",
+         "MCP_REJECTED_FOLDER_NAMES", "MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB", "OAUTH_CLIENT_IP_HEADER",
+         "OAUTH_MIN_FREE_BYTES", "OAUTH_MIN_FREE_INODES")
+LOCAL = {"MCP_PUBLIC_URL": "https://notes.example.test", "VAULT_OWNER": "owner"}
+OIDC = {"MCP_PUBLIC_URL": "https://notes.example.test", "MCP_AUTH_MODE": "oidc", "OIDC_ISSUER": "https://id.example.test",
+        "OIDC_ID": "fixture-id", "OIDC_SECRET": "fixture-secret", "OIDC_SUBJECT": "subject"}
+APPROVAL = {"MCP_OWNER_URL": "https://owner.example.test/notes-owner", "MCP_OWNER_TAILSCALE_LOGIN": "you@example.org",
+            "MCP_OWNER_SUBJECT": "owner"}
+INFERRED_LOCAL = "MCP_AUTH_MODE=local, inferred because MCP_AUTH_MODE and OIDC_ID are empty"
+INFERRED_OIDC = "MCP_AUTH_MODE=oidc, inferred because OIDC_ID is set and MCP_AUTH_MODE is empty"
+PUBLIC = "Set MCP_PUBLIC_URL to the gateway's public HTTPS origin, such as https://notes.example.org"
+ISSUER = ("Set OIDC_ISSUER to the identity provider's HTTPS issuer URL, such as https://id.example.org, "
+          "or leave it empty for MCP_AUTH_MODE=local")
+HEADER = ("Set OAUTH_CLIENT_IP_HEADER to the name of one HTTP header, in letters, digits and hyphens, "
+          "or leave it empty")
+OWNER_URL = ("Set MCP_OWNER_URL to a distinct private HTTPS origin with at most one path segment of letters, digits, "
+             "hyphens and underscores, such as https://your-server.your-tailnet.ts.net:8445/notes-owner")
+LOGIN = "Set MCP_OWNER_TAILSCALE_LOGIN to the owner's Tailscale login name, such as you@example.org"
+CASES = (
+    ({}, [f"Set VAULT_OWNER to the owner name, which cannot be blank, for {INFERRED_LOCAL}", PUBLIC]),
+    (LOCAL, []),
+    ({**LOCAL, "MCP_AUTH_MODE": "Local", "MCP_PUBLIC_URL": "http://notes.example.test", "OAUTH_CLIENT_IP_HEADER": "a b"},
+     ["Set MCP_AUTH_MODE to local, oidc or migration, not 'Local'", PUBLIC, HEADER]),
+    ({**LOCAL, "OIDC_SUBJECT": "other"},
+     ["Set VAULT_OWNER to the existing OIDC_SUBJECT to preserve grants and operation policy"]),
+    ({**LOCAL, "VAULT_OWNER": " ", "MCP_AUTH_MODE": "local"},
+     ["Set VAULT_OWNER to the owner name, which cannot be blank, for MCP_AUTH_MODE=local"]),
+    ({**LOCAL, "MCP_PUBLIC_URL": None}, [PUBLIC]),
+    ({**LOCAL, "OIDC_ISSUER": "http://id.example.test"}, [ISSUER]),
+    (OIDC, []),
+    ({**OIDC, "OIDC_SUBJECT": None},
+     ["Set OIDC_SUBJECT to the owner's verified sub from the identity provider for MCP_AUTH_MODE=oidc"]),
+    ({**OIDC, "MCP_AUTH_MODE": None, "OIDC_ISSUER": None}, [f"Set OIDC_ISSUER for {INFERRED_OIDC}"]),
+    ({**OIDC, "MCP_AUTH_MODE": "migration", "VAULT_OWNER": "subject", "OIDC_SECRET": ""},
+     ["Set OIDC_SECRET for MCP_AUTH_MODE=migration"]),
+    ({**OIDC, "OIDC_PROVIDER": ""}, ["Set OIDC_PROVIDER to discovery or nextcloud, not ''"]),
+    ({**OIDC, "OIDC_ISSUER": "http://id.example.test"}, [ISSUER]),
+    ({**OIDC, **APPROVAL}, ["Leave MCP_OWNER_URL, MCP_OWNER_TAILSCALE_LOGIN and MCP_OWNER_SUBJECT empty for "
+                            "MCP_AUTH_MODE=oidc, because private approval needs MCP_AUTH_MODE=local"]),
+    ({**LOCAL, **APPROVAL}, []),
+    ({**LOCAL, **APPROVAL, "MCP_OWNER_URL": "https://NOTES.example.test.:8445/notes-owner"},
+     ["Set MCP_OWNER_URL to a distinct private HTTPS origin on a hostname other than MCP_PUBLIC_URL's"]),
+    ({**LOCAL, "MCP_OWNER_SUBJECT": "owner"}, [f"{OWNER_URL}\n{LOGIN}"]),
+    ({**LOCAL, **APPROVAL, "MCP_OWNER_SUBJECT": "other"},
+     ["Set MCP_OWNER_SUBJECT to the gateway owner from VAULT_OWNER, 'owner'"]),
+    ({**LOCAL, "MCP_EXTRA_INSTRUCTIONS": "a\nb", "MCP_REJECTED_FOLDER_NAMES": "a/b", "MCP_EDIT_RETENTION_DAYS": "-1",
+      "MCP_EDIT_ARCHIVE_MAX_GB": "1.5", "OAUTH_MIN_FREE_BYTES": "", "OAUTH_MIN_FREE_INODES": "-1"},
+     ["Set MCP_EXTRA_INSTRUCTIONS to at most 2000 characters of plain text on one line",
+      "Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths",
+      "Set MCP_EDIT_RETENTION_DAYS to a whole number of days to keep edit archives, 0 to keep them forever, "
+      "or leave it empty for the default 30\n"
+      "Set MCP_EDIT_ARCHIVE_MAX_GB to a whole number of gigabytes for all edit archives, 0 for no cap, "
+      "or leave it empty for the default 10",
+      "Set OAUTH_MIN_FREE_BYTES to a whole number of bytes, 0 or more, such as the default 134217728\n"
+      "Set OAUTH_MIN_FREE_INODES to a whole number of inodes, 0 or more, such as the default 1024"]),
+)
+
+
+@contextmanager
+def environment(values):
+    with patch.dict(os.environ):
+        for name in NAMES:
+            os.environ.pop(name, None)
+        os.environ.update({name: value for name, value in values.items() if value is not None})
+        yield
+
+
+def raised(call, *args):
+    try:
+        call(*args)
+    except ValueError as error:
+        return str(error)
+    raise AssertionError(f"{call.__name__} accepted the configuration")
+
+
+def check_cases():
+    for values, expected in CASES:
+        with environment(values):
+            assert config.survey()[1] == expected, (values, config.survey()[1])
+            if expected:
+                assert raised(config.load) == "\n".join(expected), values
+            else:
+                config.load()
+
+
+def check_names():
+    seen = set()
+    read = config.read
+
+    def recorded(name, default=""):
+        seen.add(name)
+        return read(name, default)
+
+    with patch.object(config, "read", side_effect=recorded):
+        for values in (OIDC, {**LOCAL, **APPROVAL}):
+            with environment(values):
+                config.survey()
+    assert seen == set(NAMES), seen ^ set(NAMES)
+
+
+def check_values():
+    with environment(LOCAL):
+        assert config.load() == config.Settings("local", "owner", "https://notes.example.test", "", None, None, None)
+        assert config.oauth_free_space() == (128 * 1024 * 1024, 1024)
+        assert config.edit_archive_limits() == (30, 10)
+        assert (config.client_ip_header(), config.extra_instructions(), config.rejected_folders()) == ("", "", [])
+        assert config.private_owner("https://notes.example.test", ["owner"]) == ("", "", "")
+    with environment({**OIDC, "MCP_PUBLIC_URL": "https://notes.example.test/", "OIDC_ISSUER": "https://id.example.test/"}):
+        assert config.load() == config.Settings("oidc", "subject", "https://notes.example.test", "https://id.example.test",
+                                                "discovery", "fixture-id", "fixture-secret")
+    with environment({**LOCAL, **APPROVAL, "MCP_OWNER_URL": "https://owner.example.test/notes-owner/"}):
+        assert config.private_owner("https://notes.example.test", ["owner"]) == (
+            "https://owner.example.test/notes-owner", "you@example.org", "owner")
+    for value, expected in ((" 5 ", 5), ("+5", 5), ("1_000", 1000), ("0", 0), ("-0", 0), ("٣", 3)):
+        with environment({"OAUTH_MIN_FREE_BYTES": value}):
+            assert config.oauth_free_space() == (expected, 1024), value
+    for value in ("", "-1", "abc", "1.5", "1e3"):
+        with environment({"OAUTH_MIN_FREE_INODES": value}):
+            assert raised(config.oauth_free_space) == (
+                "Set OAUTH_MIN_FREE_INODES to a whole number of inodes, 0 or more, such as the default 1024"), value
+    with environment({"OAUTH_CLIENT_IP_HEADER": "  X-Real-IP  "}):
+        assert config.client_ip_header() == "X-Real-IP"
+    for value in ("X Real IP", "X-Real-IP:", "X_Real_IP"):
+        with environment({"OAUTH_CLIENT_IP_HEADER": value}):
+            assert raised(config.client_ip_header) == HEADER, value
+
+
+def check_identity():
+    with environment({**LOCAL, "MCP_PUBLIC_URL": "http://notes.example.test", "OAUTH_MIN_FREE_BYTES": "-1"}):
+        assert config.identity() == ("local", "owner")
+    with environment({"MCP_AUTH_MODE": "none", "MCP_PUBLIC_URL": "http://notes.example.test"}):
+        assert raised(config.identity) == f"Set MCP_AUTH_MODE to local, oidc or migration, not 'none'\n{PUBLIC}"
+    with environment({**OIDC, "OIDC_SUBJECT": " ", "OIDC_ID": None}):
+        assert raised(config.identity) == (
+            "Set OIDC_SUBJECT to the owner's verified sub from the identity provider for MCP_AUTH_MODE=oidc\n"
+            "Set OIDC_ID for MCP_AUTH_MODE=oidc")
+
+
+def check_startup():
+    expected = ["Set MCP_AUTH_MODE to local, oidc or migration, not 'none'", PUBLIC, HEADER,
+                "Set OAUTH_MIN_FREE_BYTES to a whole number of bytes, 0 or more, such as the default 134217728"]
+    with tempfile.TemporaryDirectory() as home:
+        auth = Path(home) / "auth"
+        values = {"MCP_AUTH_MODE": "none", "MCP_PUBLIC_URL": "http://notes.example.test",
+                  "OAUTH_CLIENT_IP_HEADER": "a b", "OAUTH_MIN_FREE_BYTES": "-1"}
+        variables = {"PATH": os.environ["PATH"], "HOME": home, "FASTMCP_HOME": str(auth), **values}
+        result = subprocess.run([sys.executable, "server.py"], cwd=Path(config.__file__).parent, env=variables,
+                                capture_output=True, text=True, timeout=120)
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        assert result.stderr.endswith("ValueError: " + "\n".join(expected) + "\n"), result.stderr
+        assert not auth.exists()
+
+
+check_cases()
+check_names()
+check_values()
+check_identity()
+check_startup()
+print("Passed settings problems in order with the mode first, every setting read, defaults, accepted values, "
+      "identity for the policy CLI and a refused start-up that lists every problem.")

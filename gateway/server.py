@@ -1,10 +1,8 @@
 import base64
 import json
 import logging
-import os
 import threading
 import time
-import unicodedata
 from contextlib import suppress
 from functools import wraps
 from uuid import UUID
@@ -18,6 +16,7 @@ from fastmcp.server.middleware import Middleware as McpMiddleware
 from mcp.types import ToolAnnotations
 from starlette.middleware import Middleware
 
+import config
 import conflicts
 import files
 import log_entries
@@ -35,21 +34,20 @@ CALLBACK_AGENTS = {
 }
 
 
-ISSUER = os.getenv("OIDC_ISSUER", "").rstrip("/")
-PUBLIC_URL = os.environ["MCP_PUBLIC_URL"].rstrip("/")
-if not PUBLIC_URL.startswith("https://") or (ISSUER and not ISSUER.startswith("https://")):
-    raise ValueError("Configure HTTPS origins for the issuer and the MCP gateway")
+SETTINGS = config.load()
+ISSUER = SETTINGS.issuer
+PUBLIC_URL = SETTINGS.public_url
 DISCOVERY = ISSUER + "/.well-known/openid-configuration"
 
 
 class VaultAuth(OIDCProxy):
     def get_oidc_configuration(self, config_url, strict, timeout_seconds):
-        if os.environ.get("OIDC_PROVIDER", "discovery") == "discovery":
+        if SETTINGS.oidc_provider == "discovery":
             config = super().get_oidc_configuration(config_url, strict, timeout_seconds)
             if str(config.issuer).rstrip("/") != ISSUER:
                 raise ValueError("Discovery returned a different issuer")
             return config
-        if os.environ["OIDC_PROVIDER"] != "nextcloud" or str(config_url) != DISCOVERY:
+        if str(config_url) != DISCOVERY:
             raise ValueError("Unexpected identity provider")
         oidc = ISSUER + "/apps/oidc/"
         return OIDCConfiguration(
@@ -90,17 +88,15 @@ def expired_state_cull(provider):
 
 
 def operator_instructions():
-    text = os.getenv("MCP_EXTRA_INSTRUCTIONS", "").strip()
-    if len(text) > 2000 or any(unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in text):
-        raise ValueError("Set MCP_EXTRA_INSTRUCTIONS to at most 2000 characters of plain text on one line")
+    text = config.extra_instructions()
     return " " + text if text else ""
 
 
 def external_auth():
     return VaultAuth(
         config_url=DISCOVERY,
-        client_id=os.environ["OIDC_ID"],
-        client_secret=os.environ["OIDC_SECRET"],
+        client_id=SETTINGS.oidc_id,
+        client_secret=SETTINGS.oidc_secret,
         base_url=PUBLIC_URL,
         redirect_path="/auth/callback",
         verify_id_token=True,
@@ -117,13 +113,7 @@ def external_auth():
     )
 
 
-mode = policy.AUTH_MODE
-missing_oidc = [key for key in ("OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET") if not os.getenv(key)]
-if mode != "local" and missing_oidc:
-    inferred = "" if os.getenv("MCP_AUTH_MODE") else ", inferred because OIDC_ID is set and MCP_AUTH_MODE is empty"
-    raise ValueError(f"Set {', '.join(missing_oidc)} for MCP_AUTH_MODE={mode}{inferred}")
-if mode != "local" and any(os.getenv(key) for key in ("MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT")):
-    raise ValueError("Private gateway approval requires local authorization")
+mode = SETTINGS.auth_mode
 external = external_auth() if mode in {"oidc", "migration"} else None
 auth = external if mode == "oidc" else LocalAuth(
     PUBLIC_URL, settings.home, [policy.OWNER], CALLBACK_AGENTS, "notes_client", legacy=external)
@@ -163,8 +153,7 @@ mcp = FastMCP(
 write_lock = threading.Lock()
 Encoding = Literal["text", "base64"]
 READS = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
-REJECTED_FOLDERS = " or ".join(files.rejected_folders())
-files.edit_archive_limits()
+REJECTED_FOLDERS = " or ".join(config.rejected_folders())
 
 
 def writes(*, destructive, idempotent):

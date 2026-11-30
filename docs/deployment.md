@@ -59,7 +59,7 @@ Run these tests on Linux from the repository root before merging gateway changes
 (
   set -e
   gateway_image=$(docker build -q gateway)
-  for test in local_oauth oauth_ingress write_safety tool_surface; do
+  for test in local_oauth oauth_ingress write_safety tool_surface settings; do
     docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$gateway_image" python - < "tests/$test.py"
   done

@@ -40,6 +40,10 @@ jobs:
         run: |
           docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/tool_surface.py
+      - name: settings
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$GATEWAY_IMAGE" python - < tests/settings.py
       - name: local_oauth with private owner approval
         run: |
           docker run --rm -i --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \

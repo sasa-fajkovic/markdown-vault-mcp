@@ -18,6 +18,7 @@ from itertools import islice
 from contextlib import contextmanager
 from pathlib import Path
 
+import config
 import vaults
 from refusals import refuse
 
@@ -25,8 +26,6 @@ LIMIT = 4 * 1024 * 1024
 EDIT_ARCHIVE = ".brain-mcp-edits"
 EDIT_ARCHIVE_NAME = re.compile(r"[a-f0-9]{64}\.zip")
 EDIT_ARCHIVE_MIN_AGE = 7 * 86400
-EDIT_RETENTION_DAYS = 30
-EDIT_ARCHIVE_MAX_GB = 10
 BYTES_PER_GB = 1_000_000_000
 EDIT_ARCHIVE_SCAN_SECONDS = 3600
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -93,38 +92,6 @@ def folder_key(name):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name.strip()).casefold())
 
 
-def rejected_folders():
-    names = {}
-    for entry in os.getenv("MCP_REJECTED_FOLDER_NAMES", "").split(","):
-        name = unicodedata.normalize("NFC", entry.strip())
-        if not name:
-            continue
-        try:
-            single = len(path_parts(name)) == 1
-        except ValueError:
-            single = False
-        if not single:
-            raise ValueError("Set MCP_REJECTED_FOLDER_NAMES to comma-separated visible folder names, not paths")
-        names.setdefault(folder_key(name), name)
-    return list(names.values())
-
-
-def whole_number_setting(name, default, meaning):
-    value = os.getenv(name, "").strip()
-    if not value:
-        return default
-    if not (value.isascii() and value.isdigit()):
-        raise ValueError(f"Set {name} to a whole number of {meaning}, or leave it empty for the default {default}")
-    return int(value)
-
-
-def edit_archive_limits():
-    return (whole_number_setting("MCP_EDIT_RETENTION_DAYS", EDIT_RETENTION_DAYS,
-                                 "days to keep edit archives, 0 to keep them forever"),
-            whole_number_setting("MCP_EDIT_ARCHIVE_MAX_GB", EDIT_ARCHIVE_MAX_GB,
-                                 "gigabytes for all edit archives, 0 for no cap"))
-
-
 def write_support_advice(step, host_folder, code):
     if code == errno.EROFS:
         return "Mount VAULT_DIR read-write"
@@ -175,7 +142,7 @@ def check_write_support():
 
 
 def check_placement(path):
-    rejected = {folder_key(name): name for name in rejected_folders()}
+    rejected = {folder_key(name): name for name in config.rejected_folders()}
     for folder in path_parts(path)[:-1]:
         name = rejected.get(folder_key(folder))
         if name:
@@ -412,7 +379,7 @@ def save(path, content, encoding, expected=None):
 
 
 def archive_edit(path, expected, data):
-    retention_days, max_gb = edit_archive_limits()
+    retention_days, max_gb = config.edit_archive_limits()
     with directory([]) as root:
         try:
             os.mkdir(EDIT_ARCHIVE, mode=0o700, dir_fd=root)

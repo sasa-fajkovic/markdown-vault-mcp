@@ -25,6 +25,7 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from httpx2 import ASGITransport, AsyncClient
 
+import config
 import files
 import policy
 import refusals
@@ -163,13 +164,13 @@ def check_folder_names():
     assert all(files.folder_key(chr(code) * 2) == (chr(code) * 2).strip().casefold() for code in range(32, 127))
     for value in (".", "..", ".obsidian", "x\\y", "a\nb", "Projects/Attachments", "Attachments, .trash"):
         with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=value):
-            rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.rejected_folders)
+            rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", config.rejected_folders)
             rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", files.check_placement, "Projects/plan.md")
     rejected(ValueError, "MCP_REJECTED_FOLDER_NAMES", load_server, MCP_REJECTED_FOLDER_NAMES=".obsidian")
     composed, decomposed = "Café", "Café"
     message = f"Use a descriptive project or topic folder instead of a generic {composed} folder."
     with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=f" {decomposed} , Attachments, attachments,"):
-        assert files.rejected_folders() == [composed, "Attachments"]
+        assert config.rejected_folders() == [composed, "Attachments"]
         for folder in (composed, decomposed, "CAFÉ", "café"):
             assert rejected(ValueError, message, files.check_placement, f"Projects/{folder}/plan.md") == message
         files.check_placement("Projects/Cafe/plan.md")
@@ -202,7 +203,7 @@ def check_placement(vault):
                     "# Visit\n") == message
     assert not any((vault / folder).exists() for folder in ("Projects/Attachments", "Notes", "Log"))
     with patch.dict(os.environ, MCP_REJECTED_FOLDER_NAMES=""):
-        assert files.rejected_folders() == []
+        assert config.rejected_folders() == []
         server.create_file("Projects/Attachments/plan.md", "text")
         server.move_file(moved["path"], "Notes/Attachments/plan.md", moved["revision"])
         entry = server.create_log_entry("Log/Attachments", str(uuid.uuid4()), "# Visit\n")
