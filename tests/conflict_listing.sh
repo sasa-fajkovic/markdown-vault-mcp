@@ -7,7 +7,7 @@ COUCHDB_PASSWORD=${COUCHDB_PASSWORD:-$(docker compose exec -T couchdb printenv C
 export COUCHDB_USER COUCHDB_PASSWORD
 
 gateway() {
-    docker compose exec -T -e COUCHDB_USER -e COUCHDB_PASSWORD gateway python - "$@" < tests/conflict_listing.py
+    docker compose exec -T -e COUCHDB_USER -e COUCHDB_PASSWORD gateway python -u - "$@" < tests/conflict_listing.py
 }
 
 if [[ "${1:-}" == clean ]]; then

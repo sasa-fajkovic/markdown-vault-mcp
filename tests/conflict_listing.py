@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -140,28 +141,34 @@ def running(pid):
         return False
 
 
+def started(pid):
+    with open(f"/proc/{pid}/stat") as handle:
+        return int(handle.read().rpartition(")")[2].split()[19]), int(pid)
+
+
+def gone(pids, seconds):
+    deadline = time.monotonic() + seconds
+    while any(running(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    return [pid for pid in pids if running(pid)]
+
+
 def stop_runs(seed):
-    stopped = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) == os.getpid():
-            continue
+    me, runs = started(os.getpid()), []
+    for entry in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open(f"/proc/{entry}/cmdline", "rb") as handle:
                 args = handle.read().split(b"\0")
-        except OSError:
+            if args[1:3] + args[4:5] == [b"-u", b"-", seed.encode()] and args[3] in (b"fill", b"clean") and started(entry) < me:
+                runs.append(int(entry))
+        except (OSError, IndexError):
             continue
-        if args[2:4] in ([b"fill", seed.encode()], [b"clean", seed.encode()]):
-            try:
-                os.kill(int(entry), signal.SIGKILL)
-            except ProcessLookupError:
-                continue
-            stopped.append(int(entry))
-    deadline = time.monotonic() + 10
-    while any(running(pid) for pid in stopped):
-        check(time.monotonic() < deadline, "An earlier run with this seed did not stop within 10 seconds")
-        time.sleep(0.2)
-    if stopped:
-        print(f"Stopped {len(stopped)} earlier run(s) with seed {seed}.")
+    for pid in runs:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    check(not gone(runs, 10), "An earlier run with this seed did not stop within 10 seconds")
+    if runs:
+        print(f"Stopped {len(runs)} earlier run(s) with seed {seed}.")
         time.sleep(3)
 
 
