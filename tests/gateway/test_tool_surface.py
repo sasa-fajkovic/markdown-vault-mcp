@@ -149,6 +149,8 @@ async def check_listing():
     assert default_tools["move_file"]["description"].endswith("use the relevant project or topic folder." + case_rename)
     for name in ("create_file", "move_file"):
         assert not any(word in default_tools[name]["description"] for word in ("Generic", "Attachments", "Inbox")), name
+    assert server.FOLDER_SESSION.strip() in defaults
+    assert server.FOLDER_SESSION.strip() in tools["get_folder_instructions"]["description"]
     check_paging_surface(instructions, tools)
 
 
