@@ -149,6 +149,8 @@ async def check_listing():
     assert default_tools["move_file"]["description"].endswith("use the relevant project or topic folder." + case_rename)
     for name in ("create_file", "move_file"):
         assert not any(word in default_tools[name]["description"] for word in ("Generic", "Attachments", "Inbox")), name
+    assert server.FOLDER_SESSION.strip() in defaults
+    assert tools["get_folder_instructions"]["description"].startswith("Get optional AGENTS.md instructions")
     check_paging_surface(instructions, tools)
 
 
@@ -1916,6 +1918,49 @@ def test_cull():
 
 def test_instruction_limits():
     check_instruction_limits()
+
+
+def test_folder_session_context():
+    with fresh_vault(
+        patch.object(server, "permission"),
+        patch.object(server.conflicts, "status", return_value={"state": "no_known_conflict"}),
+    ) as vault:
+        garden = "Projects/Garden"
+        design = f"{garden}/Design"
+        for folder in (design, "Projects/Kitchen", "Inbox"):
+            (vault / folder).mkdir(parents=True)
+        for folder in ("Projects", design, "Projects/Kitchen"):
+            (vault / folder / "AGENTS.md").write_text(f"Rules for {folder}")
+        (vault / garden / "README.md").write_text("Garden plans")
+
+        readme = server.read_file(f"{garden}/README.md")
+        assert readme["content"] == "Garden plans"
+        inherited = server.get_folder_instructions(garden)
+        assert inherited == {"items": readme["folder_instructions"], "next": None}
+        assert [rule["path"] for rule in inherited["items"]] == ["Projects/AGENTS.md"]
+
+        with pytest.raises(FileNotFoundError) as missing:
+            server.read_file(f"{design}/README.md")
+        assert missing.value.refusal_code == "not_found"
+        rules = server.get_folder_instructions(design)
+        assert [(rule["path"], rule["content"]) for rule in rules["items"]] == [
+            ("Projects/AGENTS.md", "Rules for Projects"),
+            (f"{design}/AGENTS.md", f"Rules for {design}"),
+        ]
+        assert rules["next"] is None
+        with patch.object(server.conflicts, "status", return_value={"state": "conflict"}):
+            unavailable = server.read_file(f"{design}/README.md")
+            assert unavailable["content"] is None
+            assert "folder_instructions" not in unavailable
+            assert server.get_folder_instructions(design) == rules
+
+        (vault / design / "README.md").write_text("Design brief\n" + "x" * 2000)
+        with patch.object(server, "READ_CAP", 1000):
+            first = server.read_lines(f"{design}/README.md", limit=1)
+        assert first["content"].strip() == "Design brief"
+        assert first["next"]
+        assert first["folder_instructions"] == rules["items"]
+        assert server.get_folder_instructions("Inbox") == {"items": [], "next": None}
 
 
 def test_folder_names():

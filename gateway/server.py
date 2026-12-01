@@ -126,6 +126,16 @@ def oauth_middleware(hide_owner=False):
 
 
 HTTP_MIDDLEWARE = oauth_middleware(isinstance(auth, LocalAuth) and bool(auth.owner_origin))
+FOLDER_SESSION = (
+    "When the user starts or resumes work in a folder, or switches projects, read that folder's README.md "
+    "with read_file first. Use its text as the folder description and its folder_instructions for the applicable rules. "
+    "On [read_limit], read the README in pages with read_lines. If the read fails (including [not_found]) "
+    "or returns no folder_instructions field, call get_folder_instructions with the folder path. "
+    "Empty items and a null next mean no rules apply. Continue without creating missing files. "
+    "Before writing or moving a file into another folder, call get_folder_instructions for the destination path. "
+)
+
+
 mcp = FastMCP(
     "Notes & Docs",
     instructions=(
@@ -138,11 +148,11 @@ mcp = FastMCP(
         "Preserve existing links and embeds when editing. The connector does not identify the user's editor. "
         "When a diagram lives in an external drawing tool, link to the editable drawing using its URL. When an inline "
         "preview helps, save an SVG or PNG export alongside the relevant notes and embed it using a path relative to the note. Refresh "
-        "that same file when you update the drawing. Avoid iframe embeds. When starting work in a folder, consult get_folder_instructions "
-        "for the target path or use the folder_instructions returned by a Markdown read. Rules are ordered "
-        "from the root folder to the target folder; more specific conventions take precedence. A rule entry with null "
-        "content and an error says how to read that rule; read it before acting. An optional "
-        "README.md describes its own folder. Read it when you need context. Use read_lines for long notes, including decisions before the first heading. "
+        "that same file when you update the drawing. Avoid iframe embeds. "
+        + FOLDER_SESSION
+        + "Rules are ordered from the root folder to the target folder; more specific conventions take precedence. "
+        "A rule entry with null content and an error says how to read that rule; read it before acting. "
+        "Use read_lines for long notes, including decisions before the first heading. "
         "A whole-file text read longer than the read limit is refused with [read_limit]; read such a file with "
         "read_lines or the section tools. Use section tools for targeted edits. Lists and long reads come in pages: "
         "while a result's next is not null, call the same tool again with the same path, folder, query or recursive "
@@ -672,7 +682,7 @@ def read_lines(path: str, start_line: int | None = None, limit: int = 50, start_
     return result
 
 
-@tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the root folder. Returns sources as items, root first, with the closest folder taking precedence, in pages" + PAGE_SIZE + ". While next is not null, call again with the same path and cursor set to next, and read every page before acting. Empty items with a null next mean no local rules apply. An entry with null content and an error names instructions that could not be read, or that are too long for one read and says how to read them.")
+@tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the root folder. Returns sources as items, root first, with the closest folder taking precedence, in pages" + PAGE_SIZE + ". While next is not null, call again with the same path and cursor set to next, and read every page before acting. Empty items with a null next mean no rules apply along this path. An entry with null content and an error names instructions that could not be read, or that are too long for one read and says how to read them.")
 def get_folder_instructions(path: str, cursor: str | None = None) -> RulePage:
     permission("read", {"tool": "get_folder_instructions", "path": path, **({"cursor": cursor} if cursor else {})})
     scope = paging.digest("get_folder_instructions", path)

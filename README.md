@@ -201,7 +201,9 @@ Each tool needs one [policy operation](#agent-permissions). A change to an `AGEN
 | `delete` | `delete_file` |
 | `restore` | `restore_file` |
 
-Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. A path can be at most 4088 bytes in UTF-8. Agents cannot read, move or delete a file with a longer path, which is refused with `invalid_path`, and `list_files` and `search` leave it out. A file in the vault folder whose path is 4,089 to 4,095 bytes stops the LiveSync mirror from syncing any file until it is removed, so rename or remove such a file on the host. `list_files` and `search` also leave out file and folder names that are not valid UTF-8. The mirror cannot read such names, so they never sync. Each file or folder name can be at most 255 bytes on ext4, XFS and Btrfs. Optional `AGENTS.md` files apply from the root down. A folder's optional `README.md` can describe its contents.
+Paths are relative to the vault. Place attachments with the material they support, for example `Projects/Garden/Design/planting-plan.svg`. Use base64 for binary files. If a file is not UTF-8 text, `read_file`, `read_lines` and the section tools return a `not_utf8` error that asks for base64. The per-file limit is 4 MiB. A path can be at most 4088 bytes in UTF-8. Agents cannot read, move or delete a file with a longer path, which is refused with `invalid_path`, and `list_files` and `search` leave it out. A file in the vault folder whose path is 4,089 to 4,095 bytes stops the LiveSync mirror from syncing any file until it is removed, so rename or remove such a file on the host. `list_files` and `search` also leave out file and folder names that are not valid UTF-8. The mirror cannot read such names, so they never sync. Each file or folder name can be at most 255 bytes on ext4, XFS and Btrfs.
+
+For project-specific guidance, see [Folder instructions and descriptions](#folder-instructions-and-descriptions).
 
 By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
 
@@ -216,6 +218,31 @@ New names must stay distinct on every device. Creating, moving, restoring or log
 When two variant folders both hold files, neither accepts new files or log entries. A deleted file can still be restored to its original path in either folder, and a file from either folder can be moved to a new name in either one. A restore or move is refused when a variant folder already holds that name. Moving a file to the same name in the other folder is a case-only rename and is also refused. To merge the folders, move every file out of one of them to a distinct name, wait until `sync_status` reports the old paths deleted, then move the files to their final names.
 
 For a long note, call `read_lines` to read the opening text or any numbered line range, including material before the first heading. A page holds at most `limit` lines and 12,000 characters, or `MCP_READ_MAX_CHARS` when that is lower. To continue, pass `next` as `cursor` without `start_line`, `start_column` or `revision`. For a Markdown note, a call without `cursor` also returns `folder_instructions`, as `read_file` does.
+
+### Folder instructions and descriptions
+
+When you ask an agent to start or resume work in a folder, the gateway directs it to read that folder's `README.md`. Its text describes the folder. The same read returns the applicable `AGENTS.md` files in `folder_instructions`, ordered from the vault root to the requested folder. Each file keeps its path. If two rules conflict, the agent should follow the closer one.
+
+```text
+vault/
+|-- Projects/
+|   |-- AGENTS.md
+|   |-- Garden/
+|   |   |-- README.md
+|   |   `-- Design/
+|   |       `-- AGENTS.md
+|   `-- Kitchen/
+|       `-- AGENTS.md
+`-- Inbox/
+```
+
+| Start a session in | Folder description | Instructions the agent receives, in order |
+| --- | --- | --- |
+| `Projects/Garden` | `Projects/Garden/README.md` | `Projects/AGENTS.md` |
+| `Projects/Garden/Design` | None | `Projects/AGENTS.md`, then `Projects/Garden/Design/AGENTS.md` |
+| `Inbox` | None | None |
+
+If the README exceeds the read limit, the agent reads it in pages with `read_lines`. If the read fails or the result omits `folder_instructions`, the agent calls `get_folder_instructions` with the folder path. This also works when the README is missing. When no ancestor or local file supplies rules, it returns `{"items": [], "next": null}` and the session continues. Both files are optional. A child can inherit its parent's rules without copying them or adding a reference. Changes take effect on the next lookup after sync.
 
 ### Pages and the read limit
 
