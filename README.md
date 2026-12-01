@@ -221,7 +221,7 @@ For a long note, call `read_lines` to read the opening text or any numbered line
 
 ### Folder instructions and descriptions
 
-When you ask an agent to start or resume work in a folder, the gateway directs it to read that folder’s `README.md`. Its text describes the folder. The same read returns the applicable `AGENTS.md` files in `folder_instructions`, ordered from the vault root to the requested folder. Each file keeps its path. If two rules conflict, the agent should follow the closer one.
+When you ask an agent to start or resume work in a folder, the gateway directs it to read that folder's `README.md`. Its text describes the folder. The same read returns the applicable `AGENTS.md` files in `folder_instructions`, ordered from the vault root to the requested folder. Each file keeps its path. If two rules conflict, the agent should follow the closer one.
 
 ```text
 vault/
@@ -242,7 +242,7 @@ vault/
 | `Projects/Garden/Design` | None | `Projects/AGENTS.md`, then `Projects/Garden/Design/AGENTS.md` |
 | `Inbox` | None | None |
 
-If the README is missing, the agent calls `get_folder_instructions` with the folder path. When no ancestor or local file supplies rules, it returns `{"items": [], "next": null}` and the session continues. Both files are optional. A child can inherit its parent’s rules without copying them or adding a reference. Changes take effect on the next lookup after sync.
+If the README exceeds the read limit, the agent reads it in pages with `read_lines`. If the read fails or the result omits `folder_instructions`, the agent calls `get_folder_instructions` with the folder path. This also works when the README is missing. When no ancestor or local file supplies rules, it returns `{"items": [], "next": null}` and the session continues. Both files are optional. A child can inherit its parent's rules without copying them or adding a reference. Changes take effect on the next lookup after sync.
 
 ### Pages and the read limit
 

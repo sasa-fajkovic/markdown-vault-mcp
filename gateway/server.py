@@ -128,10 +128,11 @@ def oauth_middleware(hide_owner=False):
 HTTP_MIDDLEWARE = oauth_middleware(isinstance(auth, LocalAuth) and bool(auth.owner_origin))
 FOLDER_SESSION = (
     "When the user starts or resumes work in a folder, or switches projects, read that folder's README.md "
-    "with read_file first. The response includes the folder description and inherited folder_instructions. "
-    "If README.md returns [not_found], call get_folder_instructions with the folder path. Empty items and "
-    "a null next mean no rules apply. Continue with the available context without creating missing files. "
-    "If the README exceeds the read limit, use read_lines. "
+    "with read_file first. Use its text as the folder description and its folder_instructions for the applicable rules. "
+    "On [read_limit], read the README in pages with read_lines. If the read fails (including [not_found]) "
+    "or returns no folder_instructions field, call get_folder_instructions with the folder path. "
+    "Empty items and a null next mean no rules apply. Continue without creating missing files. "
+    "Before writing or moving a file into another folder, call get_folder_instructions for the destination path. "
 )
 
 
@@ -681,7 +682,7 @@ def read_lines(path: str, start_line: int | None = None, limit: int = 50, start_
     return result
 
 
-@tool(annotations=READS, description=FOLDER_SESSION + "Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the root folder. Returns sources as items, root first, with the closest folder taking precedence, in pages" + PAGE_SIZE + ". While next is not null, call again with the same path and cursor set to next, and read every page before acting. Empty items with a null next mean no local rules apply. An entry with null content and an error names instructions that could not be read, or that are too long for one read and says how to read them.")
+@tool(annotations=READS, description="Get optional AGENTS.md instructions for a folder or note path, including a planned path. Use an empty string for the root folder. Returns sources as items, root first, with the closest folder taking precedence, in pages" + PAGE_SIZE + ". While next is not null, call again with the same path and cursor set to next, and read every page before acting. Empty items with a null next mean no rules apply along this path. An entry with null content and an error names instructions that could not be read, or that are too long for one read and says how to read them.")
 def get_folder_instructions(path: str, cursor: str | None = None) -> RulePage:
     permission("read", {"tool": "get_folder_instructions", "path": path, **({"cursor": cursor} if cursor else {})})
     scope = paging.digest("get_folder_instructions", path)
