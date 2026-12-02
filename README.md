@@ -100,6 +100,7 @@ Set these in `.env` and run `docker compose up -d` after a change. The gateway c
 | `OIDC_PROVIDER` | `discovery` | `discovery` or `nextcloud`. Used in `oidc` and `migration` mode. |
 | `OIDC_ISSUER`, `OIDC_ID`, `OIDC_SECRET` | Empty | HTTPS issuer URL, client ID and client secret at the identity provider. Required in `oidc` and `migration` mode. [External identity provider](docs/oauth-storage.md#external-identity-provider) |
 | `MCP_OWNER_URL`, `MCP_OWNER_TAILSCALE_LOGIN`, `MCP_OWNER_SUBJECT` | Empty | Private approvals over Tailscale. Set all three or none, in `local` mode only. [Restrict approvals to Tailscale](#restrict-approvals-to-tailscale) |
+| `MCP_HERMES_READ_FOLDER` | Empty | Vault-relative folder to expose read-only via local OAuth. [Connect Hermes](#connect-hermes-to-a-shared-folder) |
 | `MCP_EXTRA_INSTRUCTIONS` | Empty | Up to 2000 characters of plain text on one line, added to the agent instructions. [Tools](#tools) |
 | `MCP_REJECTED_FOLDER_NAMES` | Empty | Comma-separated folder names where agents may not create or move files. [Tools](#tools) |
 | `MCP_EDIT_RETENTION_DAYS` | `30` | Whole number of days to keep each edit archive. `0` keeps them forever. [History, backup and recovery](#history-backup-and-recovery) |
@@ -112,6 +113,14 @@ Set these in `.env` and run `docker compose up -d` after a change. The gateway c
 | `VAULT_DIR` | `./local/vault` | Host directory of the vault files, owned by UID 16842. |
 | `PAIRING_DIR` | `./local/pairing` | Host directory for the device pairing files. |
 | `MCP_BIND_PORT`, `SYNC_BIND_PORT` | `18080`, `15984` | Loopback ports on the Docker host for the gateway and CouchDB. [Rehearse a deployment](docs/deployment.md) |
+
+### Connect Hermes to a shared folder
+
+In local authentication mode, create a visible vault folder for notes and attachments to share. Set `MCP_HERMES_READ_FOLDER` to its vault-relative path, for example `Shared/Agent`, and recreate the gateway. Each directory in the path must be a real directory. Set the desired `list`, `search` and `read` [operation rules](#agent-permissions) for client `hermes`.
+
+In Hermes, configure the MCP server with the gateway URL, `auth: oauth`, `oauth.redirect_host: 127.0.0.1`, `oauth.redirect_port: 8768` and `oauth.scope: openid offline_access`. The gateway accepts the exact callback `http://127.0.0.1:8768/callback`. Run `hermes mcp login SERVER_NAME` and approve the connection in your browser. The browser must be able to reach the Hermes loopback listener. A remote installation can temporarily forward the browser's loopback port to the Hermes host over SSH.
+
+The grant permits `list_files`, `search`, `read_file`, `read_lines` and `get_folder_instructions` within the shared folder, subject to your rules. Paths start at the share root. Folder instructions above it and whole-vault sync information are private. The owner can label the connection during consent. Hermes stores its own tokens. To withdraw a grant, revoke it under **Connections**. Clearing the setting and recreating the gateway disables access for all Hermes grants. Revoke existing grants before assigning a different folder if those clients should lose access.
 
 ## Manage connections
 

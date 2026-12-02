@@ -55,7 +55,7 @@ Review changed pins and hashes, rebuild the gateway for Linux amd64 and arm64, a
 
 ### Gateway merge checks
 
-Run these tests on Linux from the repository root before merging gateway changes or dependency updates. They run with pytest in a test image built on the gateway image, so the gateway image itself does not contain pytest. The five suites run in separate containers because each imports the gateway with different settings. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The second to last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin. The last run tests the policy command's `pending`, `approve` and `decline`, the section parser, and how delete, restore and log entries resume after a crash.
+Run these tests on Linux from the repository root before merging gateway changes or dependency updates. They run with pytest in a test image built on the gateway image, so the gateway image itself does not contain pytest. The six suites run in separate containers because each imports the gateway with different settings. The containers use synthetic credentials, an isolated network namespace and temporary storage. The 256 MiB tmpfs leaves room above the 128 MiB OAuth reserve. The second to last run repeats the OAuth test with private Tailscale approval configured, which checks that owner pages are served only on the private origin. The last run tests the policy command's `pending`, `approve` and `decline`, the section parser, and how delete, restore and log entries resume after a crash.
 
 ```sh
 (
@@ -65,7 +65,7 @@ Run these tests on Linux from the repository root before merging gateway changes
   trap 'docker image rm "$test_image" "$gateway_image" >/dev/null 2>&1 || true' EXIT
   docker build --quiet --tag "$gateway_image" gateway
   docker build --quiet --build-arg GATEWAY_IMAGE="$gateway_image" --tag "$test_image" tests/gateway
-  for test in local_oauth oauth_ingress write_safety tool_surface settings; do
+  for test in local_oauth oauth_ingress hermes_share write_safety tool_surface settings; do
     docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
       -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$test_image" python -m pytest "/tests/test_$test.py"
   done

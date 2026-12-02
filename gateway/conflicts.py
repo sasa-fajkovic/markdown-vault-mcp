@@ -85,6 +85,8 @@ def request(endpoint, *, payload=None, **params):
 
 def status(path):
     files.path_parts(path)
+    if files.shared_root_fd.get() is not None:
+        return {"state": "unknown", "reason": "shared_folder"}
     try:
         result = request("/status", path=path)
     except ObserverUnavailable as error:
