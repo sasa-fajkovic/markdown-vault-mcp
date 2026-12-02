@@ -9,7 +9,7 @@ const secret = () => randomBytes(32).toString("hex");
 function library() {
     const file = "/app/dist/index.cjs";
     const source = fs.readFileSync(file, "utf8");
-    if (createHash("sha256").update(source).digest("hex") !== "c877066c778123cdced3e97337a05b5cf2a8f7eda3abe1e748bcfa4486cdc9f1")
+    if (createHash("sha256").update(source).digest("hex") !== "06f86277f33b8be0500b5abc1dabd87a224213d0e5d38a25e2e9092f5cdfff45")
         throw Error("Unsupported CLI build");
     const lib = new Module(file);
     lib.filename = file;
