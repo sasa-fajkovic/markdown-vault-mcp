@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Local OAuth can grant Hermes read-only access to one configured vault folder. Approvals and revocation use the existing owner portal.
+
 - A CI workflow that builds the gateway and runs the merge checks on every pull request, including the private Tailscale approval path, together with static checks and a check that the LiveSync bundle matches its pinned hash.
 - A security policy for private vulnerability reports, and a contributing guide.
 - Every tool declares `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`, so clients can tell reads from overwrites and know which calls are safe to retry.

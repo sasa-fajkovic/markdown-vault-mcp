@@ -10,7 +10,7 @@ import config
 
 NAMES = ("MCP_AUTH_MODE", "VAULT_OWNER", "MCP_PUBLIC_URL", "OIDC_PROVIDER", "OIDC_ISSUER", "OIDC_ID", "OIDC_SECRET",
          "OIDC_SUBJECT", "MCP_OWNER_URL", "MCP_OWNER_TAILSCALE_LOGIN", "MCP_OWNER_SUBJECT", "MCP_EXTRA_INSTRUCTIONS",
-         "MCP_REJECTED_FOLDER_NAMES", "MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB", "MCP_READ_MAX_CHARS",
+         "MCP_HERMES_READ_FOLDER", "MCP_REJECTED_FOLDER_NAMES", "MCP_EDIT_RETENTION_DAYS", "MCP_EDIT_ARCHIVE_MAX_GB", "MCP_READ_MAX_CHARS",
          "OAUTH_CLIENT_IP_HEADER", "OAUTH_MIN_FREE_BYTES", "OAUTH_MIN_FREE_INODES")
 LOCAL = {"MCP_PUBLIC_URL": "https://notes.example.test", "VAULT_OWNER": "owner"}
 OIDC = {"MCP_PUBLIC_URL": "https://notes.example.test", "MCP_AUTH_MODE": "oidc", "OIDC_ISSUER": "https://id.example.test",
@@ -28,6 +28,11 @@ OWNER_URL = ("Set MCP_OWNER_URL to a distinct private HTTPS origin with at most 
              "hyphens and underscores, such as https://your-server.your-tailnet.ts.net:8445/notes-owner")
 LOGIN = "Set MCP_OWNER_TAILSCALE_LOGIN to the owner's Tailscale login name, such as you@example.org"
 CASES = (
+    ({**LOCAL, "MCP_HERMES_READ_FOLDER": "Shared/Agent"}, []),
+    ({**LOCAL, "MCP_HERMES_READ_FOLDER": "."},
+     ["Set MCP_HERMES_READ_FOLDER to a visible folder path relative to the vault root"]),
+    ({**OIDC, "MCP_HERMES_READ_FOLDER": "Shared"},
+     ["Leave MCP_HERMES_READ_FOLDER empty unless MCP_AUTH_MODE=local"]),
     ({}, [f"Set VAULT_OWNER to the owner name, which cannot be blank, for {INFERRED_LOCAL}", PUBLIC]),
     (LOCAL, []),
     ({**LOCAL, "MCP_AUTH_MODE": "Local", "MCP_PUBLIC_URL": "http://notes.example.test", "OAUTH_CLIENT_IP_HEADER": "a b"},

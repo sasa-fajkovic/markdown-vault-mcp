@@ -37,6 +37,10 @@ CALLBACK_AGENTS = {
 
 
 SETTINGS = config.load()
+HERMES_FOLDER = config.hermes_folder(SETTINGS.auth_mode)
+HERMES_TOOLS = frozenset({"list_files", "search", "read_file", "read_lines", "get_folder_instructions"})
+if HERMES_FOLDER:
+    CALLBACK_AGENTS["http://127.0.0.1:8768/callback"] = "hermes"
 ISSUER = SETTINGS.issuer
 PUBLIC_URL = SETTINGS.public_url
 DISCOVERY = ISSUER + "/.well-known/openid-configuration"
@@ -192,6 +196,13 @@ def tool(**options):
         @wraps(function)
         def coded(*args, **kwargs):
             try:
+                token = get_access_token()
+                if token and token.claims.get("notes_client") == "hermes":
+                    if (not HERMES_FOLDER or function.__name__ not in HERMES_TOOLS
+                            or token.claims.get("sub") != policy.OWNER or not token.claims.get("notes_grant")):
+                        raise refuse("access_denied", "This connection can only read its shared folder", PermissionError)
+                    with files.shared_folder(HERMES_FOLDER):
+                        return function(*args, **kwargs)
                 return function(*args, **kwargs)
             except Exception as error:
                 code = getattr(error, "refusal_code", None)

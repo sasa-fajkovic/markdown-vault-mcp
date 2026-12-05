@@ -165,6 +165,20 @@ def extra_instructions():
     return text
 
 
+def hermes_folder(mode):
+    import files
+
+    value = read("MCP_HERMES_READ_FOLDER")
+    if not value:
+        return ()
+    if mode and mode != "local":
+        raise ValueError("Leave MCP_HERMES_READ_FOLDER empty unless MCP_AUTH_MODE=local")
+    try:
+        return tuple(files.path_parts(value))
+    except ValueError:
+        raise ValueError("Set MCP_HERMES_READ_FOLDER to a visible folder path relative to the vault root") from None
+
+
 def rejected_folders():
     import files
 
@@ -248,6 +262,7 @@ def survey():
         attempt(problems, no_private_owner, mode)
     elif mode == "local":
         attempt(problems, private_owner, public, [name] if name else None)
+    attempt(problems, hermes_folder, mode)
     for reader in (client_ip_header, extra_instructions, rejected_folders, edit_archive_limits, read_limit,
                    oauth_free_space):
         attempt(problems, reader)

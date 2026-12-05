@@ -15,6 +15,7 @@ import unicodedata
 import uuid
 import zipfile
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 
 import config
 import vaults
@@ -29,6 +30,7 @@ EDIT_ARCHIVE_MIN_AGE = 7 * 86400
 BYTES_PER_GB = 1_000_000_000
 EDIT_ARCHIVE_SCAN_SECONDS = 3600
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+shared_root_fd = ContextVar("shared_root_fd", default=None)
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 edit_archive_ledger = {"scope": None, "scanned": 0.0, "total": 0}
 WRITE_PROBE_STEPS = {
@@ -163,9 +165,24 @@ def changes_instructions(*paths):
     return any(part.casefold() == "agents.md" for path in paths for part in path_parts(path))
 
 
+def open_root():
+    fd = shared_root_fd.get()
+    return os.open(vaults.root(), DIRECTORY) if fd is None else os.dup(fd)
+
+
+@contextmanager
+def shared_folder(parts):
+    with directory(parts, agent=True) as fd:
+        token = shared_root_fd.set(fd)
+        try:
+            yield
+        finally:
+            shared_root_fd.reset(token)
+
+
 @contextmanager
 def directory(parts, create=False, agent=False):
-    fd = os.open(vaults.root(), DIRECTORY)
+    fd = open_root()
     try:
         with agent_path(agent):
             for folder in parts:
@@ -648,7 +665,7 @@ def note_contains(fd, name, folded):
 def scan(query=None, after=None):
     folded = query.casefold() if query else None
     try:
-        root = os.open(vaults.root(), DIRECTORY)
+        root = open_root()
     except OSError as error:
         if error.errno in DESCRIPTORS_EXHAUSTED:
             raise
