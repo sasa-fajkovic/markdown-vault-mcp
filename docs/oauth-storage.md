@@ -6,7 +6,7 @@ See the [network request diagrams](request-flows.md) to trace discovery, browser
 
 The default setup needs one owner account on the gateway. Set `MCP_AUTH_MODE=local` and `VAULT_OWNER` in `.env`. After starting Compose, run `docker compose exec gateway python local_auth.py set-password owner`, replacing `owner` with that username. Enter the password at the prompt. It is used in the browser’s sign-in form. MCP tool calls use OAuth bearer tokens. Putting HTTP Basic authentication in front of the whole gateway would also challenge the connector’s discovery and token requests.
 
-Add the public URL ending in `/mcp` to ChatGPT or Claude. Leave the connector’s client ID and secret blank for dynamic registration. Publish the entire gateway origin through your tunnel or HTTPS proxy so the connector can also reach discovery, registration, authorization and token endpoints. The diagram follows one connection from approval to its first note read.
+Add the public URL ending in `/mcp` to ChatGPT or Claude. Leave the connector’s client ID and secret blank for dynamic registration. Publish the entire gateway origin through your tunnel or HTTPS proxy so the connector can also reach discovery, registration, authorization and token endpoints. In the default single-origin setup, the diagram follows one connection from approval to its first note read.
 
 ```mermaid
 sequenceDiagram
@@ -27,7 +27,7 @@ sequenceDiagram
     G-->>C: Return permitted tool result
 ```
 
-The public gateway in this diagram is reached through your HTTPS proxy. The owner page is part of the same gateway. By default it uses the public origin. With [private approvals](../README.md#restrict-approvals-to-tailscale), the redirect takes the browser to a separate Tailscale Serve listener. Only the owner’s allowed devices can reach it. The gateway checks the Tailscale login and owner password. Token exchange, refresh and tool calls still use the public origin. To review grants later, bookmark the owner dashboard root. Each new authorization uses its own request-specific sign-in URL.
+The public gateway in this diagram is reached through your HTTPS proxy. The owner page is part of the same gateway. By default it uses the public origin. With [private approvals](../README.md#restrict-approvals-to-tailscale), discovery directs the browser to the separate Tailscale Serve listener for both authorization and sign-in. Only the owner’s allowed devices can reach it. The gateway checks the Tailscale login and owner password. Token exchange, refresh and tool calls still use the public origin. To review grants later, bookmark the owner dashboard root. Each new authorization uses its own request-specific sign-in URL.
 
 ### Before you approve
 

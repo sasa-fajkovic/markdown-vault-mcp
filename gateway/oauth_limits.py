@@ -263,7 +263,7 @@ class OAuthLimits:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path = scope["path"]
-        if self.hide_owner and path.rstrip("/") in {"", "/local-login", "/connections/login", "/connections/manage"}:
+        if self.hide_owner and path.rstrip("/") in {"", "/authorize", "/local-login", "/connections/login", "/connections/manage"}:
             return await reject(scope, receive, send, 404, "Not found")
         if path == MCP_PATH and Headers(scope=scope).get("authorization", "")[:7].lower() == "bearer ":
             return await self.app(scope, receive, self.watch_token(scope, send))

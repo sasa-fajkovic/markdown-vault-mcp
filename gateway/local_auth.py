@@ -19,9 +19,10 @@ from mcp.server.auth.provider import (
     AuthorizationCode, AuthorizationParams, AuthorizeError, RefreshToken, RegistrationError,
     TokenError, construct_redirect_uri,
 )
-from mcp.server.auth.routes import MetadataHandler, build_metadata, cors_middleware
+from mcp.server.auth.routes import MetadataHandler, build_metadata, cors_middleware, create_auth_routes
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from pydantic import AnyHttpUrl
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.responses import HTMLResponse, RedirectResponse
@@ -225,18 +226,26 @@ class LocalAuth(OAuthProvider):
             if route.path == "/.well-known/oauth-authorization-server":
                 metadata = build_metadata(self.base_url, self.service_documentation_url,
                                           self.client_registration_options, self.revocation_options)
+                if self.owner_origin:
+                    metadata.authorization_endpoint = AnyHttpUrl(self.owner_origin + self.cookie_path + "authorize")
                 metadata.issuer = self.issuer_url
                 metadata.authorization_response_iss_parameter_supported = True
                 methods = ["GET", "OPTIONS"]
                 protocol[index] = Route(route.path, cors_middleware(MetadataHandler(metadata).handle, methods),
                                         methods=methods)
-            elif route.path == "/authorize":
+            elif route.path == "/authorize" and not self.owner_origin:
                 route.app = self.identify_callback_issuer(route.app)
-        return protocol if self.owner_origin else [*protocol, *self.owner_routes()]
+        if self.owner_origin:
+            return [route for route in protocol if route.path != "/authorize"]
+        return [*protocol, *self.owner_routes()]
 
     def owner_routes(self):
-        return [Route("/local-login", self.login, methods=["GET", "POST"]),
-                *OwnerPortal(self).routes()]
+        routes = [Route("/local-login", self.login, methods=["GET", "POST"]), *OwnerPortal(self).routes()]
+        if self.owner_origin:
+            authorize = next(route for route in create_auth_routes(self, self.base_url) if route.path == "/authorize")
+            authorize.app = self.identify_callback_issuer(authorize.app)
+            routes.append(authorize)
+        return routes
 
     async def login(self, request):
         form = await request.form() if request.method == "POST" else {}

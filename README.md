@@ -125,7 +125,7 @@ Existing OIDC installations can transition one client at a time. [Authentication
 
 ### Restrict approvals to Tailscale
 
-In local authentication mode, you can require both an approved Tailscale device and the gateway owner password to authorize a connector or manage grants. Connectors keep using the public MCP URL. Existing grants survive this change.
+In local authentication mode, you can require both an approved Tailscale device and the gateway owner password to authorize a connector or manage grants. Discovery gives connectors a browser authorization URL under `MCP_OWNER_URL`. Open it on an enrolled device connected to Tailscale. The public listener serves discovery, registration, token exchange, revocation and MCP calls. It returns 404 for `/authorize`. Existing grants survive this change.
 
 1. On the Linux host running Docker and Tailscale, use `tailscale whois --json CLIENT_TAILSCALE_IP` to find the owner's exact `UserProfile.LoginName`. Set these three values together in `.env`. Use the value of `VAULT_OWNER` for `MCP_OWNER_SUBJECT`. Choose a private HTTPS hostname distinct from the public hostname.
 

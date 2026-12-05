@@ -116,7 +116,7 @@ def identity_text(client, shown_name):
 
 async def connect(client, uri, action="approve", replay=False, headers=None, exchange=True, shown_name="not provided"):
     state = secrets.token_urlsafe(32)
-    start = await browser.get("/authorize", params={
+    start = await owner_browser.get("authorize", params={
         "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
         "resource": auth.resource, "state": state, "code_challenge": challenge, "code_challenge_method": "S256"})
     assert start.is_redirect, start.text
@@ -259,7 +259,7 @@ async def check_client_identity(uri):
         return f'<code>"<bdi>{shown}</bdi>"</code>'
 
     async def approval_page(client, before_open=lambda: None):
-        start = await browser.get("/authorize", params={
+        start = await owner_browser.get("authorize", params={
             "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
             "resource": auth.resource, "state": "identity", "code_challenge": challenge, "code_challenge_method": "S256"})
         before_open()
@@ -398,7 +398,7 @@ def stranger(target=None, headers=None):
 
 
 async def open_sign_in(client, uri, headers=None, visitor=None):
-    start = await browser.get("/authorize", params={
+    start = await owner_browser.get("authorize", params={
         "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
         "resource": auth.resource, "state": "limits", "code_challenge": challenge, "code_challenge_method": "S256"})
     login = start.headers["location"]
@@ -559,8 +559,7 @@ async def check_known_device_route_budget(client, uri):
           patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0]))):
         public = server.mcp.http_app(stateless_http=True, middleware=server.HTTP_MIDDLEWARE)
         owner_side = owner_app(auth, server.oauth_middleware()) if auth.owner_origin else public
-        async with (AsyncClient(transport=ASGITransport(public), base_url=origin) as connector,
-                    stranger(owner_side) as known, stranger(owner_side) as newcomer, stranger(owner_side) as attacker):
+        async with (stranger(owner_side) as known, stranger(owner_side) as newcomer, stranger(owner_side) as attacker):
             signed = await dashboard_sign_in(known, password, {header: "192.0.2.50"})
             assert signed.status_code == 303
             device = [line for line in signed.headers.get_list("set-cookie") if line.startswith(auth.device_cookie + "=")]
@@ -568,7 +567,7 @@ async def check_known_device_route_budget(client, uri):
                 "httponly", "secure", "samesite=lax", "path=" + auth.cookie_path, "max-age=31536000"))
 
             async def login_page():
-                start = await connector.get("/authorize", params={
+                start = await known.get("authorize", params={
                     "client_id": client, "redirect_uri": uri, "response_type": "code", "scope": "openid offline_access",
                     "resource": auth.resource, "state": "route", "code_challenge": challenge, "code_challenge_method": "S256"})
                 return start.headers["location"]
@@ -895,12 +894,13 @@ def test_local_mode():
 async def test_owner_origin():
     if not auth.owner_origin:
         pytest.skip("Runs only when MCP_OWNER_URL is set")
-    for path in ("/", "/local-login", "/connections/login", "/connections/manage", auth.cookie_path):
+    for path in ("/", "/authorize", "/authorize/", auth.cookie_path + "authorize", "/local-login", "/connections/login", "/connections/manage", auth.cookie_path):
         assert (await browser.get(path)).status_code == 404
         assert (await browser.post(path, data={"owner": owner, "password": "fixture"})).status_code == 404
     for headers in ({}, {"Tailscale-User-Login": "other-user"}, {"Tailscale-User-Login": auth.owner_login, "Host": "wrong.invalid"}):
         async with AsyncClient(transport=ASGITransport(private_app), headers=headers) as outsider:
             assert (await outsider.get(auth.owner_origin + auth.cookie_path)).status_code == 403
+            assert (await outsider.get(auth.owner_origin + auth.cookie_path + "authorize")).status_code == 403
     forwarded = {"Host": "localhost", "X-Forwarded-Host": urlsplit(auth.owner_origin).netloc}
     assert (await owner_browser.get("", headers=forwarded)).status_code == 200
     assert (await owner_browser.get("", headers={"Host": "localhost"})).status_code == 403
@@ -977,6 +977,9 @@ class TestServing:
     async def test_discovery(self):
         discovery = (await browser.get("/.well-known/oauth-authorization-server")).json()
         assert discovery["authorization_response_iss_parameter_supported"] is True
+        assert discovery["authorization_endpoint"] == (auth.owner_origin or origin) + auth.cookie_path + "authorize"
+        for field, path in (("token_endpoint", "/token"), ("registration_endpoint", "/register"), ("revocation_endpoint", "/revoke")):
+            assert discovery[field] == origin + path
         issuer = discovery["issuer"]
         assert issuer.rstrip("/") == origin
         protected = (await browser.get("/.well-known/oauth-protected-resource/mcp")).json()
@@ -990,7 +993,7 @@ class TestServing:
 
     async def test_invalid_scope(self):
         client, issuer = flow.client, flow.issuer
-        rejected = await browser.get("/authorize", params={
+        rejected = await owner_browser.get("authorize", params={
             "client_id": client, "redirect_uri": first_uri, "response_type": "code", "scope": "unavailable",
             "state": "check", "code_challenge": challenge, "code_challenge_method": "S256"})
         location = urlsplit(rejected.headers["location"])
@@ -1025,7 +1028,7 @@ class TestServing:
 
     async def test_pkce_required(self):
         waiting = pending_requests()
-        rejected = await browser.get("/authorize", params={
+        rejected = await owner_browser.get("authorize", params={
             "client_id": flow.client, "redirect_uri": first_uri, "response_type": "code", "scope": "openid offline_access",
             "resource": auth.resource, "state": "pkce", "code_challenge": "", "code_challenge_method": "S256"})
         location = urlsplit(rejected.headers.get("location", ""))

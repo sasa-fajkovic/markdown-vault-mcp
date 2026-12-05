@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- With private Tailscale approvals, OAuth discovery sends the browser directly to the owner listener. Public machine endpoints can be restricted to connector networks.
+
 - A CI workflow that builds the gateway and runs the merge checks on every pull request, including the private Tailscale approval path, together with static checks and a check that the LiveSync bundle matches its pinned hash.
 - A security policy for private vulnerability reports, and a contributing guide.
 - Every tool declares `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`, so clients can tell reads from overwrites and know which calls are safe to retry.
