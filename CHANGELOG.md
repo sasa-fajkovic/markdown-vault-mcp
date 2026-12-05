@@ -6,8 +6,6 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- With private Tailscale approvals, OAuth discovery sends the browser directly to the owner listener. Public machine endpoints can be restricted to connector networks.
-
 - A CI workflow that builds the gateway and runs the merge checks on every pull request, including the private Tailscale approval path, together with static checks and a check that the LiveSync bundle matches its pinned hash.
 - A security policy for private vulnerability reports, and a contributing guide.
 - Every tool declares `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`, so clients can tell reads from overwrites and know which calls are safe to retry.
@@ -29,6 +27,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- With private Tailscale approvals, discovery sends the browser directly to the owner listener. Clients with cached metadata must refresh discovery before starting a new authorization.
 - The gateway merge checks run with pytest in a test image built on the gateway image, with pytest pinned by hash in `tests/gateway/requirements.txt` and updated by Dependabot. Each check is a named test, so a failure names the check. The gateway image does not contain pytest. `write_safety` builds the gateway's OIDC provider instead of a mock and, with the upstream token check stubbed, checks that it accepts a token only for the owner's subject and a known callback.
 - Dependabot also updates the GitHub Actions used by CI. It no longer proposes Python minor or major upgrades of the gateway base image, or LiveSync CLI image updates; these are made by hand.
 - The gateway image copies every Python module in `gateway/`, so a new module needs no change to the Dockerfile or `.dockerignore`.

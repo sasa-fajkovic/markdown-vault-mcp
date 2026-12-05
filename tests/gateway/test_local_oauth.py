@@ -591,6 +591,7 @@ async def check_known_device_route_budget(client, uri):
 
 
 async def check_token_budgets(client, other, pair, other_pair, victim):
+    previous_events = len(audit.events("oauth_rate_limited"))
     now = [50_000]
     routes = {path: (methods, 2, interval) for path, (methods, _, interval) in ROUTES.items()}
     with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
@@ -606,7 +607,7 @@ async def check_token_budgets(client, other, pair, other_pair, victim):
             pair = rotated.json()
         assert (await renew(client, pair)).status_code == 429
         assert (await renew(other, other_pair)).status_code == 200
-    limited = audit.events("oauth_rate_limited")
+    limited = audit.events("oauth_rate_limited")[previous_events:]
     assert len(limited) == 1 and 'route="/token"' in limited[0] and "rejected=1" in limited[0]
     with patch.dict(ROUTES, routes), patch("oauth_limits.time", SimpleNamespace(monotonic=lambda: now[0])):
         now[0] += 600
@@ -901,6 +902,12 @@ async def test_owner_origin():
         async with AsyncClient(transport=ASGITransport(private_app), headers=headers) as outsider:
             assert (await outsider.get(auth.owner_origin + auth.cookie_path)).status_code == 403
             assert (await outsider.get(auth.owner_origin + auth.cookie_path + "authorize")).status_code == 403
+    methods, _, refill = ROUTES["/authorize"]
+    with patch.dict(ROUTES, {"/authorize": (methods, 1, refill)}):
+        async with stranger(owner_app(auth, server.oauth_middleware())) as tester:
+            assert (await tester.get("authorize")).status_code != 429
+            limited = await tester.get("authorize")
+            assert limited.status_code == 429 and "retry-after" in limited.headers
     forwarded = {"Host": "localhost", "X-Forwarded-Host": urlsplit(auth.owner_origin).netloc}
     assert (await owner_browser.get("", headers=forwarded)).status_code == 200
     assert (await owner_browser.get("", headers={"Host": "localhost"})).status_code == 403

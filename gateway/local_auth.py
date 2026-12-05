@@ -242,7 +242,10 @@ class LocalAuth(OAuthProvider):
     def owner_routes(self):
         routes = [Route("/local-login", self.login, methods=["GET", "POST"]), *OwnerPortal(self).routes()]
         if self.owner_origin:
-            authorize = next(route for route in create_auth_routes(self, self.base_url) if route.path == "/authorize")
+            sdk_routes = create_auth_routes(self, self.base_url)
+            authorize = next((route for route in sdk_routes if route.path == "/authorize"), None)
+            if authorize is None:
+                raise RuntimeError("The OAuth SDK did not provide the authorization route")
             authorize.app = self.identify_callback_issuer(authorize.app)
             routes.append(authorize)
         return routes
