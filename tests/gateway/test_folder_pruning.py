@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import itertools
 import logging
@@ -17,8 +18,8 @@ TEXT = "plan\n"
 
 
 class Remote:
-    def __init__(self, vault, path, mirror=True):
-        self.vault, self.path, self.mirror, self.deleted = vault, path, mirror, False
+    def __init__(self, vault, path, mirror=True, lose_reply=False):
+        self.vault, self.path, self.mirror, self.deleted, self.lose_reply = vault, path, mirror, False, lose_reply
 
     def __call__(self, endpoint, *, payload=None, **params):
         if endpoint == "/status":
@@ -26,9 +27,12 @@ class Remote:
         if endpoint == "/delete-base":
             return {"ready": True, "revision": "1-first"}
         assert endpoint == "/delete" and payload == {"path": self.path, "revision": "1-first"}
-        self.deleted = True
-        if self.mirror:
+        if self.mirror and not self.deleted:
             (self.vault / self.path).unlink()
+        self.deleted = True
+        if self.lose_reply:
+            self.lose_reply = False
+            raise TimeoutError("fixture reply lost")
         return {"remote_revision": "2-deleted"}
 
 
@@ -97,6 +101,20 @@ def test_delete_retry_keeps_a_folder_created_after_the_prune(vault):
     assert files.trash(path, revision, remote) == receipt and visible(vault) == ["Area/"]
     (vault / "Area/Sub").mkdir()
     assert files.trash(path, revision, remote) == receipt and visible(vault) == ["Area/", "Area/Sub/"]
+
+
+def test_delete_retry_after_a_lost_reply_leaves_the_folders_to_the_sweep(vault):
+    path = "Area/Sub/Note.md"
+    revision = saved(vault, path)
+    remote = Remote(vault, path, lose_reply=True)
+    with pytest.raises(TimeoutError):
+        files.trash(path, revision, remote)
+    (vault / "Area/Sub").rmdir()
+    (vault / "Area/Sub").mkdir()
+    assert files.trash(path, revision, remote)["sync_status"] == "confirmed"
+    assert visible(vault) == ["Area/", "Area/Sub/"]
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == []
 
 
 def test_move_prunes_the_source_tree_and_keeps_the_destination(vault):
@@ -309,14 +327,20 @@ def test_listings_look_for_files_only_in_folders_the_page_can_return(vault):
         assert first["path"] == "Many/Folder 00" and probes.call_count == 3
 
 
+def touch(folder):
+    before = folder.stat().st_mtime_ns
+    while folder.stat().st_mtime_ns == before:
+        (folder / "Note.md").write_text(TEXT)
+        (folder / "Note.md").unlink()
+
+
 def test_sweep_leaves_a_folder_replaced_after_the_scan(vault):
     (vault / "Swapped/Sub").mkdir(parents=True)
     (vault / "Touched").mkdir()
     found = files.settled_folders(settle=0)
     (vault / "Swapped/Sub").rmdir()
     (vault / "Swapped/Sub").mkdir()
-    (vault / "Touched/Note.md").write_text(TEXT)
-    (vault / "Touched/Note.md").unlink()
+    touch(vault / "Touched")
     files.prune_settled_folders(found)
     assert visible(vault) == ["Swapped/", "Swapped/Sub/", "Touched/"]
     files.sweep_empty_folders(settle=0)
@@ -330,3 +354,47 @@ def test_sweep_tries_a_shared_parent_once(vault):
     with patch.object(files, "report_hidden_entries", wraps=files.report_hidden_entries) as kept:
         files.sweep_empty_folders(settle=0)
     assert visible(vault) == ["Shared/", "Shared/Note.md"] and kept.call_count == 1
+
+
+def test_sweep_leaves_a_parent_replaced_while_its_child_was_removed(vault):
+    (vault / "Parent/Child").mkdir(parents=True)
+    found = files.settled_folders(settle=0)
+
+    def replacing(name, *, dir_fd, rmdir=os.rmdir):
+        rmdir(name, dir_fd=dir_fd)
+        if name == "Child":
+            os.rename(vault / "Parent", vault / ".old")
+            (vault / "Parent").mkdir()
+
+    with patch.object(files.os, "rmdir", replacing):
+        files.prune_settled_folders(found)
+    assert visible(vault) == ["Parent/"]
+
+
+def test_sweep_goes_on_after_a_parent_changes_between_its_children(vault):
+    for folder in ("Other/Deep", "Parent/First", "Parent/Second"):
+        (vault / folder).mkdir(parents=True)
+    found = files.settled_folders(settle=0)
+
+    def removing(parts, expected=None, remove=files.remove_folder):
+        removed = remove(parts, expected)
+        if parts == ["Parent", "First"]:
+            touch(vault / "Parent")
+        return removed
+
+    with patch.object(files, "remove_folder", removing):
+        files.prune_settled_folders(found)
+    assert visible(vault) == ["Parent/"]
+
+
+def test_a_listing_fails_when_descriptors_run_out_below_a_folder(vault):
+    (vault / "Outer/Inner").mkdir(parents=True)
+
+    def exhausted(path, *args, opened=os.open, **kwargs):
+        if path == "Inner":
+            raise OSError(errno.EMFILE, "fixture")
+        return opened(path, *args, **kwargs)
+
+    with patch.object(files.os, "open", exhausted), pytest.raises(OSError) as refused:
+        list(files.list_folder(""))
+    assert refused.value.errno == errno.EMFILE
