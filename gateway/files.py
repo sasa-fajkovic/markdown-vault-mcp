@@ -206,23 +206,47 @@ def addressable(name):
     return True
 
 
-def holds_file(parts):
-    pending = [parts]
-    while pending:
-        current = pending.pop()
-        try:
-            with directory(current) as fd, os.scandir(fd) as entries:
-                for entry in entries:
-                    if not addressable(entry.name):
-                        continue
-                    if entry.is_file(follow_symlinks=False):
-                        return True
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(current + [entry.name])
-        except OSError as error:
-            if error.errno in DESCRIPTORS_EXHAUSTED:
-                raise
+def listed_folders(parts):
+    prefix = "".join(part + "/" for part in parts)
+    folders = []
+    try:
+        with directory(list(parts)) as fd, os.scandir(fd) as entries:
+            for entry in entries:
+                if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    return None
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(parts + (entry.name,))
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return None
+    return folders
+
+
+def holds_file(parts, known):
+    trail = [tuple(parts)]
+    unchecked = {}
+    while trail:
+        current = trail[-1]
+        if current not in known and current not in unchecked:
+            folders = listed_folders(current)
+            if folders is None:
+                known[current] = True
+            else:
+                unchecked[current] = folders
+        if known.get(current):
+            known.update(dict.fromkeys(trail, True))
             return True
+        remaining = unchecked.get(current, [])
+        while remaining and known.get(remaining[-1]) is False:
+            remaining.pop()
+        if remaining:
+            trail.append(remaining[-1])
+        else:
+            known[current] = False
+            trail.pop()
     return False
 
 
@@ -230,12 +254,13 @@ def list_folder(folder, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
+    known = {}
     with directory(parts, agent=True) as fd, os.scandir(fd) as children:
         for child in children:
             if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
                 continue
             if child.is_dir(follow_symlinks=False):
-                if holds_file(parts + [child.name]):
+                if holds_file(parts + [child.name], known):
                     entries.append(prefix + child.name + "/")
             elif child.is_file(follow_symlinks=False):
                 entries.append(prefix + child.name)
@@ -245,6 +270,7 @@ def list_folder(folder, after=None):
 def folder_tree(folder, recursive, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     cursor = after.split("/") if after is not None else None
+    known = {}
 
     def children(parts):
         prefix = "".join(part + "/" for part in parts)
@@ -254,7 +280,7 @@ def folder_tree(folder, recursive, after=None):
                 if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    if holds_file(parts + [entry.name]):
+                    if holds_file(parts + [entry.name], known):
                         result.append((entry.name, "folder"))
                 elif entry.is_file(follow_symlinks=False):
                     result.append((entry.name, "file"))
@@ -711,28 +737,29 @@ def report_hidden_entries(parts):
         report_kept_folder(parts, "hidden_entries")
 
 
-def prune_empty_folders(parts):
+def prune_empty_folders(parts, settled=None):
     if any(part.startswith(".") for part in parts):
         return
     for depth in range(len(parts), 0, -1):
         folder = parts[:depth]
+        if settled is not None and tuple(folder) not in settled:
+            return
         try:
             with directory(folder[:-1]) as fd:
                 os.rmdir(folder[-1], dir_fd=fd)
                 os.fsync(fd)
-        except FileNotFoundError:
-            continue
         except OSError as error:
             if error.errno in FOLDER_IN_USE:
                 report_hidden_entries(folder)
-            elif error.errno not in NOT_A_FOLDER:
+            elif error.errno != errno.ENOENT and error.errno not in NOT_A_FOLDER:
                 report_kept_folder(folder, errno.errorcode.get(error.errno, "unknown"))
             return
         folder_log.info("event=folder_pruned path=%s", json.dumps("/".join(folder)))
 
 
-def sweep_empty_folders(settle=FOLDER_SETTLE_SECONDS):
+def settled_folders(settle=FOLDER_SETTLE_SECONDS):
     cutoff = time.time() - settle
+    found = {"seen": set(), "settled": set(), "empty": [], "hidden": []}
     pending = [[]]
     while pending:
         parts = pending.pop()
@@ -748,11 +775,26 @@ def sweep_empty_folders(settle=FOLDER_SETTLE_SECONDS):
         pending.extend(parts + [name] for name, folder in children if folder and not name.startswith("."))
         if not parts:
             continue
-        if not children:
-            if max(changed.st_mtime, changed.st_ctime) <= cutoff:
-                prune_empty_folders(parts)
-        elif hidden_only([name for name, _ in children]):
-            report_kept_folder(parts, "hidden_entries")
+        found["seen"].add("/".join(parts))
+        if max(changed.st_mtime, changed.st_ctime) <= cutoff:
+            found["settled"].add(tuple(parts))
+            if not children:
+                found["empty"].append(parts)
+        if hidden_only([name for name, _ in children]):
+            found["hidden"].append(parts)
+    return found
+
+
+def prune_settled_folders(found):
+    reported_folders.intersection_update({record for record in reported_folders if record[0] in found["seen"]})
+    for parts in found["hidden"]:
+        report_hidden_entries(parts)
+    for parts in found["empty"]:
+        prune_empty_folders(parts, found["settled"])
+
+
+def sweep_empty_folders(settle=FOLDER_SETTLE_SECONDS):
+    prune_settled_folders(settled_folders(settle))
 
 
 def move(path, destination, expected):

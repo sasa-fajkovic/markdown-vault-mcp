@@ -540,28 +540,32 @@ def check_directory_sync(root):
 
 
 def check_folder_sweep(root):
-    held, naps = [], []
+    scans, held, naps = [], [], []
     (root / "Emptied/Sub").mkdir(parents=True)
     (root / "Kept").mkdir()
     (root / "Kept/Note.md").write_text("kept\n")
-    sweep = files.sweep_empty_folders
+    discover, prune = files.settled_folders, files.prune_settled_folders
 
-    def sweeping():
-        held.append(server.write_lock.locked())
-        if len(held) == 1:
+    def discovering():
+        scans.append(server.write_lock.locked())
+        if len(scans) == 1:
             raise OSError("fixture sweep failure")
-        sweep(settle=0)
+        return discover(settle=0)
+
+    def pruning(found):
+        held.append(server.write_lock.locked())
+        prune(found)
 
     def nap(seconds):
         naps.append(seconds)
         if len(naps) == 2:
             raise KeyboardInterrupt
 
-    with (patch.object(files, "sweep_empty_folders", sweeping), patch.object(server.time, "sleep", nap),
-          patch.object(files.folder_log, "exception") as failed):
+    with (patch.object(files, "settled_folders", discovering), patch.object(files, "prune_settled_folders", pruning),
+          patch.object(server.time, "sleep", nap), patch.object(files.folder_log, "exception") as failed):
         rejected(KeyboardInterrupt, "", server.sweep_folders)
-    assert held == [True, True] and naps == [files.FOLDER_SETTLE_SECONDS] * 2 and failed.call_count == 1
-    assert not server.write_lock.locked()
+    assert scans == [False, False] and held == [True] and failed.call_count == 1
+    assert naps == [files.FOLDER_SETTLE_SECONDS] * 2 and not server.write_lock.locked()
     assert sorted(item.name for item in root.iterdir()) == ["Kept"] and (root / "Kept/Note.md").read_text() == "kept\n"
 
 

@@ -809,8 +809,9 @@ def restore_file(restore_id: str) -> dict:
 def sweep_folders():
     while True:
         try:
+            found = files.settled_folders()
             with write_lock:
-                files.sweep_empty_folders()
+                files.prune_settled_folders(found)
         except Exception:
             files.folder_log.exception("event=folder_sweep_failed")
         time.sleep(files.FOLDER_SETTLE_SECONDS)

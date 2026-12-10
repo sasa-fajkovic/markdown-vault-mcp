@@ -88,6 +88,15 @@ def test_delete_retry_after_the_prune_confirms_again(vault):
     assert files.trash(path, revision, remote) == receipt and visible(vault) == []
 
 
+def test_delete_retry_keeps_a_folder_created_after_the_prune(vault):
+    path = "Area/Sub/Note.md"
+    revision = saved(vault, path)
+    remote = Remote(vault, path)
+    receipt = files.trash(path, revision, remote)
+    (vault / "Area").mkdir()
+    assert files.trash(path, revision, remote) == receipt and visible(vault) == ["Area/"]
+
+
 def test_move_prunes_the_source_tree_and_keeps_the_destination(vault):
     revision = saved(vault, "Old/Sub/Deep/Note.md")
     moved = files.move("Old/Sub/Deep/Note.md", "New/Sub/Note.md", revision)
@@ -217,3 +226,67 @@ def test_listings_hide_folders_with_no_files_below_them(vault):
         "Shown", "Shown/Attachments", "Shown/Attachments/plot.bin", "Shown/Deep", "Shown/Deep/Down",
         "Shown/Deep/Down/Note.md"]
     assert list(files.folder_tree("Leftover", True)) == [] and files.list_folder("Leftover") == []
+
+
+def changed(folder):
+    info = folder.stat()
+    return max(info.st_mtime, info.st_ctime)
+
+
+def test_sweep_stops_at_a_parent_that_changed_within_the_settle_time(vault):
+    (vault / "Parent/Old/Deep").mkdir(parents=True)
+    settled = changed(vault / "Parent/Old")
+    while changed(vault / "Parent") <= settled:
+        (vault / "Parent/Note.md").write_text(TEXT)
+        (vault / "Parent/Note.md").unlink()
+    cutoff = (settled + changed(vault / "Parent")) / 2
+    with patch.object(files, "time", SimpleNamespace(time=lambda: cutoff)):
+        files.sweep_empty_folders(settle=0)
+    assert visible(vault) == ["Parent/"]
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == []
+
+
+def test_sweep_forgets_reports_for_folders_that_are_gone(vault, caplog):
+    (vault / "Quiet").mkdir()
+    (vault / "Quiet/.keep").write_text("hidden\n")
+    with caplog.at_level(logging.WARNING, "notes.folders"):
+        files.sweep_empty_folders(settle=0)
+        (vault / "Quiet/.keep").unlink()
+        files.sweep_empty_folders(settle=0)
+        assert visible(vault) == [] and files.reported_folders == {("Quiet", "hidden_entries")}
+        files.sweep_empty_folders(settle=0)
+        assert files.reported_folders == set()
+        (vault / "Quiet").mkdir()
+        (vault / "Quiet/.keep").write_text("hidden\n")
+        files.sweep_empty_folders(settle=0)
+    assert kept_folders(caplog) == ['event=folder_prune_stopped path="Quiet" reason=hidden_entries'] * 2
+
+
+def nested(vault, names, file_name):
+    fd = os.open(vault, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in names:
+            os.mkdir(name, dir_fd=fd)
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        os.close(os.open(file_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
+    finally:
+        os.close(fd)
+
+
+def test_listings_hide_a_folder_whose_only_file_is_past_the_path_limit(vault):
+    nested(vault, ["Long", *["d" * 250] * 16], "n" * 100 + ".md")
+    saved(vault, "Short/Note.md")
+    assert files.list_folder("") == ["Short/"]
+    assert [item["path"] for item in files.folder_tree("", True)] == ["Short", "Short/Note.md"]
+
+
+def test_a_recursive_listing_checks_each_folder_for_files_once(vault):
+    depth = 60
+    nested(vault, ["d"] * depth, "Note.md")
+    with patch.object(files, "listed_folders", wraps=files.listed_folders) as probes:
+        listed = [item["path"] for item in files.folder_tree("", True)]
+    assert listed == ["/".join(["d"] * count) for count in range(1, depth + 1)] + ["/".join(["d"] * depth + ["Note.md"])]
+    assert probes.call_count == depth
