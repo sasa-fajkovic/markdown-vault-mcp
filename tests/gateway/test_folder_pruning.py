@@ -95,6 +95,8 @@ def test_delete_retry_keeps_a_folder_created_after_the_prune(vault):
     receipt = files.trash(path, revision, remote)
     (vault / "Area").mkdir()
     assert files.trash(path, revision, remote) == receipt and visible(vault) == ["Area/"]
+    (vault / "Area/Sub").mkdir()
+    assert files.trash(path, revision, remote) == receipt and visible(vault) == ["Area/", "Area/Sub/"]
 
 
 def test_move_prunes_the_source_tree_and_keeps_the_destination(vault):
@@ -219,13 +221,13 @@ def test_listings_hide_folders_with_no_files_below_them(vault):
         (vault / folder).mkdir(parents=True)
     (vault / "Shown/Hidden only").mkdir()
     (vault / "Shown/Hidden only/.keep").write_text("hidden\n")
-    assert files.list_folder("") == ["Shown/"]
-    assert files.list_folder("Shown") == ["Shown/Attachments/", "Shown/Deep/"]
+    assert list(files.list_folder("")) == ["Shown/"]
+    assert list(files.list_folder("Shown")) == ["Shown/Attachments/", "Shown/Deep/"]
     assert [item["path"] for item in files.folder_tree("", False)] == ["Shown"]
     assert [item["path"] for item in files.folder_tree("", True)] == [
         "Shown", "Shown/Attachments", "Shown/Attachments/plot.bin", "Shown/Deep", "Shown/Deep/Down",
         "Shown/Deep/Down/Note.md"]
-    assert list(files.folder_tree("Leftover", True)) == [] and files.list_folder("Leftover") == []
+    assert list(files.folder_tree("Leftover", True)) == [] and list(files.list_folder("Leftover")) == []
 
 
 def changed(folder):
@@ -279,14 +281,52 @@ def nested(vault, names, file_name):
 def test_listings_hide_a_folder_whose_only_file_is_past_the_path_limit(vault):
     nested(vault, ["Long", *["d" * 250] * 16], "n" * 100 + ".md")
     saved(vault, "Short/Note.md")
-    assert files.list_folder("") == ["Short/"]
+    assert list(files.list_folder("")) == ["Short/"]
     assert [item["path"] for item in files.folder_tree("", True)] == ["Short", "Short/Note.md"]
 
 
-def test_a_recursive_listing_checks_each_folder_for_files_once(vault):
+def test_a_recursive_listing_reads_each_folder_once_to_look_for_files(vault):
     depth = 60
     nested(vault, ["d"] * depth, "Note.md")
-    with patch.object(files, "listed_folders", wraps=files.listed_folders) as probes:
+    with patch.object(files.os, "scandir", wraps=os.scandir) as scans:
         listed = [item["path"] for item in files.folder_tree("", True)]
     assert listed == ["/".join(["d"] * count) for count in range(1, depth + 1)] + ["/".join(["d"] * depth + ["Note.md"])]
-    assert probes.call_count == depth
+    assert scans.call_count <= 2 * depth + 2
+    with patch.object(files.os, "open", wraps=os.open) as opens:
+        assert list(files.list_folder("")) == ["d/"]
+    assert opens.call_count <= depth + 4
+
+
+def test_listings_look_for_files_only_in_folders_the_page_can_return(vault):
+    for index in range(20):
+        saved(vault, f"Many/Folder {index:02}/Note.md")
+    with patch.object(files, "finds_file", wraps=files.finds_file) as probes:
+        assert list(files.list_folder("Many", after="Many/Folder 18/")) == ["Many/Folder 19/"]
+        assert probes.call_count == 1
+        assert [item["path"] for item in files.folder_tree("Many", False, after="Many/Folder 18")] == ["Many/Folder 19"]
+        assert probes.call_count == 2
+        first = next(iter(files.folder_tree("Many", True)))
+        assert first["path"] == "Many/Folder 00" and probes.call_count == 3
+
+
+def test_sweep_leaves_a_folder_replaced_after_the_scan(vault):
+    (vault / "Swapped/Sub").mkdir(parents=True)
+    (vault / "Touched").mkdir()
+    found = files.settled_folders(settle=0)
+    (vault / "Swapped/Sub").rmdir()
+    (vault / "Swapped/Sub").mkdir()
+    (vault / "Touched/Note.md").write_text(TEXT)
+    (vault / "Touched/Note.md").unlink()
+    files.prune_settled_folders(found)
+    assert visible(vault) == ["Swapped/", "Swapped/Sub/", "Touched/"]
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == []
+
+
+def test_sweep_tries_a_shared_parent_once(vault):
+    for index in range(30):
+        (vault / f"Shared/Empty {index:02}").mkdir(parents=True)
+    saved(vault, "Shared/Note.md")
+    with patch.object(files, "report_hidden_entries", wraps=files.report_hidden_entries) as kept:
+        files.sweep_empty_folders(settle=0)
+    assert visible(vault) == ["Shared/", "Shared/Note.md"] and kept.call_count == 1
