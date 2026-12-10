@@ -15,7 +15,7 @@ import time
 import unicodedata
 import uuid
 import zipfile
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 import config
 import vaults
@@ -783,9 +783,10 @@ def prune_empty_folders(parts, expected=None):
     budget = FOLDER_PRUNE_BUDGET
     for depth in range(len(parts), 0, -1):
         budget -= depth
-        if budget < 0 or not remove_folder(parts[:depth], expected):
+        removed = budget >= 0 and remove_folder(parts[:depth], expected)
+        if not removed:
             return
-        expected = None
+        expected = removed[1]
 
 
 def settled_folders(settle=FOLDER_SETTLE_SECONDS):
@@ -813,7 +814,7 @@ def settled_folders(settle=FOLDER_SETTLE_SECONDS):
 def prune_settled_folders(found):
     reported_folders.intersection_update({record for record in reported_folders if record[0] in found["seen"]})
     for parts in found["hidden"]:
-        report_hidden_entries(parts)
+        report_kept_folder(parts, "hidden_entries")
     settled, entries = found["settled"], found["entries"]
     queued = set(found["empty"])
     budget = FOLDER_SWEEP_BUDGET
@@ -848,8 +849,7 @@ def move(path, destination, expected):
             os.fsync(dest_fd)
             os.fsync(source_fd)
             _, moved = snapshot(dest_fd, dest, agent=True)
-        left = folder_identity(source_fd)
-    prune_empty_folders(path_parts(path)[:-1], left)
+        prune_empty_folders(path_parts(path)[:-1], folder_identity(source_fd))
     return {"path": destination, "revision": moved}
 
 
@@ -882,7 +882,7 @@ def refreshed_base(archive, ticket, path, base_revision, observer):
 def trash(path, expected, observer):
     path_parts(path)
     (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
-    with directory([".brain-mcp-trash"]) as archive:
+    with directory([".brain-mcp-trash"]) as archive, ExitStack() as held:
         fcntl.flock(archive, fcntl.LOCK_EX)
         ticket = delete_ticket(archive, path, expected)
         metadata = ticket + ".json"
@@ -936,7 +936,8 @@ def trash(path, expected, observer):
                     changed = snapshot(fd, name, agent=True)[1] != expected
                     if changed and not observer("/status", path=path).get("remote_deleted"):
                         raise FileChanged()
-                    left = folder_identity(fd)
+                    left = os.dup(fd)
+                    held.callback(os.close, left)
             except FileNotFoundError:
                 left = None
             if record is not None:
@@ -950,8 +951,8 @@ def trash(path, expected, observer):
                 with parent(path) as (fd, name):
                     _, current = snapshot(fd, name, agent=True)
             except FileNotFoundError:
-                if left:
-                    prune_empty_folders(path_parts(path)[:-1], left)
+                if left is not None:
+                    prune_empty_folders(path_parts(path)[:-1], folder_identity(left))
                 return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
             if current != expected or time.monotonic() >= deadline:
                 return {**receipt, "sync_status": "remote_confirmed_check_mirror", "remote_revision": remote}

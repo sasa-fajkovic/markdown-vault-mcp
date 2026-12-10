@@ -404,6 +404,31 @@ def test_delete_keeps_a_folder_that_replaced_the_one_the_note_was_in(vault):
     assert visible(vault) == ["Area/", "Area/Sub/"]
 
 
+def test_prune_stops_at_a_parent_replaced_after_its_child_was_removed(vault):
+    path = "Old/Sub/Note.md"
+    revision = saved(vault, path)
+
+    def replacing(name, *, dir_fd, rmdir=os.rmdir):
+        rmdir(name, dir_fd=dir_fd)
+        if name == "Sub":
+            os.rename(vault / "Old", vault / ".old")
+            (vault / "Old").mkdir()
+
+    with patch.object(files.os, "rmdir", replacing):
+        assert files.trash(path, revision, Remote(vault, path))["sync_status"] == "confirmed"
+    assert visible(vault) == ["Old/"]
+
+
+def test_sweep_reports_hidden_only_folders_without_reading_them_again(vault, caplog):
+    (vault / "Quiet").mkdir()
+    (vault / "Quiet/.keep").write_text("hidden\n")
+    found = files.settled_folders(settle=0)
+    with caplog.at_level(logging.WARNING, "notes.folders"), patch.object(files.os, "open", wraps=os.open) as opens:
+        files.prune_settled_folders(found)
+    assert kept_folders(caplog) == ['event=folder_prune_stopped path="Quiet" reason=hidden_entries']
+    assert opens.call_count == 0
+
+
 def test_listings_do_not_open_a_folder_link_to_look_for_files(vault, tmp_path_factory):
     (vault / "Linked").mkdir()
     (vault / "Linked/Link").symlink_to(tmp_path_factory.mktemp("target"), target_is_directory=True)
