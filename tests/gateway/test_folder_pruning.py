@@ -1,0 +1,219 @@
+import hashlib
+import itertools
+import logging
+import os
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+os.environ.update(VAULT_OWNER="owner", MCP_PUBLIC_URL="https://notes.example.test")
+
+import files
+import vaults
+
+TEXT = "plan\n"
+
+
+class Remote:
+    def __init__(self, vault, path, mirror=True):
+        self.vault, self.path, self.mirror, self.deleted = vault, path, mirror, False
+
+    def __call__(self, endpoint, *, payload=None, **params):
+        if endpoint == "/status":
+            return {"remote_deleted": self.deleted}
+        if endpoint == "/delete-base":
+            return {"ready": True, "revision": "1-first"}
+        assert endpoint == "/delete" and payload == {"path": self.path, "revision": "1-first"}
+        self.deleted = True
+        if self.mirror:
+            (self.vault / self.path).unlink()
+        return {"remote_revision": "2-deleted"}
+
+
+@pytest.fixture
+def vault(tmp_path):
+    with patch.object(vaults, "root", return_value=tmp_path), patch.object(files, "reported_folders", set()):
+        yield tmp_path
+
+
+def saved(vault, path, text=TEXT):
+    (vault / path).parent.mkdir(parents=True, exist_ok=True)
+    (vault / path).write_text(text)
+    with files.parent(path) as (fd, name):
+        return files.snapshot(fd, name, agent=True)[1]
+
+
+def deleted(vault, path, mirror=True):
+    return files.trash(path, saved(vault, path), Remote(vault, path, mirror))
+
+
+def visible(vault):
+    return sorted(str(item.relative_to(vault)) + ("/" if item.is_dir() else "") for item in vault.rglob("*")
+                  if not any(part.startswith(".") for part in item.relative_to(vault).parts))
+
+
+def kept_folders(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.name == "notes.folders" and record.levelno == logging.WARNING]
+
+
+def fast_clock():
+    return patch.object(files, "time", SimpleNamespace(monotonic=itertools.count(0, 10).__next__,
+                                                       sleep=lambda seconds: None, time=time.time))
+
+
+def test_delete_prunes_nested_empty_parents(vault):
+    saved(vault, "Area/Keep.md")
+    receipt = deleted(vault, "Area/Topic/Deep/Note.md")
+    assert receipt["sync_status"] == "confirmed"
+    assert visible(vault) == ["Area/", "Area/Keep.md"]
+
+
+def test_delete_of_the_last_file_keeps_the_vault_root(vault):
+    assert deleted(vault, "Area/Topic/Note.md")["sync_status"] == "confirmed"
+    assert visible(vault) == [] and vault.is_dir()
+    assert deleted(vault, "Note.md")["sync_status"] == "confirmed"
+    files.prune_empty_folders([])
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == [] and vault.is_dir()
+
+
+def test_delete_retry_after_the_prune_confirms_again(vault):
+    path = "Area/Topic/Note.md"
+    revision = saved(vault, path)
+    remote = Remote(vault, path)
+    receipt = files.trash(path, revision, remote)
+    assert files.trash(path, revision, remote) == receipt and visible(vault) == []
+
+
+def test_move_prunes_the_source_tree_and_keeps_the_destination(vault):
+    revision = saved(vault, "Old/Sub/Deep/Note.md")
+    moved = files.move("Old/Sub/Deep/Note.md", "New/Sub/Note.md", revision)
+    assert moved["path"] == "New/Sub/Note.md"
+    assert visible(vault) == ["New/", "New/Sub/", "New/Sub/Note.md"]
+    assert (vault / "New/Sub/Note.md").read_text() == TEXT
+
+
+def test_move_keeps_source_folders_that_still_hold_something(vault):
+    saved(vault, "Box/Other.md")
+    files.move("Box/Sub/Note.md", "Box/Sub/Inner/Note.md", saved(vault, "Box/Sub/Note.md"))
+    assert visible(vault) == ["Box/", "Box/Other.md", "Box/Sub/", "Box/Sub/Inner/", "Box/Sub/Inner/Note.md"]
+    files.move("Box/Sub/Inner/Note.md", "Box/Note.md", saved(vault, "Box/Sub/Inner/Note.md"))
+    assert visible(vault) == ["Box/", "Box/Note.md", "Box/Other.md"]
+
+
+def test_a_folder_that_gets_a_file_during_the_prune_survives(vault, caplog):
+    revision = saved(vault, "Busy/Sub/Note.md")
+    remove = os.rmdir
+
+    def arriving(name, *, dir_fd):
+        folder = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
+        try:
+            os.close(os.open("Arrived.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
+        finally:
+            os.close(folder)
+        remove(name, dir_fd=dir_fd)
+
+    with patch.object(files.os, "rmdir", arriving), caplog.at_level(logging.INFO, "notes.folders"):
+        files.move("Busy/Sub/Note.md", "Elsewhere/Note.md", revision)
+    assert visible(vault) == ["Busy/", "Busy/Sub/", "Busy/Sub/Arrived.md", "Elsewhere/", "Elsewhere/Note.md"]
+    assert not [record for record in caplog.records if record.name == "notes.folders"]
+
+
+def test_folders_that_hold_only_hidden_files_are_kept_and_logged(vault, caplog):
+    revision = saved(vault, "Desk/Tray/Note.md")
+    (vault / "Desk/Tray/.keep").write_text("hidden\n")
+    with caplog.at_level(logging.WARNING, "notes.folders"):
+        files.move("Desk/Tray/Note.md", "Shelf/Note.md", revision)
+        assert kept_folders(caplog) == ['event=folder_prune_stopped path="Desk/Tray" reason=hidden_entries']
+        files.sweep_empty_folders(settle=0)
+        files.sweep_empty_folders(settle=0)
+    assert kept_folders(caplog) == ['event=folder_prune_stopped path="Desk/Tray" reason=hidden_entries']
+    assert (vault / "Desk/Tray/.keep").read_text() == "hidden\n"
+    assert visible(vault) == ["Desk/", "Desk/Tray/", "Shelf/", "Shelf/Note.md"]
+
+
+def test_sweep_logs_a_folder_that_holds_only_hidden_files_once(vault, caplog):
+    (vault / "Quiet/Sub").mkdir(parents=True)
+    (vault / "Quiet/Sub/.keep").write_text("hidden\n")
+    with caplog.at_level(logging.WARNING, "notes.folders"):
+        files.sweep_empty_folders(settle=0)
+        files.sweep_empty_folders(settle=0)
+    assert kept_folders(caplog) == ['event=folder_prune_stopped path="Quiet/Sub" reason=hidden_entries']
+    assert (vault / "Quiet/Sub/.keep").exists()
+
+
+def test_a_restored_file_recreates_its_folders(vault):
+    path = "Area/Topic/Deep/Note.md"
+    receipt = deleted(vault, path)
+    assert visible(vault) == []
+    restored = files.restore(receipt["restore_id"], lambda target: {"remote_deleted": True}, path, lambda target: None)
+    assert restored == {"path": path, "status": "restored"}
+    assert (vault / path).read_text() == TEXT
+    assert visible(vault) == ["Area/", "Area/Topic/", "Area/Topic/Deep/", path]
+
+
+def test_sweep_prunes_folders_the_mirror_emptied(vault, caplog):
+    saved(vault, "Kept/Note.md")
+    for path in ("Moved/On/A/Device/Note.md", "Moved/On/Another.md"):
+        saved(vault, path)
+        (vault / path).unlink()
+    with caplog.at_level(logging.INFO, "notes.folders"):
+        files.sweep_empty_folders()
+        assert visible(vault) == ["Kept/", "Kept/Note.md", "Moved/", "Moved/On/", "Moved/On/A/", "Moved/On/A/Device/"]
+        files.sweep_empty_folders(settle=0)
+    assert visible(vault) == ["Kept/", "Kept/Note.md"]
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.INFO] == [
+        f"event=folder_pruned path=\"{path}\"" for path in ("Moved/On/A/Device", "Moved/On/A", "Moved/On", "Moved")]
+
+
+def test_sweep_prunes_after_a_delete_the_mirror_applied_late(vault):
+    path = "Late/Sub/Note.md"
+    with fast_clock():
+        receipt = deleted(vault, path, mirror=False)
+    assert receipt["sync_status"] == "remote_confirmed_check_mirror" and (vault / path).exists()
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == ["Late/", "Late/Sub/", path]
+    (vault / path).unlink()
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == []
+
+
+def test_pruning_leaves_dot_folders_and_their_contents_alone(vault):
+    for folder in (".brain-mcp-trash", ".obsidian/plugins/empty", "Notes/.hidden"):
+        (vault / folder).mkdir(parents=True)
+    files.prune_empty_folders([".obsidian", "plugins", "empty"])
+    files.prune_empty_folders(["Notes", ".hidden"])
+    files.sweep_empty_folders(settle=0)
+    assert sorted(str(item.relative_to(vault)) for item in vault.rglob("*")) == [
+        ".brain-mcp-trash", ".obsidian", ".obsidian/plugins", ".obsidian/plugins/empty", "Notes", "Notes/.hidden"]
+
+
+def test_pruning_never_removes_a_file_or_a_symbolic_link(vault):
+    (vault / "Real").mkdir()
+    (vault / "Link").symlink_to("Real", target_is_directory=True)
+    (vault / "Plain").write_text("a file\n")
+    digest = hashlib.sha256((vault / "Plain").read_bytes()).hexdigest()
+    files.prune_empty_folders(["Link"])
+    files.prune_empty_folders(["Plain"])
+    files.prune_empty_folders(["Plain", "Below"])
+    assert (vault / "Link").is_symlink() and (vault / "Real").is_dir()
+    assert hashlib.sha256((vault / "Plain").read_bytes()).hexdigest() == digest
+
+
+def test_listings_hide_folders_with_no_files_below_them(vault):
+    saved(vault, "Shown/Deep/Down/Note.md")
+    saved(vault, "Shown/Attachments/plot.bin")
+    for folder in ("Leftover", "Shown/Leftover/Nested", "Shown/Deep/Leftover"):
+        (vault / folder).mkdir(parents=True)
+    (vault / "Shown/Hidden only").mkdir()
+    (vault / "Shown/Hidden only/.keep").write_text("hidden\n")
+    assert files.list_folder("") == ["Shown/"]
+    assert files.list_folder("Shown") == ["Shown/Attachments/", "Shown/Deep/"]
+    assert [item["path"] for item in files.folder_tree("", False)] == ["Shown"]
+    assert [item["path"] for item in files.folder_tree("", True)] == [
+        "Shown", "Shown/Attachments", "Shown/Attachments/plot.bin", "Shown/Deep", "Shown/Deep/Down",
+        "Shown/Deep/Down/Note.md"]
+    assert list(files.folder_tree("Leftover", True)) == [] and files.list_folder("Leftover") == []

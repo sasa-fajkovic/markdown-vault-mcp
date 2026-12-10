@@ -495,7 +495,7 @@ def check_directory_sync(root):
         sync(fd)
 
     def durable(folder, name, present=True):
-        identity = (root / folder).stat().st_ino
+        identity = folder if isinstance(folder, int) else (root / folder).stat().st_ino
         return any(inode == identity and (name in names) == present
                    and not any(entry.startswith(".brain-write-") for entry in names) for inode, names in synced)
 
@@ -507,9 +507,11 @@ def check_directory_sync(root):
         edited = server.edit_file("Durable/New/Note.md", created["revision"], "second\n")
     assert durable("Durable/New", "Note.md")
     synced.clear()
+    source = (root / "Durable/New").stat().st_ino
     with patch.object(files.os, "fsync", side_effect=record):
         server.move_file("Durable/New/Note.md", "Durable/Other/Moved.md", edited["revision"])
-    assert durable("Durable/Other", "Moved.md") and durable("Durable/New", "Note.md", present=False)
+    assert durable("Durable/Other", "Moved.md") and durable(source, "Note.md", present=False)
+    assert durable("Durable", "New", present=False) and not (root / "Durable/New").exists()
 
     def failing(folder):
         identity = (root / folder).stat().st_ino
@@ -535,6 +537,32 @@ def check_directory_sync(root):
                  "Failing/Target/Moved.md", edited)
     assert (root / "Failing/Target/Moved.md").read_text() == "edited\n" and not (root / "Failing/Created.md").exists()
     assert not [item for item in root.rglob(".brain-write-*")]
+
+
+def check_folder_sweep(root):
+    held, naps = [], []
+    (root / "Emptied/Sub").mkdir(parents=True)
+    (root / "Kept").mkdir()
+    (root / "Kept/Note.md").write_text("kept\n")
+    sweep = files.sweep_empty_folders
+
+    def sweeping():
+        held.append(server.write_lock.locked())
+        if len(held) == 1:
+            raise OSError("fixture sweep failure")
+        sweep(settle=0)
+
+    def nap(seconds):
+        naps.append(seconds)
+        if len(naps) == 2:
+            raise KeyboardInterrupt
+
+    with (patch.object(files, "sweep_empty_folders", sweeping), patch.object(server.time, "sleep", nap),
+          patch.object(files.folder_log, "exception") as failed):
+        rejected(KeyboardInterrupt, "", server.sweep_folders)
+    assert held == [True, True] and naps == [files.FOLDER_SETTLE_SECONDS] * 2 and failed.call_count == 1
+    assert not server.write_lock.locked()
+    assert sorted(item.name for item in root.iterdir()) == ["Kept"] and (root / "Kept/Note.md").read_text() == "kept\n"
 
 
 def check_write_support(root):
@@ -1066,9 +1094,10 @@ def check_folder_names(root):
     first = server.create_file("Folders/Sub/A.md", "A\n")["revision"]
     rejected(ValueError, renamed, server.move_file, "Folders/Sub/A.md", "Folders/SUB/A.md", first)
     interim = server.move_file("Folders/Sub/A.md", "Folders/Tmp/A.md", first)
-    assert (root / "Folders/Sub").is_dir()
+    assert not (root / "Folders/Sub").exists()
+    (root / "Folders/Sub").mkdir()
     server.move_file(interim["path"], "Folders/SUB/A.md", interim["revision"])
-    assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["SUB", "Tmp"]
+    assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["SUB"]
     rejected(ValueError, "file changed", server.move_file, "Folders/Stale.md", "Folders/Newdir/Stale.md", "v2-stale")
     assert not (root / "Folders/Newdir").exists()
     server.create_file("Folders/NEWDIR/y.md", "y\n")
@@ -1086,7 +1115,7 @@ def check_folder_names(root):
     server.move_file("Folders/Sib/a.md", "Folders/Sib/a2.md", server.read_file("Folders/Sib/a.md")["revision"])
     server.move_file("Folders/sib/b.md", "Folders/Sib/b2.md", server.read_file("Folders/sib/b.md")["revision"])
     server.create_file("Folders/Sib/new.md", "New\n")
-    assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["NEWDIR", "SUB", "Sib", "Tmp"]
+    assert sorted(p.name for p in (root / "Folders").iterdir() if p.is_dir()) == ["NEWDIR", "SUB", "Sib"]
     (root / "Folders/Kind").mkdir()
     (root / "Folders/kind").write_text("kind\n")
     rejected(ValueError, "Folders/Kind and Folders/kind " + both, server.create_file, "Folders/Kind/new.md", "New\n")
@@ -1322,6 +1351,7 @@ class TestSharedVault:
     check_archive_format, check_directory_sync, check_write_support, check_write_support_errors,
     check_write_support_collisions, check_startup_probe, check_outlines, check_section_boundaries, check_tables,
     check_stale_revisions, check_delete_retries, check_instruction_race, check_unreadable_entries, check_edit_purge,
+    check_folder_sweep,
 ), ids=lambda check: check.__name__.removeprefix("check_"))
 def test_isolated_vault(check, scratch):
     for operation in policy.OPERATIONS:

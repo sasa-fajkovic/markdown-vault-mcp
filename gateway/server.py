@@ -247,6 +247,9 @@ tool_audit = logging.getLogger("notes.audit")
 tool_audit.addHandler(audit_handler)
 tool_audit.setLevel(logging.INFO)
 tool_audit.propagate = False
+files.folder_log.addHandler(audit_handler)
+files.folder_log.setLevel(logging.INFO)
+files.folder_log.propagate = False
 AUDITED_ARGUMENTS = ("path", "destination", "folder", "restore_id", "entry_id", "section_id", "revision", "revisions")
 MEASURED_ARGUMENTS = {"query": "query_chars", "content": "content_chars"}
 AUDITED_RESULTS = {"restore_id": "restore_id", "revision": "result_revision", "remote_revision": "remote_revision",
@@ -803,9 +806,20 @@ def restore_file(restore_id: str) -> dict:
         return files.restore(restore_id, conflicts.guard, path, lambda target: conflicts.claim_name(target, source=target))
 
 
+def sweep_folders():
+    while True:
+        try:
+            with write_lock:
+                files.sweep_empty_folders()
+        except Exception:
+            files.folder_log.exception("event=folder_sweep_failed")
+        time.sleep(files.FOLDER_SETTLE_SECONDS)
+
+
 if __name__ == "__main__":
     files.check_write_support()
     metrics.start()
+    threading.Thread(target=sweep_folders, daemon=True, name="folder-sweep").start()
     if isinstance(auth, LocalAuth) and auth.owner_origin:
         start_owner_server(auth, oauth_middleware())
     mcp.run(transport="http", host="0.0.0.0", port=8080,

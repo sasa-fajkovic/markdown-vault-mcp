@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import stat
@@ -53,6 +54,11 @@ NAME_TOO_LONG = f"Use file and folder names of at most {MAX_NAME_BYTES} bytes in
 IRREGULAR = "Expected a regular file of at most 4 MiB"
 TOO_LARGE = "File exceeds 4 MiB"
 UNKNOWN_RESTORE = "No deleted file has this restore ID."
+FOLDER_SETTLE_SECONDS = 60
+FOLDER_IN_USE = {errno.ENOTEMPTY, errno.EEXIST}
+NOT_A_FOLDER = {errno.ENOTDIR, errno.ELOOP}
+folder_log = logging.getLogger("notes.folders")
+reported_folders = set()
 
 
 class FileChanged(ValueError):
@@ -200,6 +206,26 @@ def addressable(name):
     return True
 
 
+def holds_file(parts):
+    pending = [parts]
+    while pending:
+        current = pending.pop()
+        try:
+            with directory(current) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    if not addressable(entry.name):
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(current + [entry.name])
+        except OSError as error:
+            if error.errno in DESCRIPTORS_EXHAUSTED:
+                raise
+            return True
+    return False
+
+
 def list_folder(folder, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
@@ -209,7 +235,8 @@ def list_folder(folder, after=None):
             if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
                 continue
             if child.is_dir(follow_symlinks=False):
-                entries.append(prefix + child.name + "/")
+                if holds_file(parts + [child.name]):
+                    entries.append(prefix + child.name + "/")
             elif child.is_file(follow_symlinks=False):
                 entries.append(prefix + child.name)
     return [entry for entry in sorted(entries) if after is None or entry > after]
@@ -227,7 +254,8 @@ def folder_tree(folder, recursive, after=None):
                 if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    result.append((entry.name, "folder"))
+                    if holds_file(parts + [entry.name]):
+                        result.append((entry.name, "folder"))
                 elif entry.is_file(follow_symlinks=False):
                     result.append((entry.name, "file"))
         return sorted(result, reverse=True)
@@ -662,6 +690,71 @@ def scan(query=None, after=None):
         os.close(root)
 
 
+def report_kept_folder(parts, reason):
+    path = "/".join(parts)
+    if (path, reason) not in reported_folders:
+        reported_folders.add((path, reason))
+        folder_log.warning("event=folder_prune_stopped path=%s reason=%s", json.dumps(path), reason)
+
+
+def hidden_only(names):
+    return bool(names) and all(name.startswith(".") for name in names)
+
+
+def report_hidden_entries(parts):
+    try:
+        with directory(parts) as fd:
+            names = os.listdir(fd)
+    except OSError:
+        return
+    if hidden_only(names):
+        report_kept_folder(parts, "hidden_entries")
+
+
+def prune_empty_folders(parts):
+    if any(part.startswith(".") for part in parts):
+        return
+    for depth in range(len(parts), 0, -1):
+        folder = parts[:depth]
+        try:
+            with directory(folder[:-1]) as fd:
+                os.rmdir(folder[-1], dir_fd=fd)
+                os.fsync(fd)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno in FOLDER_IN_USE:
+                report_hidden_entries(folder)
+            elif error.errno not in NOT_A_FOLDER:
+                report_kept_folder(folder, errno.errorcode.get(error.errno, "unknown"))
+            return
+        folder_log.info("event=folder_pruned path=%s", json.dumps("/".join(folder)))
+
+
+def sweep_empty_folders(settle=FOLDER_SETTLE_SECONDS):
+    cutoff = time.time() - settle
+    pending = [[]]
+    while pending:
+        parts = pending.pop()
+        try:
+            with directory(parts) as fd:
+                changed = os.fstat(fd)
+                with os.scandir(fd) as entries:
+                    children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        except OSError as error:
+            if error.errno in DESCRIPTORS_EXHAUSTED:
+                raise
+            continue
+        pending.extend(parts + [name] for name, folder in children if folder and not name.startswith("."))
+        if not parts:
+            continue
+        if not children:
+            if max(changed.st_mtime, changed.st_ctime) <= cutoff:
+                prune_empty_folders(parts)
+        elif hidden_only([name for name, _ in children]):
+            report_kept_folder(parts, "hidden_entries")
+
+
 def move(path, destination, expected):
     with parent(path) as (source_fd, name):
         check(source_fd, name, expected, agent=True)
@@ -671,6 +764,7 @@ def move(path, destination, expected):
             os.fsync(dest_fd)
             os.fsync(source_fd)
             _, moved = snapshot(dest_fd, dest, agent=True)
+    prune_empty_folders(path_parts(path)[:-1])
     return {"path": destination, "revision": moved}
 
 
@@ -769,6 +863,7 @@ def trash(path, expected, observer):
                 with parent(path) as (fd, name):
                     _, current = snapshot(fd, name, agent=True)
             except FileNotFoundError:
+                prune_empty_folders(path_parts(path)[:-1])
                 return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
             if current != expected or time.monotonic() >= deadline:
                 return {**receipt, "sync_status": "remote_confirmed_check_mirror", "remote_revision": remote}
