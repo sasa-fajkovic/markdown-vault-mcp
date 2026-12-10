@@ -237,6 +237,14 @@ def remove_note(note):
     status = server.sync_status(note)
     check(not status.get("remote_document") or status.get("remote_deleted"),
           f"{note} is in CouchDB but the mirror has not written it yet")
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            server.read_file(note)
+        except FileNotFoundError:
+            break
+        check(time.monotonic() < deadline, f"The mirror did not remove {note} within 60 seconds")
+        time.sleep(1)
     try:
         with files.directory(["Examples"]) as examples:
             os.rmdir(note.split("/")[1], dir_fd=examples)
