@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import stat
@@ -14,7 +15,7 @@ import time
 import unicodedata
 import uuid
 import zipfile
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 import config
 import vaults
@@ -53,6 +54,13 @@ NAME_TOO_LONG = f"Use file and folder names of at most {MAX_NAME_BYTES} bytes in
 IRREGULAR = "Expected a regular file of at most 4 MiB"
 TOO_LARGE = "File exceeds 4 MiB"
 UNKNOWN_RESTORE = "No deleted file has this restore ID."
+FOLDER_SETTLE_SECONDS = 60
+FOLDER_PRUNE_BUDGET = 4096
+FOLDER_SWEEP_BUDGET = 65536
+FOLDER_IN_USE = {errno.ENOTEMPTY, errno.EEXIST}
+NOT_A_FOLDER = {errno.ENOTDIR, errno.ELOOP}
+folder_log = logging.getLogger("notes.folders")
+reported_folders = set()
 
 
 class FileChanged(ValueError):
@@ -200,24 +208,79 @@ def addressable(name):
     return True
 
 
+def holds_file(parts, known):
+    start = tuple(parts)
+    if start not in known:
+        known[start] = finds_file(start, known)
+    return known[start]
+
+
+def finds_file(start, known):
+    visited, unreadable = [], []
+
+    def skipped(error):
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise error
+        unreadable.append(error)
+
+    try:
+        with directory(list(start)) as top:
+            for folder, dirs, names, fd in os.fwalk(".", onerror=skipped, follow_symlinks=False, dir_fd=top):
+                current = start + tuple(folder.split("/")[1:])
+                prefix = "".join(part + "/" for part in current)
+                found = False
+                kept = []
+                for name in names:
+                    if (addressable(name) and path_bytes(prefix + name) <= MAX_PATH_BYTES
+                            and stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)):
+                        found = True
+                        break
+                for name in () if found else dirs:
+                    if (not addressable(name) or path_bytes(prefix + name) > MAX_PATH_BYTES
+                            or not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)):
+                        continue
+                    below = known.get(current + (name,))
+                    if below:
+                        found = True
+                        break
+                    if below is None:
+                        kept.append(name)
+                if found:
+                    known.update((current[:depth], True) for depth in range(len(start), len(current) + 1))
+                    return True
+                dirs[:] = kept
+                visited.append(current)
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return True
+    if unreadable:
+        return True
+    known.update(dict.fromkeys(visited, False))
+    return False
+
+
 def list_folder(folder, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
+    known = {}
     with directory(parts, agent=True) as fd, os.scandir(fd) as children:
         for child in children:
             if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
                 continue
             if child.is_dir(follow_symlinks=False):
-                entries.append(prefix + child.name + "/")
+                entries.append((prefix + child.name + "/", child.name))
             elif child.is_file(follow_symlinks=False):
-                entries.append(prefix + child.name)
-    return [entry for entry in sorted(entries) if after is None or entry > after]
+                entries.append((prefix + child.name, None))
+    return (entry for entry, name in sorted(entries)
+            if (after is None or entry > after) and (name is None or holds_file(parts + [name], known)))
 
 
 def folder_tree(folder, recursive, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     cursor = after.split("/") if after is not None else None
+    known = {}
 
     def children(parts):
         prefix = "".join(part + "/" for part in parts)
@@ -239,6 +302,8 @@ def folder_tree(folder, recursive, after=None):
             shown = cursor is None or current > cursor
             holds_cursor = recursive and kind == "folder" and cursor is not None and cursor[:len(current)] == current
             if not shown and not holds_cursor:
+                continue
+            if kind == "folder" and not holds_cursor and not holds_file(current, known):
                 continue
             path = "/".join(current)
             item = {"path": path, "type": kind}
@@ -662,6 +727,119 @@ def scan(query=None, after=None):
         os.close(root)
 
 
+def report_kept_folder(parts, reason):
+    path = "/".join(parts)
+    if (path, reason) not in reported_folders:
+        reported_folders.add((path, reason))
+        folder_log.warning("event=folder_prune_stopped path=%s reason=%s", json.dumps(path), reason)
+
+
+def hidden_only(names):
+    return bool(names) and all(name.startswith(".") for name in names)
+
+
+def report_hidden_entries(parts):
+    try:
+        with directory(parts) as fd:
+            names = os.listdir(fd)
+    except OSError:
+        return
+    if hidden_only(names):
+        report_kept_folder(parts, "hidden_entries")
+
+
+def folder_stamp(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def remove_folder(parts, expected=None):
+    try:
+        with directory(parts[:-1]) as fd:
+            before = folder_stamp(os.fstat(fd))
+            if expected is not None:
+                found = folder_stamp(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False))
+                if found[:len(expected)] != expected:
+                    return None
+            os.rmdir(parts[-1], dir_fd=fd)
+            os.fsync(fd)
+            after = folder_stamp(os.fstat(fd))
+    except OSError as error:
+        if error.errno in FOLDER_IN_USE:
+            report_hidden_entries(parts)
+        elif error.errno != errno.ENOENT and error.errno not in NOT_A_FOLDER:
+            report_kept_folder(parts, errno.errorcode.get(error.errno, "unknown"))
+        return None
+    folder_log.info("event=folder_pruned path=%s", json.dumps("/".join(parts)))
+    return before, after
+
+
+def folder_identity(fd):
+    return folder_stamp(os.fstat(fd))[:2]
+
+
+def prune_empty_folders(parts, expected=None):
+    if any(part.startswith(".") for part in parts):
+        return
+    budget = FOLDER_PRUNE_BUDGET
+    for depth in range(len(parts), 0, -1):
+        budget -= depth
+        removed = budget >= 0 and remove_folder(parts[:depth], expected)
+        if not removed:
+            return
+        expected = removed[1]
+
+
+def settled_folders(settle=FOLDER_SETTLE_SECONDS):
+    cutoff = time.time() - settle
+    found = {"seen": set(), "settled": {}, "entries": {}, "empty": [], "hidden": []}
+    with directory([]) as root:
+        for folder, dirs, names, fd in os.fwalk(".", follow_symlinks=False, dir_fd=root):
+            parts = folder.split("/")[1:]
+            children = dirs + names
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            if not parts:
+                continue
+            found["seen"].add("/".join(parts))
+            changed = os.fstat(fd)
+            if max(changed.st_mtime, changed.st_ctime) <= cutoff:
+                found["settled"][tuple(parts)] = folder_stamp(changed)
+                found["entries"][tuple(parts)] = len(children)
+                if not children:
+                    found["empty"].append(tuple(parts))
+            if hidden_only(children):
+                found["hidden"].append(parts)
+    return found
+
+
+def prune_settled_folders(found):
+    reported_folders.intersection_update({record for record in reported_folders if record[0] in found["seen"]})
+    for parts in found["hidden"]:
+        report_kept_folder(parts, "hidden_entries")
+    settled, entries = found["settled"], found["entries"]
+    queued = set(found["empty"])
+    budget = FOLDER_SWEEP_BUDGET
+    for depth in range(max(map(len, queued), default=0), 0, -1):
+        for folder in sorted(item for item in queued if len(item) == depth and item in settled):
+            budget -= depth
+            if budget < 0:
+                return
+            removed = remove_folder(list(folder), settled[folder])
+            parent = folder[:-1]
+            if not removed or parent not in settled:
+                continue
+            if removed[0] != settled[parent]:
+                del settled[parent]
+                continue
+            settled[parent] = removed[1]
+            entries[parent] -= 1
+            if not entries[parent]:
+                queued.add(parent)
+
+
+def sweep_empty_folders(settle=FOLDER_SETTLE_SECONDS):
+    prune_settled_folders(settled_folders(settle))
+
+
 def move(path, destination, expected):
     with parent(path) as (source_fd, name):
         check(source_fd, name, expected, agent=True)
@@ -671,6 +849,7 @@ def move(path, destination, expected):
             os.fsync(dest_fd)
             os.fsync(source_fd)
             _, moved = snapshot(dest_fd, dest, agent=True)
+        prune_empty_folders(path_parts(path)[:-1], folder_identity(source_fd))
     return {"path": destination, "revision": moved}
 
 
@@ -703,7 +882,7 @@ def refreshed_base(archive, ticket, path, base_revision, observer):
 def trash(path, expected, observer):
     path_parts(path)
     (vaults.root() / ".brain-mcp-trash").mkdir(mode=0o700, exist_ok=True)
-    with directory([".brain-mcp-trash"]) as archive:
+    with directory([".brain-mcp-trash"]) as archive, ExitStack() as held:
         fcntl.flock(archive, fcntl.LOCK_EX)
         ticket = delete_ticket(archive, path, expected)
         metadata = ticket + ".json"
@@ -750,14 +929,17 @@ def trash(path, expected, observer):
                 os.fsync(archive)
         try:
             remote = read_bytes(archive, ticket + ".confirmed").decode()
+            left = None
         except FileNotFoundError:
             try:
                 with parent(path) as (fd, name):
                     changed = snapshot(fd, name, agent=True)[1] != expected
                     if changed and not observer("/status", path=path).get("remote_deleted"):
                         raise FileChanged()
+                    left = os.dup(fd)
+                    held.callback(os.close, left)
             except FileNotFoundError:
-                pass
+                left = None
             if record is not None:
                 base_revision = refreshed_base(archive, ticket, path, base_revision, observer)
             remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
@@ -769,6 +951,8 @@ def trash(path, expected, observer):
                 with parent(path) as (fd, name):
                     _, current = snapshot(fd, name, agent=True)
             except FileNotFoundError:
+                if left is not None:
+                    prune_empty_folders(path_parts(path)[:-1], folder_identity(left))
                 return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
             if current != expected or time.monotonic() >= deadline:
                 return {**receipt, "sync_status": "remote_confirmed_check_mirror", "remote_revision": remote}
