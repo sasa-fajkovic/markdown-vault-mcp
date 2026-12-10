@@ -55,6 +55,8 @@ IRREGULAR = "Expected a regular file of at most 4 MiB"
 TOO_LARGE = "File exceeds 4 MiB"
 UNKNOWN_RESTORE = "No deleted file has this restore ID."
 FOLDER_SETTLE_SECONDS = 60
+FOLDER_PRUNE_BUDGET = 4096
+FOLDER_SWEEP_BUDGET = 65536
 FOLDER_IN_USE = {errno.ENOTEMPTY, errno.EEXIST}
 NOT_A_FOLDER = {errno.ENOTDIR, errno.ELOOP}
 folder_log = logging.getLogger("notes.folders")
@@ -234,7 +236,8 @@ def finds_file(start, known):
                         found = True
                         break
                 for name in () if found else dirs:
-                    if not addressable(name) or path_bytes(prefix + name) > MAX_PATH_BYTES:
+                    if (not addressable(name) or path_bytes(prefix + name) > MAX_PATH_BYTES
+                            or not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)):
                         continue
                     below = known.get(current + (name,))
                     if below:
@@ -300,7 +303,7 @@ def folder_tree(folder, recursive, after=None):
             holds_cursor = recursive and kind == "folder" and cursor is not None and cursor[:len(current)] == current
             if not shown and not holds_cursor:
                 continue
-            if kind == "folder" and not holds_file(current, known):
+            if kind == "folder" and not holds_cursor and not holds_file(current, known):
                 continue
             path = "/".join(current)
             item = {"path": path, "type": kind}
@@ -753,8 +756,10 @@ def remove_folder(parts, expected=None):
     try:
         with directory(parts[:-1]) as fd:
             before = folder_stamp(os.fstat(fd))
-            if expected is not None and folder_stamp(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)) != expected:
-                return None
+            if expected is not None:
+                found = folder_stamp(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False))
+                if found[:len(expected)] != expected:
+                    return None
             os.rmdir(parts[-1], dir_fd=fd)
             os.fsync(fd)
             after = folder_stamp(os.fstat(fd))
@@ -768,17 +773,24 @@ def remove_folder(parts, expected=None):
     return before, after
 
 
-def prune_empty_folders(parts):
+def folder_identity(fd):
+    return folder_stamp(os.fstat(fd))[:2]
+
+
+def prune_empty_folders(parts, expected=None):
     if any(part.startswith(".") for part in parts):
         return
+    budget = FOLDER_PRUNE_BUDGET
     for depth in range(len(parts), 0, -1):
-        if not remove_folder(parts[:depth]):
+        budget -= depth
+        if budget < 0 or not remove_folder(parts[:depth], expected):
             return
+        expected = None
 
 
 def settled_folders(settle=FOLDER_SETTLE_SECONDS):
     cutoff = time.time() - settle
-    found = {"seen": set(), "settled": {}, "empty": [], "hidden": []}
+    found = {"seen": set(), "settled": {}, "entries": {}, "empty": [], "hidden": []}
     with directory([]) as root:
         for folder, dirs, names, fd in os.fwalk(".", follow_symlinks=False, dir_fd=root):
             parts = folder.split("/")[1:]
@@ -790,6 +802,7 @@ def settled_folders(settle=FOLDER_SETTLE_SECONDS):
             changed = os.fstat(fd)
             if max(changed.st_mtime, changed.st_ctime) <= cutoff:
                 found["settled"][tuple(parts)] = folder_stamp(changed)
+                found["entries"][tuple(parts)] = len(children)
                 if not children:
                     found["empty"].append(tuple(parts))
             if hidden_only(children):
@@ -801,19 +814,25 @@ def prune_settled_folders(found):
     reported_folders.intersection_update({record for record in reported_folders if record[0] in found["seen"]})
     for parts in found["hidden"]:
         report_hidden_entries(parts)
-    settled = found["settled"]
+    settled, entries = found["settled"], found["entries"]
     queued = set(found["empty"])
+    budget = FOLDER_SWEEP_BUDGET
     for depth in range(max(map(len, queued), default=0), 0, -1):
         for folder in sorted(item for item in queued if len(item) == depth and item in settled):
+            budget -= depth
+            if budget < 0:
+                return
             removed = remove_folder(list(folder), settled[folder])
             parent = folder[:-1]
             if not removed or parent not in settled:
                 continue
-            if removed[0] == settled[parent]:
-                settled[parent] = removed[1]
-                queued.add(parent)
-            else:
+            if removed[0] != settled[parent]:
                 del settled[parent]
+                continue
+            settled[parent] = removed[1]
+            entries[parent] -= 1
+            if not entries[parent]:
+                queued.add(parent)
 
 
 def sweep_empty_folders(settle=FOLDER_SETTLE_SECONDS):
@@ -829,7 +848,8 @@ def move(path, destination, expected):
             os.fsync(dest_fd)
             os.fsync(source_fd)
             _, moved = snapshot(dest_fd, dest, agent=True)
-    prune_empty_folders(path_parts(path)[:-1])
+        left = folder_identity(source_fd)
+    prune_empty_folders(path_parts(path)[:-1], left)
     return {"path": destination, "revision": moved}
 
 
@@ -909,16 +929,16 @@ def trash(path, expected, observer):
                 os.fsync(archive)
         try:
             remote = read_bytes(archive, ticket + ".confirmed").decode()
-            present = False
+            left = None
         except FileNotFoundError:
             try:
                 with parent(path) as (fd, name):
                     changed = snapshot(fd, name, agent=True)[1] != expected
                     if changed and not observer("/status", path=path).get("remote_deleted"):
                         raise FileChanged()
-                present = True
+                    left = folder_identity(fd)
             except FileNotFoundError:
-                present = False
+                left = None
             if record is not None:
                 base_revision = refreshed_base(archive, ticket, path, base_revision, observer)
             remote = observer("/delete", payload={"path": path, "revision": base_revision})["remote_revision"]
@@ -930,8 +950,8 @@ def trash(path, expected, observer):
                 with parent(path) as (fd, name):
                     _, current = snapshot(fd, name, agent=True)
             except FileNotFoundError:
-                if present:
-                    prune_empty_folders(path_parts(path)[:-1])
+                if left:
+                    prune_empty_folders(path_parts(path)[:-1], left)
                 return {**receipt, "sync_status": "confirmed", "remote_revision": remote}
             if current != expected or time.monotonic() >= deadline:
                 return {**receipt, "sync_status": "remote_confirmed_check_mirror", "remote_revision": remote}

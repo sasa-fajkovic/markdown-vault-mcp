@@ -325,6 +325,7 @@ def test_listings_look_for_files_only_in_folders_the_page_can_return(vault):
         assert probes.call_count == 2
         first = next(iter(files.folder_tree("Many", True)))
         assert first["path"] == "Many/Folder 00" and probes.call_count == 3
+        assert list(files.folder_tree("", True, after="Many/Folder 19/Note.md")) == [] and probes.call_count == 3
 
 
 def touch(folder):
@@ -347,13 +348,74 @@ def test_sweep_leaves_a_folder_replaced_after_the_scan(vault):
     assert visible(vault) == []
 
 
-def test_sweep_tries_a_shared_parent_once(vault):
+def test_sweep_does_not_try_a_parent_that_held_something_else(vault):
     for index in range(30):
         (vault / f"Shared/Empty {index:02}").mkdir(parents=True)
     saved(vault, "Shared/Note.md")
-    with patch.object(files, "report_hidden_entries", wraps=files.report_hidden_entries) as kept:
+    with patch.object(files, "remove_folder", wraps=files.remove_folder) as tried:
         files.sweep_empty_folders(settle=0)
-    assert visible(vault) == ["Shared/", "Shared/Note.md"] and kept.call_count == 1
+    assert visible(vault) == ["Shared/", "Shared/Note.md"] and tried.call_count == 30
+
+
+def test_sweep_waits_a_minute_for_a_parent_the_mirror_emptied_meanwhile(vault):
+    (vault / "Parent/Empty").mkdir(parents=True)
+    saved(vault, "Parent/Note.md")
+    found = files.settled_folders(settle=0)
+
+    def emptying(name, *, dir_fd, rmdir=os.rmdir):
+        rmdir(name, dir_fd=dir_fd)
+        (vault / "Parent/Note.md").unlink()
+
+    with patch.object(files.os, "rmdir", emptying):
+        files.prune_settled_folders(found)
+    assert visible(vault) == ["Parent/"]
+    files.sweep_empty_folders()
+    assert visible(vault) == ["Parent/"]
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == []
+
+
+def test_pruning_does_a_bounded_amount_of_work_at_once(vault):
+    path = "A/B/C/D/E/Note.md"
+    revision = saved(vault, path)
+    with patch.object(files, "FOLDER_PRUNE_BUDGET", 9):
+        files.trash(path, revision, Remote(vault, path))
+    assert visible(vault) == ["A/", "A/B/", "A/B/C/"]
+    with patch.object(files, "FOLDER_SWEEP_BUDGET", 5):
+        files.sweep_empty_folders(settle=0)
+    assert visible(vault) == ["A/"]
+    files.sweep_empty_folders(settle=0)
+    assert visible(vault) == []
+
+
+def test_delete_keeps_a_folder_that_replaced_the_one_the_note_was_in(vault):
+    path = "Area/Sub/Note.md"
+    revision = saved(vault, path)
+    remote = Remote(vault, path)
+
+    def replacing(endpoint, **arguments):
+        reply = remote(endpoint, **arguments)
+        if endpoint == "/delete":
+            os.rename(vault / "Area/Sub", vault / ".old")
+            (vault / "Area/Sub").mkdir()
+        return reply
+
+    assert files.trash(path, revision, replacing)["sync_status"] == "confirmed"
+    assert visible(vault) == ["Area/", "Area/Sub/"]
+
+
+def test_listings_do_not_open_a_folder_link_to_look_for_files(vault, tmp_path_factory):
+    (vault / "Linked").mkdir()
+    (vault / "Linked/Link").symlink_to(tmp_path_factory.mktemp("target"), target_is_directory=True)
+    opened = []
+
+    def recording(path, *args, open_folder=os.open, **kwargs):
+        opened.append(path)
+        return open_folder(path, *args, **kwargs)
+
+    with patch.object(files.os, "open", recording):
+        assert list(files.list_folder("")) == []
+    assert "Link" not in opened and "Linked" in opened
 
 
 def test_sweep_leaves_a_parent_replaced_while_its_child_was_removed(vault):
