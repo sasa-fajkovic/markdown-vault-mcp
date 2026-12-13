@@ -82,8 +82,12 @@ def import_existing(fd):
     os.fsync(fd)
 
 
+def planned_paths(folder, event, content):
+    return f"{folder}/{event}.md", f"{folder}/{files.log_entry_title(content)} - {event}.md"
+
+
 def create(folder, event, content, guard, claim):
-    legacy_path = f"{folder}/{event}.md"
+    legacy_path, titled_path = planned_paths(folder, event, content)
     files.check_placement(legacy_path)
     files.check_visible(legacy_path)
     data = content.encode()
@@ -106,7 +110,7 @@ def create(folder, event, content, guard, claim):
             record = json.loads(files.read_bytes(fd, key))
         except FileNotFoundError:
             existing = files.find_log_entry(legacy_path)
-            path = f"{folder}/{existing or (files.log_entry_title(content) + ' - ' + event + '.md')}"
+            path = f"{folder}/{existing}" if existing else titled_path
             files.check_visible(path)
             state = guard(path)
             if not existing:

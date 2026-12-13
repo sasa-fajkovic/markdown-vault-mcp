@@ -519,6 +519,13 @@ def entry_uuid(entry_id):
         raise refuse("invalid_argument", "Use a UUID for entry_id, in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.") from None
 
 
+def log_entry_paths(folder, entry_id, content):
+    try:
+        return log_entries.planned_paths(folder, entry_uuid(entry_id), content)
+    except ValueError:
+        return ()
+
+
 def log_navigation_errors(function):
     @wraps(function)
     def call(*args, **kwargs):
@@ -762,7 +769,7 @@ def replace_section(path: str, section_id: int, revision: str, content: str) -> 
 
 @tool(annotations=writes(destructive=False, idempotent=True), description="Record one Markdown log event in its project or topic folder. Reuse the same folder, UUID and content on retry. A folder name that differs from an existing file or non-empty folder only by letter case or Unicode form is rejected. already_recorded confirms an earlier capture whose original file has changed or disappeared. A retry never restores it.")
 def create_log_entry(folder: str, entry_id: str, content: str) -> dict:
-    permission("create", locals(), *((folder,) if folder else ()))
+    permission("create", locals(), *((folder,) if folder else ()), reads=log_entry_paths(folder, entry_id, content))
     with write_lock:
         return log_entries.create(folder, entry_uuid(entry_id), content, conflicts.guard, conflicts.claim_name)
 
