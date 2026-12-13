@@ -2,6 +2,12 @@
 
 Keep your 2nd brain in a self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor and give ChatGPT or Claude access through MCP. Each deployment serves one owner. You choose which operations each agent can perform.
 
+## Folder rules and descriptions
+
+`AGENTS.md` files cascade. When an agent reads a Markdown note or asks for a folder's rules, the gateway returns every `AGENTS.md` from the vault root down to that folder, root first. If two rules conflict, the closer one wins.
+
+`README.md` files do not cascade. A folder's `README.md` describes only that folder, and the agent reads it when it starts work there. A parent folder's README reaches the agent only if the agent reads that file itself. [Folder instructions and descriptions](#folder-instructions-and-descriptions)
+
 ## How it works
 
 ```mermaid
