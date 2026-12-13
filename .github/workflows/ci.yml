@@ -43,6 +43,10 @@ jobs:
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_tool_surface.py
+      - name: folder_files
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+            -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest /tests/test_folder_files.py
       - name: settings
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
@@ -55,11 +59,12 @@ jobs:
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth -e MCP_OWNER_URL=https://owner.example.test/notes-owner \
             -e MCP_OWNER_TAILSCALE_LOGIN=fixture@example.test -e MCP_OWNER_SUBJECT=test-owner \
             "$TEST_IMAGE" python -m pytest /tests/test_local_oauth.py
-      - name: policy CLI, sections, crash recovery and folder pruning
+      - name: policy CLI, sections, crash recovery, folder pruning and ignore rules
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
             -e HOME=/tmp -e FASTMCP_HOME=/tmp/auth "$TEST_IMAGE" python -m pytest \
-            /tests/test_policy_cli.py /tests/test_sections.py /tests/test_recovery.py /tests/test_folder_pruning.py
+            /tests/test_policy_cli.py /tests/test_sections.py /tests/test_recovery.py /tests/test_folder_pruning.py \
+            /tests/test_ignore_rules.py
 
   static:
     runs-on: ubuntu-24.04

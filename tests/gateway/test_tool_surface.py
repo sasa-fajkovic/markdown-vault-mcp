@@ -976,6 +976,14 @@ async def check_error_codes(vault):
             await refused("rejected_folder", "create_file", {"path": "Codes/Inbox/Note.md", "content": "x"},
                           "Use a descriptive project or topic folder instead of a generic Inbox folder.", "refused",
                           "ValueError")
+            (codes / "Private").mkdir()
+            (codes / "Private/IGNORE.md").write_text("*\n")
+            (codes / "Private/Secret.md").write_text("secret\n")
+            for tool, arguments in (("read_file", {"path": "Codes/Private/Secret.md"}),
+                                    ("read_file", {"path": "Codes/Private/Missing.md"}),
+                                    ("create_file", {"path": "Codes/Private/New.md", "content": "x"}),
+                                    ("create_file", {"path": "Codes/ignore.md", "content": "x"})):
+                await refused("hidden", tool, arguments, files.HIDDEN, "denied", "PermissionError", decision=None)
             await refused("name_collision", "create_file", {"path": "Codes/plan.md", "content": "x"},
                           "Codes/Plan.md already exists with a name that differs only by letter case or Unicode form, "
                           "and synced copies cannot keep both apart. Use that exact name or choose a different one.",
