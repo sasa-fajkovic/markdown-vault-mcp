@@ -190,7 +190,8 @@ def test_folder_descriptions_and_rules(vault):
 
 @pytest.mark.parametrize("path", HIDDEN + [
     "Wealth/salary.md", "Wealth/SALARY.MD", "Health/Missing.md", "Drafts/New.md", "Private/Missing/Deep.md",
-    "Notes/Secret plan.md", "Fruit/Tropical/New.abc", "Notes/ignore.md", "Notes/Ignore.MD", "Broken/Missing.md"])
+    "Notes/Secret plan.md", "Fruit/Tropical/New.abc", "Notes/ignore.md", "Notes/Ignore.MD", "Broken/Missing.md",
+    "health/Labs.md", "HEALTH/kids/Doctor.md", "health/New.md", "wealth/Salary.md", "broken/a.md"])
 def test_hidden_paths_refuse_every_tool(vault, path):
     revision_value = "v2-" + "0" * 64
     for tool, args, kwargs in (
@@ -220,6 +221,12 @@ def test_files_never_change_through_hidden_paths(vault):
                   ) == sorted(TREE)
     for path, text in TREE.items():
         assert (vault / path).read_text() == text, path
+
+
+def test_folder_variants_reveal_nothing_but_shown_files(vault):
+    assert refusal(server.read_file, "health/Vaccines.md") == "not_found"
+    assert refusal(server.create_file, "health/Vaccines.md", "x") == "name_collision"
+    assert refusal(server.create_file, "wealth/Plan.md", "x") == "name_collision"
 
 
 def test_hidden_folders(vault):

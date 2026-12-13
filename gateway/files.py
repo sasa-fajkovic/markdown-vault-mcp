@@ -262,11 +262,11 @@ class Visibility:
     def settle(self, parts, rules):
         for depth in range(len(parts) + 1):
             self.rules.setdefault(tuple(parts[:depth]), rules)
-            self.folders.setdefault(tuple(parts[:depth]), set())
+            self.folders.setdefault(tuple(parts[:depth]), {})
 
     def block(self, parts):
         self.rules.setdefault(tuple(parts), None)
-        self.folders.setdefault(tuple(parts), set())
+        self.folders.setdefault(tuple(parts), {})
 
     def enter(self, parts, fd, entries=None):
         place = tuple(parts)
@@ -276,7 +276,11 @@ class Visibility:
             with os.scandir(fd) as found:
                 entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in found]
         entries = list(entries)
-        self.folders[place] = {ignore.key(name) for name, folder in entries if folder}
+        folders = {}
+        for name, folder in entries:
+            if folder:
+                folders.setdefault(ignore.key(name), []).append(name)
+        self.folders[place] = folders
         self.rules[place] = read_rules(place, fd, [name for name, _ in entries if ignore.key(name) == ignore.NAME_KEY])
 
     def ensure(self, parts):
@@ -293,11 +297,8 @@ class Visibility:
         try:
             for depth in range(len(parts) + 1):
                 if depth:
-                    try:
-                        child = os.open(parts[depth - 1], DIRECTORY, dir_fd=fd)
-                    except OSError as error:
-                        if error.errno not in MISSING_FOLDER:
-                            raise
+                    child = self.open_folder(tuple(parts[:depth - 1]), parts[depth - 1], fd)
+                    if child is None:
                         self.settle(parts, [])
                         return
                     os.close(fd)
@@ -308,6 +309,22 @@ class Visibility:
                     return
         finally:
             os.close(fd)
+
+    def open_folder(self, place, name, fd):
+        try:
+            return os.open(name, DIRECTORY, dir_fd=fd)
+        except OSError as error:
+            if error.errno not in MISSING_FOLDER:
+                raise
+        variants = self.folders[place].get(ignore.key(name), [])
+        if len(variants) != 1:
+            return None
+        try:
+            return os.open(variants[0], DIRECTORY, dir_fd=fd)
+        except OSError as error:
+            if error.errno not in MISSING_FOLDER:
+                raise
+        return None
 
     def hidden(self, parts, folder=None):
         parts = list(parts)
