@@ -8,6 +8,8 @@ Keep your 2nd brain in a self-hosted folder of Markdown notes and attachments. O
 
 `README.md` files do not cascade. A folder's `README.md` describes only that folder, and the agent reads it when it starts work there. A parent folder's README reaches the agent only if the agent reads that file itself. [Folder instructions and descriptions](#folder-instructions-and-descriptions)
 
+`IGNORE.md` files hide paths from every agent. Each line is a gitignore-style pattern for its folder and everything below it, and a `!` line shows a path again. Agents cannot list, search, read or change hidden paths, and a call that names one returns `[hidden]`. [Hidden files (IGNORE.md)](#hidden-files-ignoremd)
+
 ## How it works
 
 ```mermaid
@@ -252,6 +254,55 @@ vault/
 
 If the README exceeds the read limit, the agent reads it in pages with `read_lines`. If the read fails or the result omits `folder_instructions`, the agent calls `get_folder_instructions` with the folder path. This also works when the README is missing. When no ancestor or local file supplies rules, it returns `{"items": [], "next": null}` and the session continues. Both files are optional. A child can inherit its parent's rules without copying them or adding a reference. Changes take effect on the next lookup after sync.
 
+### Hidden files (IGNORE.md)
+
+An `IGNORE.md` file hides paths in its folder and every folder below it from all agents. It is an ordinary note, so it syncs and you edit it like any other. Its name is recognised in any letter case. Agents can never list, search, read or change an `IGNORE.md`.
+
+Each line is a pattern, as in `.gitignore`:
+
+- A pattern without `/` matches a file or folder name at any depth below the `IGNORE.md`.
+- A pattern with a leading or inner `/` matches a path from the folder that holds the `IGNORE.md`.
+- A trailing `/` matches folders only.
+- `*` matches any run of characters within one name, and `?` matches one character.
+- A line starting with `!` shows a matching path again, also inside a hidden folder.
+- Blank lines and lines starting with `#` are skipped. Matching ignores letter case and Unicode form.
+
+A pattern that matches a folder hides everything in it. The gateway applies every `IGNORE.md` from the vault root down to a path. Within one file the last matching line decides, and a deeper file overrides a higher one.
+
+```text
+vault/
+|-- IGNORE.md
+|-- Health/
+|   |-- IGNORE.md
+|   |-- Plan.md
+|   `-- Labs.md
+|-- Wealth/
+|   |-- IGNORE.md
+|   |-- Budget.md
+|   |-- Salary.md
+|   `-- Taxes/
+|       `-- 2026.md
+`-- Recipes/
+    |-- IGNORE.md
+    |-- apple.abc
+    `-- banana.abc
+```
+
+| File | Lines | Effect |
+| --- | --- | --- |
+| `IGNORE.md` | `*.abc` | Hides every `.abc` file in the vault |
+| `Health/IGNORE.md` | `*`, then `!Plan.md` | Hides the folder except `Plan.md` |
+| `Wealth/IGNORE.md` | `Salary.md`, then `Taxes/` | Hides one file and one folder |
+| `Recipes/IGNORE.md` | `!banana.abc` | Shows `banana.abc` despite the root rule |
+
+Agents see `Health/Plan.md`, `Wealth/Budget.md` and `Recipes/banana.abc`. To keep a folder private, prefer `*` with `!` lines over listing each file: a file added or renamed later stays hidden. A shown file reveals the name of the folder that holds it. A hidden `AGENTS.md` no longer gives agents its rules, and a hidden `README.md` no longer describes its folder. With `*`, add `!AGENTS.md` to keep the folder's rules for the files you show.
+
+`list_files`, `search` and `list_conflicts` leave hidden paths out. A call that names a hidden path, or a path inside a hidden folder, is refused with `[hidden]` whether or not the file exists, also when a folder in it differs only in letter case or Unicode form from the folder in the vault, and the server instructions tell the agent to tell you instead of looking for it another way. A folder argument is refused only when a pattern hides the folder itself and nothing below it is shown. A change to an `IGNORE.md` applies from the next call after it reaches the vault folder.
+
+When the gateway cannot use an `IGNORE.md`, it hides everything in that folder and below until you fix the file. It logs one `notes.ignore` line with `event=ignore_file_unusable`, the file's path and a reason: `unsupported_line`, with the line number, for `**`, `[`, `]`, `\` or an empty name between slashes; `too_large` above 64 KiB; `not_utf8`; `unreadable` for a symbolic link, a folder or a file that cannot be read; or `several_files` when one folder holds the name in more than one letter case.
+
+Hiding applies only to agents using the gateway. Obsidian, paired devices and direct filesystem access still see every file, hidden files still sync, and the gateway's [policy rules](#agent-permissions) still apply to the paths agents can see.
+
 ### Pages and the read limit
 
 Lists and long reads come in pages. `list_files`, `search`, `list_sections`, `get_folder_instructions`, `list_conflicts` and `read_conflict_versions` return their entries as `items`, with `next` set to null on the last page. `read_lines` and base64 `read_file` return `next` beside their content. To continue, repeat the call with the same path, folder, query or `recursive` value and `cursor` set to `next`. A cursor is an opaque string that only the call which returned it accepts. Any other cursor returns `invalid_argument`. `list_conflicts` is the exception: its cursor comes from the observer, which encodes in it where the page ended, and the gateway passes it on unchanged. A cursor from another tool, an invalid one or one longer than 4,096 characters also returns `invalid_argument` there.
@@ -307,6 +358,7 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `not_a_file` | The path is a folder, a symbolic link or another file that is not a regular file, such as a FIFO or a device |
 | `already_exists` | A file or folder already exists at the target path |
 | `rejected_folder` | The path uses a folder name from `MCP_REJECTED_FOLDER_NAMES` |
+| `hidden` | An [`IGNORE.md`](#hidden-files-ignoremd) hides the path from agents, whether or not it exists |
 | `name_collision` | The name differs from an existing one only by letter case or Unicode form |
 | `case_only_rename` | A move changes only letter case or Unicode form |
 | `unsyncable_name` | A new name ends with a dot or space |
@@ -358,7 +410,7 @@ On a disposable deployment with its original default-deny policy, run:
 docker compose exec -T gateway python - < tests/smoke.py
 ```
 
-The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
+The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior, hidden files and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
 
 To check conflict handling, the first command makes two temporary LiveSync CLI databases in the observer image write competing versions of a note under a unique `Examples/Conflict-…` folder and prints its path and the revision both versions started from. The second checks that the gateway reports the conflict and refuses ordinary writes, reads both versions, merges them, and verifies a single surviving revision whose decrypted content and mirror file equal the merged text. It also checks that a deletion based on the starting revision cannot move to the merged revision while the retired branch descends from it:
 

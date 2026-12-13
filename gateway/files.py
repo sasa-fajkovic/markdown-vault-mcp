@@ -18,6 +18,7 @@ import zipfile
 from contextlib import ExitStack, closing, contextmanager
 
 import config
+import ignore
 import vaults
 from refusals import refuse
 
@@ -61,6 +62,10 @@ FOLDER_IN_USE = {errno.ENOTEMPTY, errno.EEXIST}
 NOT_A_FOLDER = {errno.ENOTDIR, errno.ELOOP}
 folder_log = logging.getLogger("notes.folders")
 reported_folders = set()
+ignore_log = logging.getLogger("notes.ignore")
+reported_rules = set()
+HIDDEN = "The vault owner has hidden this path from agents. Tell the user instead of looking for it another way."
+MISSING_FOLDER = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG}
 
 
 class FileChanged(ValueError):
@@ -106,8 +111,7 @@ def path_parts(path):
     return parts
 
 
-def folder_key(name):
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name.strip()).casefold())
+folder_key = ignore.key
 
 
 def write_support_advice(step, host_folder, code):
@@ -208,14 +212,174 @@ def addressable(name):
     return True
 
 
-def holds_file(parts, known):
+def unusable_rules(source, reason, line=None):
+    record = (source, reason, line)
+    if record not in reported_rules:
+        reported_rules.add(record)
+        ignore_log.warning("event=ignore_file_unusable path=%s reason=%s%s", json.dumps(source), reason,
+                           f" line={line}" if line else "")
+
+
+def read_rules(place, fd, named):
+    if not named:
+        return []
+    source = "/".join([*place, named[0]])
+    if len(named) > 1:
+        unusable_rules(source, "several_files")
+        return None
+    try:
+        data = snapshot(fd, named[0])[0]
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        unusable_rules(source, "unreadable")
+        return None
+    except ValueError:
+        unusable_rules(source, "unreadable")
+        return None
+    if len(data) > ignore.MAX_BYTES:
+        unusable_rules(source, "too_large")
+        return None
+    try:
+        rules = ignore.parse(data.decode())
+    except UnicodeDecodeError:
+        unusable_rules(source, "not_utf8")
+        return None
+    except ignore.Unsupported as error:
+        unusable_rules(source, "unsupported_line", error.line)
+        return None
+    reported_rules.difference_update({record for record in reported_rules if record[0] == source})
+    return rules
+
+
+class Visibility:
+    def __init__(self):
+        self.rules = {}
+        self.folders = {}
+
+    def settle(self, parts, rules):
+        for depth in range(len(parts) + 1):
+            self.rules.setdefault(tuple(parts[:depth]), rules)
+            self.folders.setdefault(tuple(parts[:depth]), {})
+
+    def block(self, parts):
+        self.rules.setdefault(tuple(parts), None)
+        self.folders.setdefault(tuple(parts), {})
+
+    def enter(self, parts, fd, entries=None):
+        place = tuple(parts)
+        if place in self.rules:
+            return
+        if entries is None:
+            with os.scandir(fd) as found:
+                entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in found]
+        entries = list(entries)
+        folders = {}
+        for name, folder in entries:
+            if folder:
+                folders.setdefault(ignore.key(name), []).append(name)
+        self.folders[place] = folders
+        self.rules[place] = read_rules(place, fd, [name for name, _ in entries if ignore.key(name) == ignore.NAME_KEY])
+
+    def ensure(self, parts):
+        parts = list(parts)
+        if all(tuple(parts[:depth]) in self.rules for depth in range(len(parts) + 1)):
+            return
+        try:
+            fd = os.open(vaults.root(), DIRECTORY)
+        except OSError as error:
+            if error.errno not in MISSING_FOLDER:
+                raise
+            self.settle(parts, [])
+            return
+        try:
+            for depth in range(len(parts) + 1):
+                if depth:
+                    child = self.open_folder(tuple(parts[:depth - 1]), parts[depth - 1], fd)
+                    if child is None:
+                        self.settle(parts, [])
+                        return
+                    os.close(fd)
+                    fd = child
+                self.enter(parts[:depth], fd)
+                if self.rules[tuple(parts[:depth])] is None:
+                    self.settle(parts, None)
+                    return
+        finally:
+            os.close(fd)
+
+    def open_folder(self, place, name, fd):
+        try:
+            return os.open(name, DIRECTORY, dir_fd=fd)
+        except OSError as error:
+            if error.errno not in MISSING_FOLDER:
+                raise
+        variants = self.folders[place].get(ignore.key(name), [])
+        if len(variants) != 1:
+            return None
+        try:
+            return os.open(variants[0], DIRECTORY, dir_fd=fd)
+        except OSError as error:
+            if error.errno not in MISSING_FOLDER:
+                raise
+        return None
+
+    def hidden(self, parts, folder=None):
+        parts = list(parts)
+        if not parts:
+            return False
+        names = [ignore.key(part) for part in parts]
+        if ignore.NAME_KEY in names:
+            return True
+        self.ensure(parts[:-1])
+        if folder is None:
+            folder = names[-1] in self.folders[tuple(parts[:-1])]
+        return ignore.hides([(depth, self.rules[tuple(parts[:depth])]) for depth in range(len(parts))], names, folder)
+
+
+def shows_files(parts, view):
+    try:
+        with directory(parts):
+            pass
+    except OSError as error:
+        if error.errno in DESCRIPTORS_EXHAUSTED:
+            raise
+        return False
+    return holds_file(parts, {}, view)
+
+
+def hidden_path(path, view, folder=False):
+    trimmed = path.removesuffix("/") if isinstance(path, str) else ""
+    try:
+        parts = path_parts(trimmed)
+    except ValueError:
+        return False
+    folder = folder or path.endswith("/")
+    if not view.hidden(parts, folder=True if folder else None):
+        return False
+    if not folder:
+        view.ensure(parts[:-1])
+        folder = ignore.key(parts[-1]) in view.folders[tuple(parts[:-1])]
+    return not folder or not shows_files(parts, view)
+
+
+def check_visible(*paths, folders=()):
+    view = Visibility()
+    if (any(hidden_path(path, view) for path in paths)
+            or any(hidden_path(folder, view, folder=True) for folder in folders)):
+        raise refuse("hidden", HIDDEN, PermissionError)
+
+
+def holds_file(parts, known, view=None):
     start = tuple(parts)
     if start not in known:
-        known[start] = finds_file(start, known)
+        known[start] = finds_file(start, known, view or Visibility())
     return known[start]
 
 
-def finds_file(start, known):
+def finds_file(start, known, view):
     visited, unreadable = [], []
 
     def skipped(error):
@@ -227,12 +391,14 @@ def finds_file(start, known):
         with directory(list(start)) as top:
             for folder, dirs, names, fd in os.fwalk(".", onerror=skipped, follow_symlinks=False, dir_fd=top):
                 current = start + tuple(folder.split("/")[1:])
+                view.enter(current, fd, [(name, False) for name in names] + [(name, True) for name in dirs])
                 prefix = "".join(part + "/" for part in current)
                 found = False
                 kept = []
                 for name in names:
                     if (addressable(name) and path_bytes(prefix + name) <= MAX_PATH_BYTES
-                            and stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)):
+                            and stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+                            and not view.hidden([*current, name], folder=False)):
                         found = True
                         break
                 for name in () if found else dirs:
@@ -264,36 +430,50 @@ def list_folder(folder, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     prefix = "/".join(parts) + "/" if parts else ""
     entries = []
+    listed = []
     known = {}
-    with directory(parts, agent=True) as fd, os.scandir(fd) as children:
-        for child in children:
-            if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
-                continue
-            if child.is_dir(follow_symlinks=False):
-                entries.append((prefix + child.name + "/", child.name))
-            elif child.is_file(follow_symlinks=False):
-                entries.append((prefix + child.name, None))
-    return (entry for entry, name in sorted(entries)
-            if (after is None or entry > after) and (name is None or holds_file(parts + [name], known)))
+    view = Visibility()
+    with directory(parts, agent=True) as fd:
+        with os.scandir(fd) as children:
+            for child in children:
+                kind = child.is_dir(follow_symlinks=False)
+                listed.append((child.name, kind))
+                if not addressable(child.name) or path_bytes(prefix + child.name) > MAX_PATH_BYTES:
+                    continue
+                if kind:
+                    entries.append((prefix + child.name + "/", child.name, True))
+                elif child.is_file(follow_symlinks=False):
+                    entries.append((prefix + child.name, child.name, False))
+        view.enter(parts, fd, listed)
+    return (entry for entry, name, kind in sorted(entries)
+            if (after is None or entry > after)
+            and (holds_file(parts + [name], known, view) if kind else not view.hidden(parts + [name], folder=False)))
 
 
 def folder_tree(folder, recursive, after=None):
     parts = path_parts(folder.removesuffix("/")) if folder else []
     cursor = after.split("/") if after is not None else None
     known = {}
+    view = Visibility()
 
     def children(parts):
         prefix = "".join(part + "/" for part in parts)
-        with directory(parts, agent=True) as fd, os.scandir(fd) as entries:
-            result = []
-            for entry in entries:
-                if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    result.append((entry.name, "folder"))
-                elif entry.is_file(follow_symlinks=False):
-                    result.append((entry.name, "file"))
-        return sorted(result, reverse=True)
+        listed = []
+        with directory(parts, agent=True) as fd:
+            with os.scandir(fd) as entries:
+                result = []
+                for entry in entries:
+                    kind = entry.is_dir(follow_symlinks=False)
+                    listed.append((entry.name, kind))
+                    if not addressable(entry.name) or path_bytes(prefix + entry.name) > MAX_PATH_BYTES:
+                        continue
+                    if kind:
+                        result.append((entry.name, "folder"))
+                    elif entry.is_file(follow_symlinks=False):
+                        result.append((entry.name, "file"))
+            view.enter(parts, fd, listed)
+        return sorted(((name, kind) for name, kind in result
+                       if kind == "folder" or not view.hidden(parts + [name], folder=False)), reverse=True)
 
     def walk():
         pending = [(parts + [name], kind) for name, kind in children(parts)]
@@ -303,7 +483,7 @@ def folder_tree(folder, recursive, after=None):
             holds_cursor = recursive and kind == "folder" and cursor is not None and cursor[:len(current)] == current
             if not shown and not holds_cursor:
                 continue
-            if kind == "folder" and not holds_cursor and not holds_file(current, known):
+            if kind == "folder" and not holds_cursor and not holds_file(current, known, view):
                 continue
             path = "/".join(current)
             item = {"path": path, "type": kind}
@@ -315,7 +495,7 @@ def folder_tree(folder, recursive, after=None):
                     if shown:
                         with directory(current) as fd:
                             readme = os.stat("README.md", dir_fd=fd, follow_symlinks=False)
-                        if stat.S_ISREG(readme.st_mode):
+                        if stat.S_ISREG(readme.st_mode) and not view.hidden(current + ["README.md"], folder=False):
                             item["readme_path"] = path + "/README.md"
                 except FileNotFoundError:
                     pass
@@ -331,10 +511,14 @@ def folder_tree(folder, recursive, after=None):
 def folder_instructions(path):
     parts = path_parts(path.removesuffix("/")) if path else []
     rules = []
+    view = Visibility()
     for depth in range(len(parts) + 1):
         source = "/".join([*parts[:depth], "AGENTS.md"])
         try:
             with directory(parts[:depth], agent=True) as fd:
+                view.enter(parts[:depth], fd)
+                if view.hidden([*parts[:depth], "AGENTS.md"], folder=False):
+                    continue
                 try:
                     data, version = snapshot(fd, "AGENTS.md", agent=True)
                     rules.append({"path": source, "content": data.decode(), "revision": version})
@@ -638,14 +822,20 @@ def write_bytes(fd, name, data, expected=None, mode=0o600, before_replace=None, 
 
 
 def sorted_children(fd):
-    children = []
+    children, listed = [], []
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
+                try:
+                    folder = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    listed.append((entry.name, False))
+                    continue
+                listed.append((entry.name, folder))
                 if not addressable(entry.name):
                     continue
                 try:
-                    if entry.is_dir(follow_symlinks=False):
+                    if folder:
                         children.append((entry.name + "/", entry.name, True))
                     elif entry.is_file(follow_symlinks=False):
                         children.append((entry.name, entry.name, False))
@@ -654,12 +844,22 @@ def sorted_children(fd):
     except OSError as error:
         if error.errno in DESCRIPTORS_EXHAUSTED:
             raise
+        return None, None
+    return sorted(children), listed
+
+
+def visible_children(view, parts, fd):
+    listing, listed = sorted_children(fd)
+    if listing is None:
+        view.block(parts)
         return iter(())
-    return iter(sorted(children))
+    view.enter(parts, fd, listed)
+    return iter([child for child in listing if child[2] or not view.hidden([*parts, child[1]], folder=False)])
 
 
 def vault_files(root, after):
-    stack = [(root, "", sorted_children(root))]
+    view = Visibility()
+    stack = [(root, "", visible_children(view, [], root))]
     try:
         while stack:
             fd, prefix, pending = stack[-1]
@@ -686,7 +886,7 @@ def vault_files(root, after):
                     raise
                 continue
             try:
-                listing = sorted_children(opened)
+                listing = visible_children(view, path.removesuffix("/").split("/"), opened)
             except BaseException:
                 os.close(opened)
                 raise
