@@ -48,7 +48,8 @@ async def enroll(client, owner):
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     state = secrets.token_urlsafe(24)
-    start = await client.get("/authorize", params={"client_id": client_id, "redirect_uri": uri, "state": state,
+    assert (await client.get("/authorize")).status_code == 404
+    start = await owner.get(server.auth.cookie_path + "authorize", params={"client_id": client_id, "redirect_uri": uri, "state": state,
         "scope": "openid offline_access", "resource": server.auth.resource, "response_type": "code",
         "code_challenge": challenge, "code_challenge_method": "S256"})
     login = start.headers["location"]
@@ -81,6 +82,10 @@ async def test_owner_approved_read_only_share(tmp_path):
     (shared / "AGENTS.md").write_text("RULE-INSIDE")
     (root / "private.md").write_text("PRIVATE-SENTINEL")
     (shared / "note.md").write_text("PUBLIC-SENTINEL")
+    (root / "IGNORE.md").write_text("/Examples/Shared/root-hidden.md\n/note.md\n")
+    (shared / "IGNORE.md").write_text("folder-hidden.md\n")
+    (shared / "root-hidden.md").write_text("ROOT-HIDDEN-SENTINEL")
+    (shared / "folder-hidden.md").write_text("FOLDER-HIDDEN-SENTINEL")
     (shared / "link.md").symlink_to(root / "private.md")
     (shared / "link-dir").symlink_to(root, target_is_directory=True)
     with policy.database() as db:
@@ -115,6 +120,12 @@ async def test_owner_approved_read_only_share(tmp_path):
             assert note["structuredContent"]["content"] == "PUBLIC-SENTINEL"
             assert note["structuredContent"]["sync_status"]["reason"] == "shared_folder"
             assert (await tool("read_lines", path="note.md"))["structuredContent"]["content"] == "PUBLIC-SENTINEL"
+            for sentinel, path in (("ROOT-HIDDEN-SENTINEL", "root-hidden.md"),
+                                   ("FOLDER-HIDDEN-SENTINEL", "folder-hidden.md"), ("", "IGNORE.md")):
+                if sentinel:
+                    assert (await tool("search", query=sentinel))["structuredContent"]["items"] == []
+                for operation in ("read_file", "read_lines"):
+                    assert "[hidden]" in str(await tool(operation, path=path))
             for path in ("../private.md", "private.md", "/private.md", "link.md", "link-dir/private.md"):
                 denied = await tool("read_file", path=path)
                 assert denied["isError"] and "PRIVATE-SENTINEL" not in str(denied), denied
