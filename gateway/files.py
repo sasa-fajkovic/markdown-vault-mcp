@@ -16,6 +16,7 @@ import unicodedata
 import uuid
 import zipfile
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 
 import config
 import ignore
@@ -31,6 +32,7 @@ EDIT_ARCHIVE_MIN_AGE = 7 * 86400
 BYTES_PER_GB = 1_000_000_000
 EDIT_ARCHIVE_SCAN_SECONDS = 3600
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+shared_root = ContextVar("shared_root", default=None)
 renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
 edit_archive_ledger = {"scope": None, "scanned": 0.0, "total": 0}
 WRITE_PROBE_STEPS = {
@@ -175,9 +177,29 @@ def changes_instructions(*paths):
     return any(part.casefold() == "agents.md" for path in paths for part in path_parts(path))
 
 
+def open_root():
+    shared = shared_root.get()
+    return os.open(vaults.root(), DIRECTORY) if shared is None else os.dup(shared[0])
+
+
+def shared_parts():
+    shared = shared_root.get()
+    return () if shared is None else shared[1]
+
+
+@contextmanager
+def shared_folder(parts):
+    with directory(parts, agent=True) as fd:
+        token = shared_root.set((fd, tuple(parts)))
+        try:
+            yield
+        finally:
+            shared_root.reset(token)
+
+
 @contextmanager
 def directory(parts, create=False, agent=False):
-    fd = os.open(vaults.root(), DIRECTORY)
+    fd = open_root()
     try:
         with agent_path(agent):
             for folder in parts:
@@ -256,8 +278,12 @@ def read_rules(place, fd, named):
 
 class Visibility:
     def __init__(self):
+        self.base = shared_parts()
         self.rules = {}
         self.folders = {}
+
+    def place(self, parts):
+        return self.base + tuple(parts)
 
     def settle(self, parts, rules):
         for depth in range(len(parts) + 1):
@@ -265,11 +291,13 @@ class Visibility:
             self.folders.setdefault(tuple(parts[:depth]), {})
 
     def block(self, parts):
-        self.rules.setdefault(tuple(parts), None)
-        self.folders.setdefault(tuple(parts), {})
+        self.rules.setdefault(self.place(parts), None)
+        self.folders.setdefault(self.place(parts), {})
 
     def enter(self, parts, fd, entries=None):
-        place = tuple(parts)
+        self.record(self.place(parts), fd, entries)
+
+    def record(self, place, fd, entries=None):
         if place in self.rules:
             return
         if entries is None:
@@ -283,8 +311,12 @@ class Visibility:
         self.folders[place] = folders
         self.rules[place] = read_rules(place, fd, [name for name, _ in entries if ignore.key(name) == ignore.NAME_KEY])
 
+    def folders_in(self, parts):
+        self.ensure(parts)
+        return self.folders[self.place(parts)]
+
     def ensure(self, parts):
-        parts = list(parts)
+        parts = list(self.place(parts))
         if all(tuple(parts[:depth]) in self.rules for depth in range(len(parts) + 1)):
             return
         try:
@@ -303,7 +335,7 @@ class Visibility:
                         return
                     os.close(fd)
                     fd = child
-                self.enter(parts[:depth], fd)
+                self.record(tuple(parts[:depth]), fd)
                 if self.rules[tuple(parts[:depth])] is None:
                     self.settle(parts, None)
                     return
@@ -330,13 +362,14 @@ class Visibility:
         parts = list(parts)
         if not parts:
             return False
-        names = [ignore.key(part) for part in parts]
+        full = self.place(parts)
+        names = [ignore.key(part) for part in full]
         if ignore.NAME_KEY in names:
             return True
         self.ensure(parts[:-1])
         if folder is None:
-            folder = names[-1] in self.folders[tuple(parts[:-1])]
-        return ignore.hides([(depth, self.rules[tuple(parts[:depth])]) for depth in range(len(parts))], names, folder)
+            folder = names[-1] in self.folders[full[:-1]]
+        return ignore.hides([(depth, self.rules[full[:depth]]) for depth in range(len(full))], names, folder)
 
 
 def shows_files(parts, view):
@@ -360,8 +393,7 @@ def hidden_path(path, view, folder=False):
     if not view.hidden(parts, folder=True if folder else None):
         return False
     if not folder:
-        view.ensure(parts[:-1])
-        folder = ignore.key(parts[-1]) in view.folders[tuple(parts[:-1])]
+        folder = ignore.key(parts[-1]) in view.folders_in(parts[:-1])
     return not folder or not shows_files(parts, view)
 
 
@@ -913,7 +945,7 @@ def note_contains(fd, name, folded):
 def scan(query=None, after=None):
     folded = query.casefold() if query else None
     try:
-        root = os.open(vaults.root(), DIRECTORY)
+        root = open_root()
     except OSError as error:
         if error.errno in DESCRIPTORS_EXHAUSTED:
             raise
