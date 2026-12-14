@@ -2,6 +2,14 @@
 
 Keep your 2nd brain in a self-hosted folder of Markdown notes and attachments. Open the same files in Obsidian or another editor and give ChatGPT or Claude access through MCP. Each deployment serves one owner. You choose which operations each agent can perform.
 
+## Folder rules and descriptions
+
+`AGENTS.md` files cascade. When an agent reads a Markdown note or asks for a folder's rules, the gateway returns every `AGENTS.md` from the vault root down to that folder, root first. If two rules conflict, the closer one wins.
+
+`README.md` files do not cascade. A folder's `README.md` describes only that folder, and the agent reads it when it starts work there. A parent folder's README reaches the agent only if the agent reads that file itself. [Folder instructions and descriptions](#folder-instructions-and-descriptions)
+
+`IGNORE.md` files hide paths from every agent. Each line is a gitignore-style pattern for its folder and everything below it, and a `!` line shows a path again. Agents cannot list, search, read or change hidden paths, and a call that names one returns `[hidden]`. [Hidden files (IGNORE.md)](#hidden-files-ignoremd)
+
 ## How it works
 
 ```mermaid
@@ -134,7 +142,7 @@ Existing OIDC installations can transition one client at a time. [Authentication
 
 ### Restrict approvals to Tailscale
 
-In local authentication mode, you can require both an approved Tailscale device and the gateway owner password to authorize a connector or manage grants. Connectors keep using the public MCP URL. Existing grants survive this change.
+In local authentication mode, you can require both an approved Tailscale device and the gateway owner password to authorize a connector or manage grants. Discovery gives connectors a browser authorization URL under `MCP_OWNER_URL`. Open it on an enrolled device connected to Tailscale. The public listener serves discovery, registration, token exchange, revocation and MCP calls. It returns 404 for `/authorize`. Existing grants survive this change.
 
 1. On the Linux host running Docker and Tailscale, use `tailscale whois --json CLIENT_TAILSCALE_IP` to find the owner's exact `UserProfile.LoginName`. Set these three values together in `.env`. Use the value of `VAULT_OWNER` for `MCP_OWNER_SUBJECT`. Choose a private HTTPS hostname distinct from the public hostname.
 
@@ -216,6 +224,8 @@ For project-specific guidance, see [Folder instructions and descriptions](#folde
 
 By default, agents can create and move files into folders of any name. To keep them out of generic folders, set `MCP_REJECTED_FOLDER_NAMES` in `.env` to a comma-separated list of folder names, for example `Attachments`. Creates, moves and log entries into a folder with one of those names, at any depth and in any letter case or Unicode form, are then rejected. The gateway does not start if an entry is a path, a hidden name or otherwise not a valid folder name.
 
+LiveSync syncs files, not folders, so a folder stays on the server after its last file is moved or deleted. The gateway removes such folders: directly after `move_file` and after a `delete_file` that the mirror has applied, and within about two minutes after a move or deletion that a device synced, once the folder has been unchanged for a minute. It removes only empty folders, with a removal that fails when the folder holds anything, and never the vault root or a folder whose name starts with a dot. The check that a folder is unchanged and its removal are separate steps, so a folder that the mirror recreates empty at that instant can still be removed. A folder that holds only hidden entries stays, and the gateway logs one `notes.folders` line with `event=folder_prune_stopped` for it. `list_files` leaves out folders with no visible file anywhere below them.
+
 The gateway gives agents built-in instructions about paths, links, folder rules and conflicts. To add your own conventions, set `MCP_EXTRA_INSTRUCTIONS` in `.env` to plain text on one line, up to 2,000 characters. The gateway appends it to the built-in instructions. Run `docker compose up -d gateway` after changing either value.
 
 `edit_file` replaces a complete file. For one heading, list the sections and use `replace_section` with the returned section ID and revision. A stale revision requires a reread. The observer checks CouchDB for known competing revisions before a write. An edit on an offline device can still arrive later. A conflict blocks ordinary changes to that path. Read the competing versions before merging.
@@ -252,6 +262,55 @@ vault/
 | `Inbox` | None | None |
 
 If the README exceeds the read limit, the agent reads it in pages with `read_lines`. If the read fails or the result omits `folder_instructions`, the agent calls `get_folder_instructions` with the folder path. This also works when the README is missing. When no ancestor or local file supplies rules, it returns `{"items": [], "next": null}` and the session continues. Both files are optional. A child can inherit its parent's rules without copying them or adding a reference. Changes take effect on the next lookup after sync.
+
+### Hidden files (IGNORE.md)
+
+An `IGNORE.md` file hides paths in its folder and every folder below it from all agents. It is an ordinary note, so it syncs and you edit it like any other. Its name is recognised in any letter case. Agents can never list, search, read or change an `IGNORE.md`.
+
+Each line is a pattern, as in `.gitignore`:
+
+- A pattern without `/` matches a file or folder name at any depth below the `IGNORE.md`.
+- A pattern with a leading or inner `/` matches a path from the folder that holds the `IGNORE.md`.
+- A trailing `/` matches folders only.
+- `*` matches any run of characters within one name, and `?` matches one character.
+- A line starting with `!` shows a matching path again, also inside a hidden folder.
+- Blank lines and lines starting with `#` are skipped. Matching ignores letter case and Unicode form.
+
+A pattern that matches a folder hides everything in it. The gateway applies every `IGNORE.md` from the vault root down to a path. Within one file the last matching line decides, and a deeper file overrides a higher one.
+
+```text
+vault/
+|-- IGNORE.md
+|-- Health/
+|   |-- IGNORE.md
+|   |-- Plan.md
+|   `-- Labs.md
+|-- Wealth/
+|   |-- IGNORE.md
+|   |-- Budget.md
+|   |-- Salary.md
+|   `-- Taxes/
+|       `-- 2026.md
+`-- Recipes/
+    |-- IGNORE.md
+    |-- apple.abc
+    `-- banana.abc
+```
+
+| File | Lines | Effect |
+| --- | --- | --- |
+| `IGNORE.md` | `*.abc` | Hides every `.abc` file in the vault |
+| `Health/IGNORE.md` | `*`, then `!Plan.md` | Hides the folder except `Plan.md` |
+| `Wealth/IGNORE.md` | `Salary.md`, then `Taxes/` | Hides one file and one folder |
+| `Recipes/IGNORE.md` | `!banana.abc` | Shows `banana.abc` despite the root rule |
+
+Agents see `Health/Plan.md`, `Wealth/Budget.md` and `Recipes/banana.abc`. To keep a folder private, prefer `*` with `!` lines over listing each file: a file added or renamed later stays hidden. A shown file reveals the name of the folder that holds it. A hidden `AGENTS.md` no longer gives agents its rules, and a hidden `README.md` no longer describes its folder. With `*`, add `!AGENTS.md` to keep the folder's rules for the files you show.
+
+`list_files`, `search` and `list_conflicts` leave hidden paths out. A call that names a hidden path, or a path inside a hidden folder, is refused with `[hidden]` whether or not the file exists, also when a folder in it differs only in letter case or Unicode form from the folder in the vault, and the server instructions tell the agent to tell you instead of looking for it another way. A folder argument is refused only when a pattern hides the folder itself and nothing below it is shown. A change to an `IGNORE.md` applies from the next call after it reaches the vault folder.
+
+When the gateway cannot use an `IGNORE.md`, it hides everything in that folder and below until you fix the file. It logs one `notes.ignore` line with `event=ignore_file_unusable`, the file's path and a reason: `unsupported_line`, with the line number, for `**`, `[`, `]`, `\` or an empty name between slashes; `too_large` above 64 KiB; `not_utf8`; `unreadable` for a symbolic link, a folder or a file that cannot be read; or `several_files` when one folder holds the name in more than one letter case.
+
+Hiding applies only to agents using the gateway. Obsidian, paired devices and direct filesystem access still see every file, hidden files still sync, and the gateway's [policy rules](#agent-permissions) still apply to the paths agents can see.
 
 ### Pages and the read limit
 
@@ -308,6 +367,7 @@ Scripts and clients can match on the code. The sentence can change between relea
 | `not_a_file` | The path is a folder, a symbolic link or another file that is not a regular file, such as a FIFO or a device |
 | `already_exists` | A file or folder already exists at the target path |
 | `rejected_folder` | The path uses a folder name from `MCP_REJECTED_FOLDER_NAMES` |
+| `hidden` | An [`IGNORE.md`](#hidden-files-ignoremd) hides the path from agents, whether or not it exists |
 | `name_collision` | The name differs from an existing one only by letter case or Unicode form |
 | `case_only_rename` | A move changes only letter case or Unicode form |
 | `unsyncable_name` | A new name ends with a dot or space |
@@ -359,7 +419,7 @@ On a disposable deployment with its original default-deny policy, run:
 docker compose exec -T gateway python - < tests/smoke.py
 ```
 
-The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
+The check writes synthetic notes under a unique `Examples/Smoke-…` folder, uses a temporary in-process test identity, and removes its test permissions. It checks tool registration, reads and writes, a stale edit, deletion recovery, binary attachments, retry behavior, hidden files and replication to CouchDB. Verify browser OAuth and device pairing using steps 5 and 6.
 
 To check conflict handling, the first command makes two temporary LiveSync CLI databases in the observer image write competing versions of a note under a unique `Examples/Conflict-…` folder and prints its path and the revision both versions started from. The second checks that the gateway reports the conflict and refuses ordinary writes, reads both versions, merges them, and verifies a single surviving revision whose decrypted content and mirror file equal the merged text. It also checks that a deletion based on the starting revision cannot move to the merged revision while the retired branch descends from it:
 
