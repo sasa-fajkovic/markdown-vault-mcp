@@ -154,6 +154,29 @@ def run(folder):
     entry_id = str(uuid.uuid4())
     entry = server.create_log_entry(folder, entry_id, "# Garden visit\n")
     check(server.create_log_entry(folder, entry_id, "# Garden visit\n")["path"] == entry["path"], "Retry log entry")
+    check_hidden_files(folder)
+
+
+def hidden(call, *args):
+    try:
+        call(*args)
+    except PermissionError as error:
+        return getattr(error, "refusal_code", None) == "hidden"
+    return False
+
+
+def check_hidden_files(folder):
+    private = folder + "/Private"
+    server.create_file(private + "/Shown.md", "shown note\n")
+    (vaults.root() / private / "Secret.md").write_text("smoke secret note\n")
+    (vaults.root() / private / "IGNORE.md").write_text("*\n!Shown.md\n")
+    check(hidden(server.read_file, private + "/Secret.md"), "Hide a file")
+    check(hidden(server.read_file, private + "/IGNORE.md"), "Hide IGNORE.md")
+    check(hidden(server.create_file, private + "/New.md", "x"), "Refuse a create in a hidden folder")
+    check(server.read_file(private + "/Shown.md")["content"] == "shown note\n", "Read an exception")
+    check([item["path"] for item in server.list_files(folder=private, recursive=True)["items"]] == [private + "/Shown.md"],
+          "List only visible files")
+    check(server.search("smoke secret note") == {"items": [], "next": None}, "Leave hidden files out of search")
 
 
 def main():
@@ -175,7 +198,8 @@ def main():
             with policy.database() as db:
                 for table in ("rules", "clients", "requests"):
                     db.execute(f"DELETE FROM {table} WHERE person=? AND client=?", (policy.OWNER, client))
-    print("Passed tool registration, default deny, note and attachment operations, retries, deletion bases and CouchDB replication.")
+    print("Passed tool registration, default deny, note and attachment operations, retries, deletion bases, hidden files "
+          "and CouchDB replication.")
     print("Synthetic files are in " + folder)
 
 
