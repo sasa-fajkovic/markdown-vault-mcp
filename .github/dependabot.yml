@@ -18,6 +18,10 @@ updates:
           - iniconfig
           - pluggy
           - pytest
+      httpx2-httpcore2:
+        patterns:
+          - httpx2
+          - httpcore2
   - package-ecosystem: docker
     directory: /gateway
     schedule:
