@@ -82,9 +82,14 @@ def import_existing(fd):
     os.fsync(fd)
 
 
+def planned_paths(folder, event, content):
+    return f"{folder}/{event}.md", f"{folder}/{files.log_entry_title(content)} - {event}.md"
+
+
 def create(folder, event, content, guard, claim):
-    legacy_path = f"{folder}/{event}.md"
+    legacy_path, titled_path = planned_paths(folder, event, content)
     files.check_placement(legacy_path)
+    files.check_visible(legacy_path)
     data = content.encode()
     if len(data) > files.LIMIT:
         raise refuse("too_large", "File exceeds 4 MiB")
@@ -105,7 +110,8 @@ def create(folder, event, content, guard, claim):
             record = json.loads(files.read_bytes(fd, key))
         except FileNotFoundError:
             existing = files.find_log_entry(legacy_path)
-            path = f"{folder}/{existing or (files.log_entry_title(content) + ' - ' + event + '.md')}"
+            path = f"{folder}/{existing}" if existing else titled_path
+            files.check_visible(path)
             state = guard(path)
             if not existing:
                 claim(path, state)
@@ -124,6 +130,7 @@ def create(folder, event, content, guard, claim):
             path = record["path"]
             if not isinstance(path, str) or not files.addressable(path):
                 raise ValueError("Expected a vault path in the log entry record")
+            files.check_visible(path)
             if record["sha256"] is None:
                 raise refuse("entry_id_in_use", "This historical log ID has no verifiable original content. Inspect vault "
                              "history before retrying.")
