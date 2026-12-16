@@ -36,7 +36,7 @@ Every later arrow to the **public gateway** in this guide travels through the sa
 
 ## Approve a connector with the gateway password
 
-This example uses the private approval option. The hosted connector stays on the public internet. The **owner's browser** follows the redirect onto Tailscale and carries the one-time code back to the connector. The password stays on the owner sign-in route.
+This example uses the private approval option. The hosted connector stays on the public internet. The **owner's browser** opens the advertised authorization URL over Tailscale and carries the one-time code back to the connector. The password stays on the owner sign-in route.
 
 ```mermaid
 sequenceDiagram
@@ -47,8 +47,9 @@ sequenceDiagram
     participant S as Tailscale Serve
     participant O as Gateway owner socket
     C->>B: Open authorization URL
-    B->>G: GET /authorize with client ID, callback,<br/>state and PKCE challenge
-    G-->>B: Redirect to private sign-in<br/>/notes-owner/local-login?request=…
+    B->>S: GET /notes-owner/authorize with PKCE challenge and state
+    S->>O: Forward over owner.sock with Tailscale login
+    O-->>B: Via Serve, redirect to private sign-in
     B->>S: HTTPS GET private sign-in URL
     S->>O: Forward over owner.sock<br/>with Tailscale login
     O-->>B: Via Serve, return form and browser cookie

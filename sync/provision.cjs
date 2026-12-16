@@ -9,7 +9,7 @@ const secret = () => randomBytes(32).toString("hex");
 function library() {
     const file = "/app/dist/index.cjs";
     const source = fs.readFileSync(file, "utf8");
-    if (createHash("sha256").update(source).digest("hex") !== "06f86277f33b8be0500b5abc1dabd87a224213d0e5d38a25e2e9092f5cdfff45")
+    if (createHash("sha256").update(source).digest("hex") !== "7dcae03150ec0503ac6520eefc4185a56b6c9df2b8981a49a33807686be80972")
         throw Error("Unsupported CLI build");
     const lib = new Module(file);
     lib.filename = file;
@@ -98,7 +98,7 @@ async function provision(api, admin, remote) {
             if (!fs.existsSync(file)) {
                 const service = new api.SettingService({ translate: v => v }, { APIService: { addLog() {} }, deviceValues: {} });
                 service.settings = { ...settings };
-                const { persisted } = await service.prepareSettingSave(settings);
+                const { persisted } = await service.prepareSettingSave(settings, await service.collectSaveHookPatches(settings));
                 writeNew(file, JSON.stringify(persisted));
             }
             fs.chownSync(folder, 16842, 16842);

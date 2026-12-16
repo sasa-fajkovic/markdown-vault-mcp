@@ -116,8 +116,11 @@ def finish(note, revision, base):
     check(server.sync_status(note)["remote_deleted"], "CouchDB recorded the deletion of the edited note")
     wait(lambda: missing(note), bool, "The mirror did not remove the deleted note")
     delete_when_synced(synced, server.read_file(synced)["revision"])
-    with files.directory(["Examples"]) as examples:
-        os.rmdir(note.split("/")[1], dir_fd=examples)
+    try:
+        with files.directory(["Examples"]) as examples:
+            os.rmdir(note.split("/")[1], dir_fd=examples)
+    except FileNotFoundError:
+        pass
 
 
 def main():
