@@ -229,7 +229,7 @@ def delete_note(note, text=None):
 def remove_note(note):
     if server.sync_status(note)["state"] == "conflict":
         versions = server.read_conflict_versions(note)
-        text = versions["items"][0]["content"]
+        text = "# Conflict test\n\nstatus: merged for cleanup\n"
         server.merge_conflict(note, versions["revisions"], text)
         removed = delete_note(note, text)
     else:
