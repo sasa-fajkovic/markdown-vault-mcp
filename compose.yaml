@@ -1,5 +1,5 @@
 x-sync: &sync
-  image: ghcr.io/vrtmrz/livesync-cli:1.0.56-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c
+  image: ghcr.io/vrtmrz/livesync-cli:1.0.57-cli@sha256:9830f3cb71fa60b30dcd04031da72f5d926d91b0ece2e576055b5079f8c114f8
 x-hardening: &hardening
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -9,7 +9,7 @@ services:
   couchdb:
     <<: *hardening
     user: "5984:5984"
-    image: couchdb:3.5.3@sha256:0ba6b4b8dd823232185fa2c7de04634b925be62f97c9b7cbece7dd9119470e17
+    image: couchdb:3.5.4@sha256:5f8a06dd9abc87a90bebd86aee882d402314d68ebc3149b916f82677d63ade8e
     environment:
       COUCHDB_USER: ${COUCHDB_USER:?Set CouchDB admin username}
       COUCHDB_PASSWORD: ${COUCHDB_PASSWORD:?Set CouchDB admin password}
