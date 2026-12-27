@@ -28,7 +28,7 @@ async function loadLiveSync() {
     const source = await attempt("bundle_unsupported", "Cannot read the LiveSync bundle", () => fs.readFileSync(file, "utf8"));
     const marker = "//#region entrypoint.ts";
     const hash = createHash("sha256").update(source).digest("hex");
-    if (hash !== "715acb3a5d27146f9e60cfc33e0d003548a7c5f7b9f427add2be01963298a693" ||
+    if (hash !== "60b435e9cec50af84dac0dde650788b7a8f049b36bdd01fa480186b6892ac366" ||
         source.split(marker).length !== 2) throw new Unavailable("bundle_unsupported", "LiveSync bundle differs from the pinned build");
     const library = new Module(file);
     library.filename = file;

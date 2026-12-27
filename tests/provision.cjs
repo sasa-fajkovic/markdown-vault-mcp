@@ -20,7 +20,7 @@ function failMarkerWrite() {
 function provision(env = {}, fault = false) {
     const result = spawnSync("node", [...(fault ? ["--require", __filename] : []), "/setup.cjs"],
         { env: { ...process.env, ...env }, encoding: "utf8", timeout: 60000 });
-    return { status: result.status, said: `${result.stdout}${result.stderr}`.trim().split("\n").at(-1) };
+    return { status: result.status, said: (result.status === 0 ? result.stdout : result.stderr).trim().split("\n").at(-1) };
 }
 
 async function couch(method, path) {
